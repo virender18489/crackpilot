@@ -213,29 +213,49 @@ export async function streamGroqChatCompletion(
   for (let i = 0; i < Math.min(modelsToTry.length, 3); i++) {
     const model = modelsToTry[i];
     const isGptOssReasoning = /^openai\/gpt-oss/i.test(model);
+    const requestedMaxTokens = params.maxTokens ?? 280;
     const requestPayload: Record<string, unknown> = {
       model,
       stream: true,
-      temperature: params.temperature ?? 0.65,
+      temperature: params.temperature ?? 0.72,
       top_p: params.topP ?? 0.9,
-      frequency_penalty: params.frequencyPenalty ?? 0.4,
-      presence_penalty: params.presencePenalty ?? 0.25,
-      max_tokens: params.maxTokens ?? 240,
+      frequency_penalty: params.frequencyPenalty ?? 0.45,
+      presence_penalty: params.presencePenalty ?? 0.3,
+      max_tokens: isGptOssReasoning
+        ? Math.max(requestedMaxTokens, 650)
+        : requestedMaxTokens,
       messages: params.messages,
     };
     if (isGptOssReasoning) {
       requestPayload.reasoning_effort = "low";
     }
 
-    const upstream = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${params.apiKey}`,
-        "Content-Type": "application/json",
-      },
-      signal: params.signal,
-      body: JSON.stringify(requestPayload),
-    });
+    const connectController = new AbortController();
+    const connectTimer = setTimeout(() => connectController.abort(), 6000);
+    const onExternalAbort = () => connectController.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        clearTimeout(connectTimer);
+        throw new DOMException("Aborted", "AbortError");
+      }
+      params.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    let upstream: Response;
+    try {
+      upstream = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        signal: connectController.signal,
+        body: JSON.stringify(requestPayload),
+      });
+    } finally {
+      clearTimeout(connectTimer);
+      params.signal?.removeEventListener("abort", onExternalAbort);
+    }
 
     if (!upstream.ok || !upstream.body) {
       const errBody = await upstream.text().catch(() => "");

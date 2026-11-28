@@ -25,9 +25,11 @@ import {
   buildDsaFollowUpSystemPrompt,
   buildHumanInterviewSystemPrompt,
   generateContentStreamResilient,
+  isComparisonQuestion,
   normalizeProgrammingLanguage,
 } from "./dsaEngine.ts";
 import {
+  createQuoteStripEmitter,
   DEFAULT_GROQ_CHAT_MODEL,
   resolveActiveGroqChatModel,
   streamGroqChatCompletion,
@@ -107,7 +109,7 @@ export function attachLiveQaWebSocketServer(
   httpServer: http.Server,
   contextProvider?: LiveQaContextProvider
 ): void {
-  const buildDynamicLiveSystemPrompt = (): string => {
+  const buildDynamicLiveSystemPrompt = (question?: string): string => {
     if (!contextProvider) return HUMAN_LIVE_QA_SYSTEM_PROMPT;
     const profile = contextProvider.getProfile();
     const activeProblem = contextProvider.getActiveProblem();
@@ -130,6 +132,7 @@ export function attachLiveQaWebSocketServer(
       jdText: profile.jdText,
       answerLanguage: profile.answerLanguage,
       answerStyle: profile.answerStyle,
+      question,
     });
   };
 
@@ -328,7 +331,8 @@ export function attachLiveQaWebSocketServer(
 
         let firstTokenSent = false;
         let fullAnswer = "";
-        const systemPrompt = buildDynamicLiveSystemPrompt();
+        const comparisonMode = isComparisonQuestion(trimmed);
+        const systemPrompt = buildDynamicLiveSystemPrompt(trimmed);
 
         const emitDelta = (delta: string) => {
           if (closed || abortController.signal.aborted) return;
@@ -370,11 +374,11 @@ export function attachLiveQaWebSocketServer(
             const { emittedChars } = await streamGroqChatCompletion({
               apiKey: groqKey,
               signal: abortController.signal,
-              temperature: 0.65,
+              temperature: 0.72,
               topP: 0.9,
-              frequencyPenalty: 0.4,
-              presencePenalty: 0.25,
-              maxTokens: 240,
+              frequencyPenalty: 0.45,
+              presencePenalty: 0.3,
+              maxTokens: comparisonMode ? 360 : 280,
               messages: [
                 { role: "system", content: systemPrompt },
                 ...conversationHistory.slice(-4),
@@ -409,20 +413,25 @@ export function attachLiveQaWebSocketServer(
               contents: geminiPrompt,
               config: {
                 systemInstruction: systemPrompt,
-                temperature: 0.65,
+                temperature: 0.72,
                 topP: 0.9,
-                maxOutputTokens: 240,
+                maxOutputTokens: comparisonMode ? 360 : 280,
                 thinkingConfig: { thinkingBudget: 0 },
               },
+            });
+
+            const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+              emitDelta(cleanText);
+              answered = true;
             });
 
             for await (const chunk of stream) {
               if (closed || abortController.signal.aborted) return;
               if (chunk.text) {
-                emitDelta(chunk.text);
-                answered = true;
+                geminiQuoteStripper.push(chunk.text);
               }
             }
+            geminiQuoteStripper.flush();
           } catch (geminiErr) {
             console.error(
               "[LiveQA Pipeline A - Gemini fallback error]:",

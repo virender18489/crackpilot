@@ -2001,8 +2001,8 @@ async function startServer() {
           : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
         : isComparisonReq
           ? recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer in separate paragraphs (one dedicated 2-3 sentence paragraph per concept, separated by a blank line) with each concept name bolded naturally in its opening sentence. Zero intro or summary lines.`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer in separate paragraphs (one dedicated 2-3 sentence paragraph per concept, separated by a blank line) with each concept name bolded naturally in its opening sentence. Zero intro or summary lines.`
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Then insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Zero intro or summary lines.`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Then insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Zero intro or summary lines.`
           : recentContext
             ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`
             : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`;
@@ -2023,11 +2023,11 @@ async function startServer() {
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
           ],
-          temperature: 0.65,
+          temperature: 0.72,
           topP: 0.9,
-          frequencyPenalty: 0.4,
-          presencePenalty: 0.25,
-          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 340 : 240,
+          frequencyPenalty: 0.45,
+          presencePenalty: 0.3,
+          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 360 : 280,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
           },
@@ -2068,9 +2068,10 @@ async function startServer() {
             body: JSON.stringify({
               model: "gpt-4o-mini",
               stream: true,
-              temperature: 0.65,
-              frequency_penalty: 0.4,
-              presence_penalty: 0.25,
+              temperature: 0.72,
+              top_p: 0.9,
+              frequency_penalty: 0.45,
+              presence_penalty: 0.3,
               messages: [
                 { role: "system", content: systemPrompt },
                 { role: "user", content: userPrompt },
@@ -2152,9 +2153,9 @@ async function startServer() {
         contents: userPrompt,
         config: {
           systemInstruction: systemPrompt,
-          temperature: 0.65,
+          temperature: 0.72,
           topP: 0.9,
-          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 340 : 240,
+          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 360 : 280,
           thinkingConfig: { thinkingBudget: 0 },
         },
       });
