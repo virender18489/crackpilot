@@ -7,6 +7,10 @@ import {
   normalizeProgrammingLanguage,
 } from "../server/dsaEngine.ts";
 import { streamGroqChatCompletion } from "../server/groqHelper.ts";
+import {
+  type MatchableKnowledgeEntry,
+  matchKnowledgeEntry,
+} from "../server/knowledgeMatcher.ts";
 import { sanitizePhoneticQuestion } from "../server/phoneticSanitizer.ts";
 import {
   normalizeImagePayload,
@@ -31,6 +35,7 @@ interface AnswerBody {
   preferredLanguage?: string;
   activeProblemContext?: ActiveProblemContext | null;
   history?: Array<{ question: string; answer: string }>;
+  knowledgeEntries?: MatchableKnowledgeEntry[];
 }
 
 function readCleanKey(name: string): string {
@@ -196,6 +201,27 @@ export default async function handler(
 
   const cleanQuestion = sanitizePhoneticQuestion(rawQuestion);
 
+  // Priority 0: Knowledge Engine custom Q&A match (exact or paraphrased)
+  const knowledgeMatch = matchKnowledgeEntry(cleanQuestion, body.knowledgeEntries);
+  if (knowledgeMatch) {
+    sendEvent({
+      meta: {
+        engine: "knowledge",
+        model: "knowledge-engine",
+        matchedQuestion: knowledgeMatch.entry.question,
+        category: knowledgeMatch.entry.category,
+        score: Number(knowledgeMatch.score.toFixed(2)),
+      },
+    });
+    sendEvent({
+      chunk: knowledgeMatch.entry.answer,
+      text: knowledgeMatch.entry.answer,
+    });
+    sendEvent({ done: true });
+    res.end();
+    return;
+  }
+
   const role = body.role || "Frontend Development (React, Next.js, Vue, Web)";
   const experience = body.experience || "Junior (1-3 Years)";
   const lang = body.answerLanguage || "English";
@@ -258,7 +284,8 @@ export default async function handler(
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
         ],
-        temperature: 0.75,
+        temperature: 0.72,
+        topP: 0.9,
         maxTokens: isCodeReq || useDsaFollowUp ? 1400 : 220,
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
@@ -327,7 +354,8 @@ export default async function handler(
         contents: userPrompt,
         config: {
           systemInstruction: systemPrompt,
-          temperature: 0.75,
+          temperature: 0.72,
+          topP: 0.9,
           maxOutputTokens: isCodeReq || useDsaFollowUp ? 1400 : 240,
           thinkingConfig: { thinkingBudget: 0 },
         },

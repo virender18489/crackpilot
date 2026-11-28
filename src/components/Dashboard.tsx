@@ -1,29 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   Check,
-  CheckCircle2,
-  Chrome,
   Code2,
   Copy,
   Download,
   ExternalLink,
   FileText,
-  FlaskConical,
-  Headphones,
   KeyRound,
-  Keyboard,
   Laptop,
   LayoutDashboard,
   LogOut,
-  Mic,
   Monitor,
   Play,
   QrCode,
   RefreshCw,
   Save,
-  Shield,
   Smartphone,
-  Square,
   Trash2,
   Upload,
   UserCheck,
@@ -46,18 +39,20 @@ import {
   toggleSkillInCsv,
 } from "../data/roleSkills";
 import {
+  applyCheckoutPlanToSession,
   extractDocumentText,
   fetchTokenQuota,
   generateSessionToken,
+  savePendingCheckoutPlan,
   saveTargetProfile,
   startLiveSession,
 } from "../lib/clientStore";
-import { DsaPracticeLab } from "./DsaPracticeLab";
-import { LiveAudioQAEngine } from "./LiveAudioQAEngine";
+import { KnowledgeEnginePanel } from "./KnowledgeEnginePanel";
 import { SearchableSelect } from "./SearchableSelect";
 import type {
   AnswerLanguage,
   AnswerStyle,
+  CheckoutPlanPayload,
   DashboardTab,
   ProgrammingLanguage,
   SessionTokenState,
@@ -71,24 +66,14 @@ interface DashboardProps {
   onTabChange: (tab: DashboardTab) => void;
   tokenState: SessionTokenState | null;
   profile: TargetProfile;
+  pendingCheckoutPlan?: CheckoutPlanPayload | null;
+  onClearPendingCheckoutPlan?: () => void;
   onTokenChange: (token: SessionTokenState | null) => void;
   onProfileChange: (profile: TargetProfile) => void;
   onOpenSoftware: () => void;
   onLogout: () => void;
   onGoHome: () => void;
 }
-
-const TEST_SHORTCUTS = [
-  { combo: "alt+t", label: "Alt+T", action: "Auto-Scroll ON / OFF" },
-  { combo: "alt+x", label: "Alt+X", action: "Fast 3-Bullet Answer" },
-  { combo: "alt+s", label: "Alt+S", action: "Capture Screen / Chat Box" },
-  { combo: "alt+v", label: "Alt+V", action: "4s–10s Video Page Scan" },
-  { combo: "alt+r", label: "Alt+R", action: "Instant Reconnect" },
-  { combo: "alt+m", label: "Alt+M", action: "Behind Click-Through Mode ON / OFF" },
-  // { combo: "alt+h", label: "Alt+H", action: "Hide / Show Overlay" }, // Temporarily commented out (uncomment when requested)
-  { combo: "alt+f", label: "Alt+F", action: "Increase Q&A Font Size" },
-  { combo: "alt+d", label: "Alt+D", action: "Disconnect Session" },
-];
 
 export { CUSTOM_ROLE_OPTION, EXPERIENCE_LEVELS, TARGET_JOB_ROLES };
 
@@ -115,6 +100,8 @@ export function Dashboard({
   onTabChange,
   tokenState,
   profile,
+  pendingCheckoutPlan = null,
+  onClearPendingCheckoutPlan,
   onTokenChange,
   onProfileChange,
   onOpenSoftware,
@@ -124,6 +111,7 @@ export function Dashboard({
   // Overview token & session states
   const [generatingToken, setGeneratingToken] = useState(false);
   const [startingSession, setStartingSession] = useState(false);
+  const [applyingPlan, setApplyingPlan] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
   const [overviewNotice, setOverviewNotice] = useState<string | null>(null);
 
@@ -142,19 +130,6 @@ export function Dashboard({
   const [extractingJd, setExtractingJd] = useState(false);
   const [profileNotice, setProfileNotice] = useState<string | null>(null);
 
-  // Testing Lab states
-  const [pipStatus, setPipStatus] = useState<string | null>(null);
-  const [audioTestMode, setAudioTestMode] = useState<"idle" | "tab" | "mic">(
-    "idle"
-  );
-  const [audioTestLevel, setAudioTestLevel] = useState(0);
-  const [audioTestNotice, setAudioTestNotice] = useState<string | null>(null);
-  const [pressedShortcut, setPressedShortcut] = useState<string | null>(null);
-
-  const testStreamRef = useRef<MediaStream | null>(null);
-  const testAudioCtxRef = useRef<AudioContext | null>(null);
-  const testRafRef = useRef<number | null>(null);
-
   useEffect(() => {
     setDraftProfile(profile);
     const isPreset = PRESET_ROLES_SET.has(profile.role);
@@ -164,41 +139,33 @@ export function Dashboard({
     }
   }, [profile]);
 
-  useEffect(() => {
-    if (activeTab !== "testing") return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!e.altKey) return;
-      const key = e.key.toLowerCase();
-      const combo = `alt+${key}`;
-      if (TEST_SHORTCUTS.some((s) => s.combo === combo)) {
-        e.preventDefault();
-        setPressedShortcut(combo);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTab]);
-
-  const stopAudioTest = () => {
-    if (testRafRef.current !== null) {
-      cancelAnimationFrame(testRafRef.current);
-      testRafRef.current = null;
+  const handleApplyCheckoutPlan = async () => {
+    if (!pendingCheckoutPlan) return;
+    setApplyingPlan(true);
+    setOverviewNotice(null);
+    try {
+      const updatedToken = await applyCheckoutPlanToSession(
+        pendingCheckoutPlan,
+        tokenState
+      );
+      onTokenChange(updatedToken);
+      onClearPendingCheckoutPlan?.();
+      setOverviewNotice(
+        `Activated ${pendingCheckoutPlan.planLabel} (${pendingCheckoutPlan.durationMinutes} mins · ${pendingCheckoutPlan.captureQuota} captures)! Copy your Auth Token to connect Crackpilot.`
+      );
+    } catch (err) {
+      setOverviewNotice(
+        err instanceof Error ? err.message : "Could not activate selected plan."
+      );
+    } finally {
+      setApplyingPlan(false);
     }
-    if (testAudioCtxRef.current) {
-      void testAudioCtxRef.current.close();
-      testAudioCtxRef.current = null;
-    }
-    if (testStreamRef.current) {
-      testStreamRef.current.getTracks().forEach((t) => t.stop());
-      testStreamRef.current = null;
-    }
-    setAudioTestMode("idle");
-    setAudioTestLevel(0);
   };
 
-  useEffect(() => {
-    return () => stopAudioTest();
-  }, []);
+  const handleDismissCheckoutPlan = () => {
+    savePendingCheckoutPlan(null);
+    onClearPendingCheckoutPlan?.();
+  };
 
   // Keep Overview → Session Credits synced in real time with backend, /admin edits, and desktop app timer
   useEffect(() => {
@@ -375,118 +342,6 @@ export function Dashboard({
     }
   };
 
-  const handleLaunchCrossTabOverlay = async () => {
-    setPipStatus(null);
-    const docPip = (
-      window as unknown as {
-        documentPictureInPicture?: {
-          requestWindow: (opts: {
-            width: number;
-            height: number;
-          }) => Promise<Window>;
-        };
-      }
-    ).documentPictureInPicture;
-
-    if (!docPip) {
-      setPipStatus(
-        "Your current browser does not expose Document Picture-in-Picture. Use Chrome/Edge desktop or install the Crackpilot Desktop Kit (Downloads tab) for OS-wide always-on-top."
-      );
-      return;
-    }
-
-    try {
-      const pipWin = await docPip.requestWindow({ width: 920, height: 640 });
-      pipWin.document.title = "Crackpilot";
-      pipWin.document.body.style.margin = "0";
-      pipWin.document.body.style.background = "#050709";
-      pipWin.document.body.style.overflow = "hidden";
-
-      const iframe = pipWin.document.createElement("iframe");
-      iframe.src = `${window.location.origin}/?mode=software`;
-      iframe.style.width = "100vw";
-      iframe.style.height = "100vh";
-      iframe.style.border = "none";
-      iframe.allow = "microphone; display-capture; clipboard-write";
-      pipWin.document.body.appendChild(iframe);
-
-      setPipStatus(
-        "Floating Always-On-Top Crackpilot window opened! Switch to another browser tab (Meet, Zoom, WhatsApp Web) — Crackpilot stays on top."
-      );
-    } catch (err) {
-      setPipStatus(
-        err instanceof Error
-          ? err.message
-          : "Could not open floating overlay window."
-      );
-    }
-  };
-
-  const handleStartAudioTest = async (mode: "tab" | "mic") => {
-    stopAudioTest();
-    setAudioTestNotice(null);
-
-    try {
-      let stream: MediaStream;
-      if (mode === "tab") {
-        stream = await navigator.mediaDevices.getDisplayMedia({
-          video: true,
-          audio: true,
-        });
-        if (stream.getAudioTracks().length === 0) {
-          stream.getTracks().forEach((t) => t.stop());
-          throw new Error(
-            'No audio track detected. Make sure you check "Share tab audio" or "Share system audio" in the popup.'
-          );
-        }
-      } else {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      }
-
-      testStreamRef.current = stream;
-      setAudioTestMode(mode);
-
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext })
-          .webkitAudioContext;
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaStreamSource(
-        new MediaStream(stream.getAudioTracks())
-      );
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      testAudioCtxRef.current = ctx;
-
-      const buf = new Uint8Array(analyser.fftSize);
-      const tick = () => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        setAudioTestLevel(Math.min(100, Math.round(rms * 350)));
-        testRafRef.current = requestAnimationFrame(tick);
-      };
-      testRafRef.current = requestAnimationFrame(tick);
-
-      stream.getTracks()[0].onended = () => stopAudioTest();
-      setAudioTestNotice(
-        mode === "tab"
-          ? "Listening to Tab / System audio — play a video, Meet call, or WhatsApp Web voice call (even with headphones) and watch the level meter respond."
-          : "Listening to Microphone — speak now to verify input level."
-      );
-    } catch (err) {
-      stopAudioTest();
-      setAudioTestNotice(
-        err instanceof Error ? err.message : "Audio capture test cancelled."
-      );
-    }
-  };
-
   const navItems: Array<{
     id: DashboardTab;
     label: string;
@@ -494,8 +349,7 @@ export function Dashboard({
   }> = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "profile", label: "Target Profile", icon: UserCheck },
-    { id: "testing", label: "Testing Lab", icon: FlaskConical },
-    { id: "downloads", label: "Downloads", icon: Download },
+    { id: "knowledge", label: "Knowledge Engine", icon: BookOpen },
   ];
 
   const skillTags = profile.skills
@@ -506,7 +360,7 @@ export function Dashboard({
 
   return (
     <div className="min-h-screen bg-[#050709] text-white flex flex-col lg:flex-row">
-      {/* Left Sidebar (exact match to crackpilot WORKSPACE in final-2) */}
+      {/* Left Sidebar (Overview, Target Profile, Knowledge Engine) */}
       <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-white/[0.08] bg-[#080b0f] flex flex-col justify-between">
         <div className="p-5 space-y-6">
           <div className="flex items-center justify-between">
@@ -515,7 +369,7 @@ export function Dashboard({
               onClick={onGoHome}
               className="flex items-center gap-2 text-sm font-bold tracking-tight text-white cursor-pointer"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded bg-[#c6f527] text-xs font-extrabold text-[#050709]">
+              <span className="flex h-6 w-6 items-center justify-center rounded bg-[#b4f416] text-xs font-extrabold text-[#050709]">
                 C
               </span>
               <span>crackpilot</span>
@@ -525,7 +379,7 @@ export function Dashboard({
             </button>
           </div>
 
-          <nav className="flex lg:flex-col gap-1 overflow-x-auto">
+          <nav className="flex lg:flex-col gap-1.5 overflow-x-auto">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -534,32 +388,20 @@ export function Dashboard({
                   key={item.id}
                   type="button"
                   onClick={() => onTabChange(item.id)}
-                  className={`flex items-center gap-2.5 rounded-lg px-3 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                  className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                     active
-                      ? "bg-[#1a2210] text-[#c6f527]"
-                      : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
+                      ? "border-[#b4f416]/40 bg-[#1a2210] text-[#b4f416]"
+                      : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
                   }`}
                 >
                   <Icon
-                    className={`h-4 w-4 ${active ? "text-[#c6f527]" : "text-zinc-500"}`}
+                    className={`h-4 w-4 ${active ? "text-[#b4f416]" : "text-zinc-500"}`}
                   />
                   <span>{item.label}</span>
                 </button>
               );
             })}
           </nav>
-
-          {/* Direct Launch Crackpilot App Button */}
-          <div className="pt-3 border-t border-white/[0.07]">
-            <button
-              type="button"
-              onClick={onOpenSoftware}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#c6f527] px-3.5 py-2.5 text-xs font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              <span>Open Crackpilot App</span>
-            </button>
-          </div>
         </div>
 
         {/* Account footer */}
@@ -740,6 +582,41 @@ export function Dashboard({
                         ? `${tokenState.quota.capturesUsed} / ${tokenState.quota.captureLimit} used`
                         : "0 / 80 used"}
                     </p>
+                    {pendingCheckoutPlan && (
+                      <div className="rounded-xl border border-[#b4f416]/35 bg-[#141c0c] p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-semibold text-[#b4f416]">
+                            Selected Pack: {pendingCheckoutPlan.planLabel}
+                          </span>
+                          <span className="font-mono font-bold text-white">
+                            {pendingCheckoutPlan.currency === "INR"
+                              ? `₹${pendingCheckoutPlan.totalAmount.toLocaleString("en-IN")}`
+                              : `$${pendingCheckoutPlan.totalAmount.toLocaleString("en-US")}`}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-400">
+                          {pendingCheckoutPlan.durationMinutes} mins ·{" "}
+                          {pendingCheckoutPlan.captureQuota} Screen Captures &amp; Written Questions
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={applyingPlan}
+                            onClick={() => void handleApplyCheckoutPlan()}
+                            className="inline-flex items-center gap-1.5 rounded-full bg-[#b4f416] px-3 py-1 text-[11px] font-bold text-[#0a0a0a] hover:bg-[#c6f527] transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {applyingPlan ? "Allocating..." : "Confirm & Allocate Credits"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDismissCheckoutPlan}
+                            className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center justify-between border-t border-white/[0.06] pt-3 text-[11px]">
                     <span className="text-zinc-500">
@@ -749,10 +626,10 @@ export function Dashboard({
                     </span>
                     <button
                       type="button"
-                      onClick={() => onTabChange("testing")}
-                      className="font-semibold text-[#c6f527] hover:underline cursor-pointer"
+                      onClick={() => onTabChange("knowledge")}
+                      className="font-semibold text-[#b4f416] hover:underline cursor-pointer"
                     >
-                      Open Practice / Testing Lab →
+                      Manage Knowledge Engine →
                     </button>
                   </div>
                 </div>
@@ -945,8 +822,8 @@ export function Dashboard({
                     </p>
                     <p className="text-zinc-400">
                       After entering your Auth Token in the desktop app, pair
-                      your phone on the same Wi-Fi or pop out the Always-On-Top
-                      window directly in Testing Lab.
+                      your phone on the same Wi-Fi or customize your prepared
+                      interview stories inside Knowledge Engine.
                     </p>
                   </div>
                 </div>
@@ -1448,323 +1325,9 @@ export function Dashboard({
             </form>
           )}
 
-          {/* TESTING LAB / PRACTICE MODE TAB */}
-          {activeTab === "testing" && (
-            <div className="space-y-6">
-              <div>
-                <h1 className="text-2xl font-bold text-white">
-                  Testing Lab (Practice Mode)
-                </h1>
-                <p className="mt-1 text-xs text-zinc-400">
-                  Benchmark Dual-Pipeline Live Audio Q&amp;A (Deepgram Nova-3 +
-                  Groq vs Gemini Live API), verify Always-On-Top overlay,
-                  Headphone / System audio capture, and keyboard shortcuts.
-                </p>
-              </div>
-
-              {/* Real-Time Ultra-Low-Latency Dual-Pipeline Live Audio Q&A Engine */}
-              <LiveAudioQAEngine />
-
-              {/* Natural Human-Spoken Answer Styles + DSA Coding & OA Teleprompter Simulator */}
-              <DsaPracticeLab profile={profile} />
-
-              {/* 1. Cross-Tab Always-On-Top */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-start gap-3">
-                    <Monitor className="h-5 w-5 text-[#c6f527] mt-0.5 shrink-0" />
-                    <div>
-                      <h2 className="text-base font-bold text-white">
-                        1. Always-On-Top Overlay Across Browser Tabs
-                      </h2>
-                      <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                        Pop Crackpilot into a Chrome/Edge floating
-                        Picture-in-Picture overlay so switching to Google Meet,
-                        Zoom Web, or WhatsApp Web keeps Crackpilot visible on
-                        top.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleLaunchCrossTabOverlay()}
-                    className="inline-flex items-center gap-2 rounded-full bg-[#c6f527] px-4 py-2 text-xs font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Pop Out Always-On-Top Overlay</span>
-                  </button>
-                </div>
-                {pipStatus && (
-                  <p className="rounded-lg border border-[#c6f527]/30 bg-[#1a2210] px-3.5 py-2.5 text-xs text-[#e3fa93]">
-                    {pipStatus}
-                  </p>
-                )}
-              </div>
-
-              {/* 2. Audio Test */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-start gap-3">
-                    <Headphones className="h-5 w-5 text-[#c6f527] mt-0.5 shrink-0" />
-                    <div>
-                      <h2 className="text-base font-bold text-white">
-                        2. Laptop, WhatsApp &amp; Headphone Audio Detection Test
-                      </h2>
-                      <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                        Test capturing interviewer audio even while wearing
-                        headphones or earphones. Use Tab/System Audio for Meet,
-                        Zoom, Teams, or WhatsApp Web, or run the Python WASAPI
-                        loopback script for WhatsApp Desktop calls.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleStartAudioTest("tab")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                        audioTestMode === "tab"
-                          ? "bg-[#c6f527] text-black"
-                          : "border border-white/10 bg-[#121820] text-zinc-100 hover:bg-white/[0.08]"
-                      }`}
-                    >
-                      <Headphones className="h-3.5 w-3.5" />
-                      <span>Test Tab / System Audio</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleStartAudioTest("mic")}
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors cursor-pointer ${
-                        audioTestMode === "mic"
-                          ? "bg-[#c6f527] text-black"
-                          : "border border-white/10 bg-[#121820] text-zinc-100 hover:bg-white/[0.08]"
-                      }`}
-                    >
-                      <Mic className="h-3.5 w-3.5" />
-                      <span>Test Mic</span>
-                    </button>
-                    {audioTestMode !== "idle" && (
-                      <button
-                        type="button"
-                        onClick={stopAudioTest}
-                        className="inline-flex items-center gap-1 rounded-lg bg-rose-600/80 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-600 cursor-pointer"
-                      >
-                        <Square className="h-3 w-3" />
-                        <span>Stop</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-zinc-400">
-                    <span>
-                      Input Signal Level (
-                      {audioTestMode === "idle"
-                        ? "Idle"
-                        : audioTestMode === "tab"
-                          ? "Tab / System Audio Active"
-                          : "Microphone Active"}
-                      )
-                    </span>
-                    <span className="font-mono tabular-nums text-[#c6f527]">
-                      {audioTestLevel}%
-                    </span>
-                  </div>
-                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#070a0e] border border-white/10">
-                    <div
-                      className="h-full bg-[#c6f527] transition-all duration-75"
-                      style={{ width: `${audioTestLevel}%` }}
-                    />
-                  </div>
-                </div>
-
-                {audioTestNotice && (
-                  <p className="text-xs text-zinc-300">{audioTestNotice}</p>
-                )}
-              </div>
-
-              {/* 3. OS Screen-Share Privacy Diagnostics */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-3">
-                <div className="flex items-center gap-2.5">
-                  <Shield className="h-5 w-5 text-[#c6f527]" />
-                  <h2 className="text-base font-bold text-white">
-                    3. Screen-Share &amp; Screenshot Privacy Diagnostics
-                  </h2>
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2 text-xs">
-                  <div className="rounded-xl border border-white/[0.07] bg-[#070a0e] p-4 space-y-1.5">
-                    <p className="font-semibold text-[#c6f527] flex items-center gap-1.5">
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>Desktop Installer Kit (Windows 10/11 &amp; macOS)</span>
-                    </p>
-                    <p className="text-zinc-400 leading-relaxed">
-                      Configured with{" "}
-                      <code className="text-zinc-200">
-                        setContentProtection(true)
-                      </code>{" "}
-                      (Windows{" "}
-                      <code className="text-zinc-200">
-                        WDA_EXCLUDEFROMCAPTURE
-                      </code>{" "}
-                      &amp; macOS{" "}
-                      <code className="text-zinc-200">NSWindowSharingNone</code>)
-                      so screenshots and screen-sharing exclude the overlay
-                      window while staying always on top across apps.
-                    </p>
-                  </div>
-                  <div className="rounded-xl border border-white/[0.07] bg-[#070a0e] p-4 space-y-1.5">
-                    <p className="font-semibold text-zinc-200">
-                      OS Security Transparency Note
-                    </p>
-                    <p className="text-zinc-400 leading-relaxed">
-                      Web browsers alone cannot hide a tab from full-screen
-                      capture — install the Desktop Kit for OS screen-capture
-                      exclusion. Standard desktop apps remain visible in Windows
-                      Task Manager per OS security rules.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* 4. Keyboard Shortcuts Tester */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <Keyboard className="h-5 w-5 text-[#c6f527]" />
-                    <div>
-                      <h2 className="text-base font-bold text-white">
-                        4. Live Keyboard Shortcuts Test
-                      </h2>
-                      <p className="text-xs text-zinc-400">
-                        Press any shortcut below on your keyboard to verify it
-                        triggers immediately.
-                      </p>
-                    </div>
-                  </div>
-                  {pressedShortcut && (
-                    <span className="font-mono text-xs font-bold text-[#c6f527]">
-                      Detected: {pressedShortcut.toUpperCase()}
-                    </span>
-                  )}
-                </div>
-
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                  {TEST_SHORTCUTS.map((sc) => {
-                    const hit = pressedShortcut === sc.combo;
-                    return (
-                      <div
-                        key={sc.combo}
-                        className={`rounded-xl border p-3 transition-colors ${
-                          hit
-                            ? "border-[#c6f527] bg-[#1a2210]"
-                            : "border-white/[0.07] bg-[#070a0e]"
-                        }`}
-                      >
-                        <p className="font-mono text-xs font-bold text-[#c6f527]">
-                          {sc.label}
-                        </p>
-                        <p className="mt-1 text-xs text-zinc-300">
-                          {sc.action}
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* DOWNLOADS TAB */}
-          {activeTab === "downloads" && (
-            <div className="space-y-6">
-              <div>
-                <h1 className="text-2xl font-bold text-white">Downloads</h1>
-                <p className="mt-1 text-xs text-zinc-400">
-                  Download the Crackpilot Desktop Installer Kit (Windows /
-                  macOS) and Browser Extension (Chrome / Edge).
-                </p>
-              </div>
-
-              <div className="grid gap-5 md:grid-cols-2">
-                <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-4">
-                  <div className="flex items-center gap-2.5">
-                    <Monitor className="h-5 w-5 text-[#c6f527]" />
-                    <h2 className="text-base font-bold text-white">
-                      Crackpilot Windows Installer (.exe)
-                    </h2>
-                  </div>
-                  <ol className="list-decimal pl-4 space-y-1.5 text-xs leading-relaxed text-zinc-400">
-                    <li>
-                      Click download below to save{" "}
-                      <code className="text-[#c6f527]">
-                        Crackpilot-Setup.exe
-                      </code>{" "}
-                      directly (no ZIP extraction required).
-                    </li>
-                    <li>
-                      Double-click{" "}
-                      <code className="text-zinc-200">
-                        Crackpilot-Setup.exe
-                      </code>{" "}
-                      and click <strong className="text-white">OK</strong>.
-                    </li>
-                    <li>
-                      A branded{" "}
-                      <strong className="text-white">Crackpilot</strong> icon is
-                      created automatically on your Desktop.
-                    </li>
-                    <li>
-                      Paste your 48h Auth Token from Overview to Authenticate
-                      and click Start Session.
-                    </li>
-                  </ol>
-                  <a
-                    href={WINDOWS_EXE_URL}
-                    download={WINDOWS_EXE_FILENAME}
-                    rel="noopener noreferrer"
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#c6f527] px-4 py-2.5 text-xs font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer"
-                  >
-                    <Download className="h-4 w-4" />
-                    <span>Download for Windows (.exe)</span>
-                  </a>
-                </div>
-
-                <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-4 flex flex-col justify-between">
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-2.5">
-                      <Chrome className="h-5 w-5 text-[#c6f527]" />
-                      <h2 className="text-base font-bold text-white">
-                        Instant Web Overlay (Always-On-Top)
-                      </h2>
-                    </div>
-                    <ol className="list-decimal pl-4 space-y-1.5 text-xs leading-relaxed text-zinc-400">
-                      <li>
-                        Launch the live Crackpilot overlay directly in Chrome or
-                        Edge with zero install.
-                      </li>
-                      <li>
-                        Paste your 48h Auth Token from{" "}
-                        <strong className="text-white">Overview</strong> and
-                        click <strong className="text-white">Authenticate</strong>.
-                      </li>
-                      <li>
-                        Click the pop-out icon in the top-right bar to float
-                        Always On Top across all browser tabs.
-                      </li>
-                    </ol>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onOpenSoftware}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-full border border-white/15 bg-white/[0.05] px-4 py-2.5 text-xs font-bold text-white hover:bg-white/[0.1] transition-colors cursor-pointer"
-                  >
-                    <ExternalLink className="h-4 w-4 text-[#c6f527]" />
-                    <span>Open Crackpilot Web Overlay</span>
-                  </button>
-                </div>
-              </div>
-            </div>
+          {/* KNOWLEDGE ENGINE TAB */}
+          {activeTab === "knowledge" && (
+            <KnowledgeEnginePanel tokenKey={tokenState?.token} />
           )}
         </div>
       </main>

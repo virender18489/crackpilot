@@ -53,6 +53,8 @@ import {
   clearActiveProblemContextClient,
   clearOverlayAuthStorage,
   fetchTokenQuota,
+  getLocalKnowledgeEntries,
+  loadKnowledgeEntries,
   probeBackendHealth,
   resetBackendHealthCache,
   saveTargetProfile,
@@ -69,6 +71,7 @@ import type {
   AnswerLanguage,
   AnswerStyle,
   DsaTeleprompterData,
+  KnowledgeEntry,
   ProgrammingLanguage,
   QAItem,
   SessionTokenState,
@@ -303,6 +306,9 @@ export function SoftwareOverlay({
   const quotaBlockedReasonRef = useRef<string | null>(quotaBlockedReason);
   const activeProblemContextRef = useRef<ActiveProblemContext | null>(
     activeProblemContext
+  );
+  const knowledgeEntriesRef = useRef<KnowledgeEntry[]>(
+    getLocalKnowledgeEntries()
   );
   const selectedAudioInputRef = useRef<string>(selectedAudioInput);
   const speechActiveRef = useRef<boolean>(false);
@@ -641,13 +647,16 @@ export function SoftwareOverlay({
     window.addEventListener("mouseup", onMouseUp);
   };
 
-  // Hydrate exact remaining balance from backend on session launch without starting countdown
+  // Hydrate exact remaining balance & Knowledge Engine entries from backend on session launch without starting countdown
   useEffect(() => {
     if (!isSessionLive || !activeSessionToken?.token) return;
     void fetchTokenQuota(activeSessionToken.token).then((res) => {
       if (res.ok) {
         applyQuotaSnapshot(res.quota);
       }
+    });
+    void loadKnowledgeEntries(activeSessionToken.token).then((list) => {
+      knowledgeEntriesRef.current = list;
     });
   }, [isSessionLive, activeSessionToken?.token, applyQuotaSnapshot]);
 
@@ -920,11 +929,13 @@ export function SoftwareOverlay({
               };
               if (payload.meta?.engine) {
                 const eng =
-                  payload.meta.engine === "groq"
-                    ? "Groq"
-                    : payload.meta.engine === "openai"
-                      ? "OpenAI"
-                      : "AI";
+                  payload.meta.engine === "knowledge"
+                    ? "Knowledge"
+                    : payload.meta.engine === "groq"
+                      ? "Groq"
+                      : payload.meta.engine === "openai"
+                        ? "OpenAI"
+                        : "AI";
                 setLiveApiError(null);
                 setQaList((prev) =>
                   prev.map((q) => (q.id === qaId ? { ...q, engine: eng } : q))
@@ -967,17 +978,20 @@ export function SoftwareOverlay({
                   );
                 }
                 setQaList((prev) =>
-                  prev.map((q) =>
-                    q.id === qaId
-                      ? {
-                          ...q,
-                          answer: q.answer + payload.chunk,
-                          ...(measuredLatency !== undefined
-                            ? { latencyMs: measuredLatency }
-                            : {}),
-                        }
-                      : q
-                  )
+                  prev.map((q) => {
+                    if (q.id !== qaId) return q;
+                    let nextAns = q.answer + payload.chunk;
+                    if (nextAns.startsWith('"') || nextAns.startsWith("“")) {
+                      nextAns = nextAns.slice(1).trimStart();
+                    }
+                    return {
+                      ...q,
+                      answer: nextAns,
+                      ...(measuredLatency !== undefined
+                        ? { latencyMs: measuredLatency }
+                        : {}),
+                    };
+                  })
                 );
               }
               if (payload.error) {
@@ -993,7 +1007,17 @@ export function SoftwareOverlay({
               if (payload.done) {
                 setQaList((prev) =>
                   prev.map((q) =>
-                    q.id === qaId ? { ...q, isStreaming: false } : q
+                    q.id === qaId
+                      ? {
+                          ...q,
+                          answer: q.answer
+                            .trim()
+                            .replace(/^["“]+/, "")
+                            .replace(/["”]+$/, "")
+                            .trim(),
+                          isStreaming: false,
+                        }
+                      : q
                   )
                 );
               }
@@ -1004,7 +1028,19 @@ export function SoftwareOverlay({
         }
 
         setQaList((prev) =>
-          prev.map((q) => (q.id === qaId ? { ...q, isStreaming: false } : q))
+          prev.map((q) =>
+            q.id === qaId
+              ? {
+                  ...q,
+                  answer: q.answer
+                    .trim()
+                    .replace(/^["“]+/, "")
+                    .replace(/["”]+$/, "")
+                    .trim(),
+                  isStreaming: false,
+                }
+              : q
+          )
         );
       } catch (err) {
         if ((err as Error).name === "AbortError") {
@@ -1151,6 +1187,16 @@ export function SoftwareOverlay({
         .reverse()
         .map((q) => ({ question: q.question, answer: q.answer }));
 
+      const activeKnowledgePayload = knowledgeEntriesRef.current
+        .filter((e) => e.active !== false)
+        .map(({ id, question, answer, category, active }) => ({
+          id,
+          question,
+          answer,
+          category,
+          active,
+        }));
+
       await streamAnswerFromEndpoint(
         qaId,
         "/api/incoming-question",
@@ -1169,6 +1215,7 @@ export function SoftwareOverlay({
           preferredLanguage: normalizeProgrammingLanguage(cur.preferredLanguage),
           activeProblemContext: activeProblemContextRef.current,
           history: recentHistory,
+          knowledgeEntries: activeKnowledgePayload,
         },
         allowWhenPaused
       );
@@ -1206,8 +1253,18 @@ export function SoftwareOverlay({
             quota?: AccountQuotaSnapshot;
             profile?: TargetProfile;
             activeProblemContext?: ActiveProblemContext | null;
+            entries?: KnowledgeEntry[];
+            knowledgeEntries?: KnowledgeEntry[];
           };
           // NEVER auto-authenticate or overwrite activeSessionToken from SSE broadcasts
+          if (data.type === "knowledge_updated" && Array.isArray(data.entries)) {
+            knowledgeEntriesRef.current = data.entries;
+          } else if (
+            data.type === "connected" &&
+            Array.isArray(data.knowledgeEntries)
+          ) {
+            knowledgeEntriesRef.current = data.knowledgeEntries;
+          }
           if (data.type === "dsa_problem_updated" && data.activeProblemContext) {
             setActiveProblemContext(data.activeProblemContext);
             activeProblemContextRef.current = data.activeProblemContext;
@@ -1275,9 +1332,15 @@ export function SoftwareOverlay({
   }, [applyQuotaSnapshot, askQuestion, onProfileChange]);
 
   useEffect(() => {
+    void loadKnowledgeEntries().then((list) => {
+      knowledgeEntriesRef.current = list;
+    });
     const unsubLocal = subscribeLocalSync((msg) => {
-      // Only sync target profile silently; NEVER bypass authentication via BroadcastChannel
+      // Only sync target profile & knowledge engine silently; NEVER bypass authentication via BroadcastChannel
       if (msg.profile) onProfileChange(msg.profile);
+      if (msg.type === "knowledge_updated" && Array.isArray(msg.knowledgeEntries)) {
+        knowledgeEntriesRef.current = msg.knowledgeEntries;
+      }
     });
     return () => {
       unsubLocal();

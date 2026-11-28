@@ -1,6 +1,10 @@
 import { useState } from "react";
 import {
   ArrowRight,
+  AudioLines,
+  BarChart3,
+  Braces,
+  Brain,
   Calendar,
   Camera,
   Check,
@@ -8,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Code2,
   Download,
   Eye,
   FileText,
@@ -17,22 +22,25 @@ import {
   MessageCircle,
   Mic,
   Monitor,
+  Phone,
+  Play,
   QrCode,
   RefreshCw,
   Send,
+  ShieldCheck,
   Smartphone,
   Sparkles,
-  Sun,
-  Users,
+  Terminal,
   Vibrate,
+  Video,
   Zap,
-  BarChart3,
 } from "lucide-react";
 import {
   WINDOWS_EXE_FILENAME,
   WINDOWS_EXE_URL,
   type DownloadPlatform,
 } from "../data/crackpilotPackages";
+import type { CheckoutPlanPayload } from "../types";
 
 interface LandingPageProps {
   isLoggedIn: boolean;
@@ -40,6 +48,7 @@ interface LandingPageProps {
   onGoDashboard: () => void;
   onOpenTestingLab: () => void;
   onOpenSoftware: () => void;
+  onCheckoutPlan?: (plan: CheckoutPlanPayload) => void;
 }
 
 const HERO_TABS = [
@@ -93,13 +102,38 @@ const HERO_TABS = [
   },
 ];
 
-const PLATFORMS = [
-  { badge: "W", color: "bg-emerald-600", name: "Webex", sub: "Enterprise Audio" },
-  { badge: "G", color: "bg-orange-500", name: "GoToMeeting", sub: "System Loopback" },
-  { badge: "D", color: "bg-indigo-500", name: "Discord", sub: "Voice Channels" },
-  { badge: "Z", color: "bg-sky-500", name: "Zoom", sub: "Desktop & Web" },
-  { badge: "M", color: "bg-teal-500", name: "Google Meet", sub: "Browser Tab" },
-  { badge: "T", color: "bg-violet-600", name: "Microsoft Teams", sub: "System Audio" },
+interface MarqueePlatformItem {
+  id: string;
+  name: string;
+  sub: string;
+  bg: string;
+  iconColor?: string;
+  glyph?: string;
+  icon?: typeof Video;
+}
+
+const MARQUEE_ROW_1: MarqueePlatformItem[] = [
+  { id: "r1-zoom", name: "Zoom", sub: "Desktop & Web", bg: "bg-[#2D8CFF]", icon: Video },
+  { id: "r1-meet", name: "Google Meet", sub: "Browser Tab", bg: "bg-teal-500", icon: Camera },
+  { id: "r1-teams", name: "Microsoft Teams", sub: "System Audio", bg: "bg-indigo-600", glyph: "T" },
+  { id: "r1-webex", name: "Webex", sub: "Enterprise Audio", bg: "bg-emerald-600", icon: AudioLines },
+  { id: "r1-goto", name: "GoToMeeting", sub: "System Loopback", bg: "bg-orange-500", glyph: "G" },
+  { id: "r1-discord", name: "Discord", sub: "Voice Channels", bg: "bg-[#5865F2]", icon: Headphones },
+  { id: "r1-whatsapp", name: "WhatsApp", sub: "Desktop & Web Calls", bg: "bg-[#25D366]", icon: Phone },
+  { id: "r1-ai", name: "AI Interview", sub: "Live AI Screening", bg: "bg-[#b4f416]", iconColor: "text-[#050709]", icon: Sparkles },
+  { id: "r1-hirevue", name: "HireVue", sub: "AI Video Interview", bg: "bg-violet-600", icon: Play },
+];
+
+const MARQUEE_ROW_2: MarqueePlatformItem[] = [
+  { id: "r2-dsa", name: "DSA Mode", sub: "Step-by-Step Coding", bg: "bg-[#b4f416]", iconColor: "text-[#050709]", icon: Terminal },
+  { id: "r2-assess", name: "Assessment Mode", sub: "Timed Online Tests", bg: "bg-amber-500", iconColor: "text-[#050709]", icon: ShieldCheck },
+  { id: "r2-hackerrank", name: "HackerRank", sub: "Assessment Mode", bg: "bg-emerald-500", glyph: "H" },
+  { id: "r2-leetcode", name: "LeetCode", sub: "DSA Coding Mode", bg: "bg-amber-500", iconColor: "text-[#050709]", icon: Braces },
+  { id: "r2-coderpad", name: "CoderPad", sub: "Live Pair Coding", bg: "bg-rose-500", icon: Code2 },
+  { id: "r2-ai-behav", name: "AI Interview", sub: "Behavioral & Tech AI", bg: "bg-cyan-500", iconColor: "text-[#050709]", icon: Brain },
+  { id: "r2-zoom", name: "Zoom", sub: "Desktop & Web", bg: "bg-[#2D8CFF]", icon: Video },
+  { id: "r2-meet", name: "Google Meet", sub: "Browser Tab", bg: "bg-teal-500", icon: Camera },
+  { id: "r2-teams", name: "Microsoft Teams", sub: "System Audio", bg: "bg-indigo-600", glyph: "T" },
 ];
 
 const TESTIMONIALS = [
@@ -298,8 +332,57 @@ const FAQ_ITEMS = [
   },
 ];
 
-function computePricing(hours: number, currency: "INR" | "USD") {
-  // Progressive volume discount from 0% at 1 hr up to ~68.7% at 40 hrs (21% off at 3 hrs -> ₹1,894)
+interface PricingStep {
+  index: number;
+  durationMinutes: number;
+  hours: number;
+  captureQuota: number;
+  headingNumber: string;
+  headingUnit: string;
+  planLabel: string;
+}
+
+// 41 discrete steps: index 0 = 30 Mins (10 captures), index 1..40 = 1..40 Hours (20..800 captures)
+const PRICING_STEPS: PricingStep[] = [
+  {
+    index: 0,
+    durationMinutes: 30,
+    hours: 0.5,
+    captureQuota: 10,
+    headingNumber: "30",
+    headingUnit: "Mins",
+    planLabel: "30 Mins",
+  },
+  ...Array.from({ length: 40 }, (_, i) => {
+    const h = i + 1;
+    return {
+      index: h,
+      durationMinutes: h * 60,
+      hours: h,
+      captureQuota: h * 20,
+      headingNumber: String(h),
+      headingUnit: h === 1 ? "Hour" : "Hours",
+      planLabel: h === 1 ? "1 Hour" : `${h} Hours`,
+    };
+  }),
+];
+
+function computePricingForStep(step: PricingStep, currency: "INR" | "USD") {
+  const sym = currency === "INR" ? "₹" : "$";
+
+  // Step 0: Starting 30-Minute Pack (₹499 INR / $6 USD, 10 Captures)
+  if (step.index === 0) {
+    const total = currency === "INR" ? 499 : 6;
+    return {
+      original: total,
+      total,
+      discountPct: 0,
+      effectiveRateLabel: `${sym}${total.toLocaleString()} / 30 mins`,
+    };
+  }
+
+  // Steps 1..40: Progressive volume discount from 0% at 1 hr (₹799) up to 68.7% at 40 hrs
+  const hours = step.hours;
   const baseUnit = currency === "INR" ? 799 : 10;
   let discountPct = 0;
   if (hours === 1) discountPct = 0;
@@ -314,7 +397,12 @@ function computePricing(hours: number, currency: "INR" | "USD") {
   const original = Math.round(hours * baseUnit);
   const total = Math.round(original * (1 - discountPct / 100));
   const perHour = Math.round(total / hours);
-  return { original, total, perHour, discountPct: Math.round(discountPct) };
+  return {
+    original,
+    total,
+    discountPct: Math.round(discountPct),
+    effectiveRateLabel: `${sym}${perHour.toLocaleString()}/hour`,
+  };
 }
 
 export function LandingPage({
@@ -323,12 +411,13 @@ export function LandingPage({
   onGoDashboard,
   onOpenTestingLab,
   onOpenSoftware,
+  onCheckoutPlan,
 }: LandingPageProps) {
   const [heroTab, setHeroTab] = useState(0);
   const [roleTab, setRoleTab] = useState(0);
   const [testimonialOffset, setTestimonialOffset] = useState(0);
   const [currency, setCurrency] = useState<"INR" | "USD">("INR");
-  const [hours, setHours] = useState(3);
+  const [stepIndex, setStepIndex] = useState(0);
   const [openFaq, setOpenFaq] = useState<number>(0);
   const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
 
@@ -344,12 +433,40 @@ export function LandingPage({
 
   const activeHero = HERO_TABS[heroTab];
   const activeRole = ROLE_TABS[roleTab];
-  const price = computePricing(hours, currency);
+  const activeStep = PRICING_STEPS[stepIndex] ?? PRICING_STEPS[0];
+  const price = computePricingForStep(activeStep, currency);
   const sym = currency === "INR" ? "₹" : "$";
 
   const visibleTestimonials = [0, 1, 2].map(
     (idx) => TESTIMONIALS[(testimonialOffset + idx) % TESTIMONIALS.length]
   );
+
+  const handleCheckoutClick = () => {
+    const payload: CheckoutPlanPayload = {
+      stepIndex: activeStep.index,
+      planLabel: activeStep.planLabel,
+      durationMinutes: activeStep.durationMinutes,
+      captureQuota: activeStep.captureQuota,
+      currency,
+      totalAmount: price.total,
+      effectiveRateLabel: price.effectiveRateLabel,
+    };
+    try {
+      window.localStorage.setItem(
+        "crackpilot_pending_checkout_v1",
+        JSON.stringify(payload)
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    if (onCheckoutPlan) {
+      onCheckoutPlan(payload);
+    } else if (isLoggedIn) {
+      onGoDashboard();
+    } else {
+      onGoLogin();
+    }
+  };
 
   const handleDemoSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -429,15 +546,7 @@ export function LandingPage({
           </nav>
 
           {/* Right Actions */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenTestingLab}
-              title="Practice Mode / Testing Lab"
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-[#0d1117] text-zinc-300 hover:text-white hover:border-white/25 transition-colors cursor-pointer"
-            >
-              <Sun className="h-3.5 w-3.5" />
-            </button>
+          <div className="flex items-center shrink-0">
             <button
               type="button"
               onClick={onGoLogin}
@@ -599,30 +708,72 @@ export function LandingPage({
         </div>
       </section>
 
-      {/* Platform Strip (final-1) */}
-      <section className="border-y border-white/[0.07] bg-[#070a0e] py-8">
-        <div className="mx-auto max-w-6xl px-5 space-y-5">
-          <p className="text-center text-xs font-medium text-zinc-400">
-            Works alongside every desktop and browser interview platform
+      {/* UNIVERSAL COMPATIBILITY — Dual-Row Continuous Infinite Marquee */}
+      <section className="overflow-x-hidden border-y border-white/[0.07] bg-[#070a0e] py-12">
+        <div className="mx-auto max-w-6xl px-5 text-center space-y-2 mb-8">
+          <p className="font-mono text-[11px] font-bold uppercase tracking-[0.22em] text-[#b4f416]">
+            UNIVERSAL COMPATIBILITY
           </p>
-          <div className="flex flex-wrap items-center justify-center gap-3">
-            {PLATFORMS.map((p) => (
-              <div
-                key={p.name}
-                className="inline-flex items-center gap-2.5 rounded-xl border border-white/[0.08] bg-[#0c1015] px-4 py-2.5 text-xs"
-              >
-                <span
-                  className={`flex h-5 w-5 items-center justify-center rounded ${p.color} text-[10px] font-bold text-white`}
-                >
-                  {p.badge}
-                </span>
-                <span className="font-semibold text-white">{p.name}</span>
-                <span className="text-zinc-600">·</span>
-                <span className="font-mono text-[11px] text-zinc-400">
-                  {p.sub}
-                </span>
-              </div>
-            ))}
+          <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
+            Works with All Interview Platforms
+          </h2>
+        </div>
+
+        <div className="cp-marquee-mask w-full overflow-hidden space-y-3.5">
+          {/* Row 1: Live Video, Voice & AI Interview Platforms */}
+          <div className="cp-marquee-row w-full overflow-hidden">
+            <div className="cp-marquee-track-left flex items-center gap-3.5 pr-3.5">
+              {[...MARQUEE_ROW_1, ...MARQUEE_ROW_1].map((p, idx) => {
+                const IconComp = p.icon;
+                return (
+                  <div
+                    key={`${p.id}-${idx}`}
+                    className="inline-flex shrink-0 items-center gap-2.5 rounded-xl border border-[#1e2433] bg-[#11141c] px-4 py-2.5 text-xs shadow-sm hover:border-[#b4f416]/40 transition-colors"
+                  >
+                    <span
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${p.bg} ${p.iconColor || "text-white"} text-[11px] font-extrabold`}
+                    >
+                      {IconComp ? <IconComp className="h-3.5 w-3.5" /> : p.glyph}
+                    </span>
+                    <span className="font-semibold text-white whitespace-nowrap">
+                      {p.name}
+                    </span>
+                    <span className="text-zinc-600">·</span>
+                    <span className="font-mono text-[11px] text-zinc-400 whitespace-nowrap">
+                      {p.sub}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Row 2: DSA Mode, Assessment Mode & Coding Platforms (opposite direction) */}
+          <div className="cp-marquee-row w-full overflow-hidden">
+            <div className="cp-marquee-track-right flex items-center gap-3.5 pr-3.5">
+              {[...MARQUEE_ROW_2, ...MARQUEE_ROW_2].map((p, idx) => {
+                const IconComp = p.icon;
+                return (
+                  <div
+                    key={`${p.id}-${idx}`}
+                    className="inline-flex shrink-0 items-center gap-2.5 rounded-xl border border-[#1e2433] bg-[#11141c] px-4 py-2.5 text-xs shadow-sm hover:border-[#b4f416]/40 transition-colors"
+                  >
+                    <span
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md ${p.bg} ${p.iconColor || "text-white"} text-[11px] font-extrabold`}
+                    >
+                      {IconComp ? <IconComp className="h-3.5 w-3.5" /> : p.glyph}
+                    </span>
+                    <span className="font-semibold text-white whitespace-nowrap">
+                      {p.name}
+                    </span>
+                    <span className="text-zinc-600">·</span>
+                    <span className="font-mono text-[11px] text-zinc-400 whitespace-nowrap">
+                      {p.sub}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       </section>
@@ -1632,10 +1783,10 @@ export function LandingPage({
                 </p>
                 <div className="mt-1 flex items-baseline gap-2">
                   <span className="text-4xl font-extrabold text-[#0c100d] tabular-nums">
-                    {hours}
+                    {activeStep.headingNumber}
                   </span>
                   <span className="text-lg font-medium text-[#545a4f]">
-                    {hours === 1 ? "Hour" : "Hours"}
+                    {activeStep.headingUnit}
                   </span>
                 </div>
               </div>
@@ -1648,7 +1799,7 @@ export function LandingPage({
             <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[#dce8af] bg-[#f8fce8] px-3 py-1 text-[#4c640c]">
                 <Zap className="h-3 w-3" />
-                {hours * 20} Screen Captures &amp; Written Questions (20/hr)
+                {activeStep.captureQuota} Screen Captures &amp; Written Questions (20/hr)
               </span>
               <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-emerald-700">
                 <Mic className="h-3 w-3" />
@@ -1662,18 +1813,20 @@ export function LandingPage({
               )}
             </div>
 
-            {/* Interactive Hour Slider */}
+            {/* 41-Step Discrete Pricing Slider (Step 0 = 30 Mins -> Step 40 = 40 Hours) */}
             <div className="rounded-xl border border-[#e6e9de] bg-[#f3f5ee] p-4 space-y-2.5">
               <input
                 type="range"
-                min={1}
+                min={0}
                 max={40}
-                value={hours}
-                onChange={(e) => setHours(Number(e.target.value))}
+                step={1}
+                value={stepIndex}
+                onChange={(e) => setStepIndex(Number(e.target.value))}
+                aria-label="Select interview time pack from 30 minutes to 40 hours"
                 className="w-full accent-[#b8e81c] cursor-pointer"
               />
               <div className="flex items-center justify-between text-[11px] font-semibold text-[#3c4337]">
-                <span>1 Hr (20 Qs)</span>
+                <span>30 Mins (10 Qs)</span>
                 <span>40 Hrs (800 Qs · Up to 68.7% Off)</span>
               </div>
             </div>
@@ -1712,8 +1865,7 @@ export function LandingPage({
               <div className="text-right">
                 <p className="text-[11px] text-[#6d7367]">Effective rate:</p>
                 <p className="text-sm font-bold text-[#526c0c] tabular-nums">
-                  {sym}
-                  {price.perHour.toLocaleString()}/hour
+                  {price.effectiveRateLabel}
                 </p>
               </div>
             </div>
@@ -1735,7 +1887,7 @@ export function LandingPage({
 
             <button
               type="button"
-              onClick={isLoggedIn ? onGoDashboard : onGoLogin}
+              onClick={handleCheckoutClick}
               className="w-full inline-flex items-center justify-center gap-2 rounded-full bg-[#c6f527] py-3.5 text-sm font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer"
             >
               <span>
@@ -1747,9 +1899,9 @@ export function LandingPage({
         </div>
       </section>
 
-      {/* SECTION 12: FAQ + PARTNER + FINAL CTA (bottom of final-4 + final-5, dark) */}
+      {/* SECTION 12: FAQ (dark) */}
       <section id="faq" className="bg-[#050709] py-20">
-        <div className="mx-auto max-w-4xl px-5 space-y-16">
+        <div className="mx-auto max-w-4xl px-5">
           {/* FAQ Accordion */}
           <div className="space-y-8">
             <h2 className="text-center text-3xl sm:text-4xl font-extrabold tracking-tight text-white">
@@ -1781,67 +1933,6 @@ export function LandingPage({
                   </div>
                 );
               })}
-            </div>
-          </div>
-
-          {/* Partner Banner */}
-          <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3.5 max-w-xl">
-              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#18220f] text-[#c6f527] shrink-0">
-                <Users className="h-5 w-5" />
-              </span>
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-white">
-                  Coach candidates or run a placement community? Earn recurring
-                  payouts.
-                </h3>
-                <p className="text-xs leading-relaxed text-zinc-400">
-                  Refer job seekers with your custom partner code, track
-                  conversions in real time, and earn 25% commission on every
-                  credit pack purchased.
-                </p>
-              </div>
-            </div>
-            <a
-              href="#demo"
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#c6f527]/35 bg-[#151e0c] px-5 py-2.5 text-xs font-semibold text-[#c6f527] hover:bg-[#1e2c11] transition-colors"
-            >
-              <span>Apply as Partner</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </a>
-          </div>
-
-          {/* Pre-Footer Lime-Glow Banner */}
-          <div
-            className="rounded-2xl border border-white/[0.08] p-8 sm:p-12 space-y-5"
-            style={{
-              background:
-                "radial-gradient(ellipse 65% 110% at 92% 20%, rgba(132, 184, 24, 0.35), rgba(11, 15, 20, 1) 70%)",
-            }}
-          >
-            <h2 className="max-w-xl text-3xl sm:text-4xl font-extrabold tracking-tight text-white leading-[1.08]">
-              Walk into your next interview with your sharpest stories at eye
-              level.
-            </h2>
-            <p className="max-w-lg text-sm leading-relaxed text-zinc-300">
-              Create your workspace, test audio loopback in Practice Mode, and
-              keep pay-per-use hours ready whenever the next loop is scheduled.
-            </p>
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <button
-                type="button"
-                onClick={isLoggedIn ? onGoDashboard : onGoLogin}
-                className="inline-flex items-center gap-2 rounded-full border border-[#c6f527]/40 bg-[#1a250e] px-5 py-2.5 text-xs font-semibold text-[#c6f527] hover:bg-[#c6f527] hover:text-black transition-colors cursor-pointer"
-              >
-                <span>Create Free Account</span>
-                <ArrowRight className="h-3.5 w-3.5" />
-              </button>
-              <a
-                href="#demo"
-                className="inline-flex items-center gap-2 rounded-lg border border-white/15 bg-white/[0.06] px-5 py-2.5 text-xs font-semibold text-white hover:bg-white/[0.12] transition-colors"
-              >
-                Book a 15-min Demo
-              </a>
             </div>
           </div>
         </div>

@@ -1,8 +1,11 @@
 import type {
   AccountQuotaSnapshot,
   ActiveProblemContext,
+  CheckoutPlanPayload,
   DsaAssessmentType,
   DsaTeleprompterData,
+  KnowledgeCategory,
+  KnowledgeEntry,
   OaQuestionKind,
   SessionTokenState,
   TargetProfile,
@@ -32,6 +35,8 @@ const STORAGE_KEYS = {
   user: "crackpilot_user_v1",
   token: "crackpilot_token_v1",
   profile: "crackpilot_profile_v1",
+  knowledge: "crackpilot_knowledge_v1",
+  pendingCheckout: "crackpilot_pending_checkout_v1",
 } as const;
 
 const SYNC_CHANNEL_NAME = "crackpilot_live_sync_v1";
@@ -41,6 +46,7 @@ export interface SyncPayload {
   user?: UserAccount | null;
   token?: SessionTokenState | null;
   profile?: TargetProfile;
+  knowledgeEntries?: KnowledgeEntry[];
   question?: string;
 }
 
@@ -143,6 +149,11 @@ export function subscribeLocalSync(
     } else if (ev.key === STORAGE_KEYS.profile) {
       const profile = readStorage<TargetProfile>(STORAGE_KEYS.profile);
       if (profile) handler({ profile });
+    } else if (ev.key === STORAGE_KEYS.knowledge) {
+      const knowledgeEntries = readStorage<KnowledgeEntry[]>(STORAGE_KEYS.knowledge);
+      if (Array.isArray(knowledgeEntries)) {
+        handler({ type: "knowledge_updated", knowledgeEntries });
+      }
     }
   };
   window.addEventListener("storage", onStorage);
@@ -790,3 +801,274 @@ export async function analyzeDsaProblemClient(params: {
     summaryMarkdown: data.summaryMarkdown || "",
   };
 }
+
+// =========================================================================
+// Knowledge Engine CRUD + Local/Backend Real-Time Sync
+// =========================================================================
+
+const VALID_KNOWLEDGE_CATEGORIES = new Set<KnowledgeCategory>([
+  "Technical",
+  "Project / Architecture",
+  "Coding / DSA",
+  "Behavioral / HR",
+]);
+
+function normalizeKnowledgeCategory(raw?: string): KnowledgeCategory {
+  if (raw && VALID_KNOWLEDGE_CATEGORIES.has(raw as KnowledgeCategory)) {
+    return raw as KnowledgeCategory;
+  }
+  return "Technical";
+}
+
+export function getLocalKnowledgeEntries(): KnowledgeEntry[] {
+  const saved = readStorage<KnowledgeEntry[]>(STORAGE_KEYS.knowledge);
+  return Array.isArray(saved) ? saved : [];
+}
+
+function persistLocalKnowledgeEntries(entries: KnowledgeEntry[]): void {
+  writeStorage(STORAGE_KEYS.knowledge, entries);
+  broadcastLocalSync({ type: "knowledge_updated", knowledgeEntries: entries });
+}
+
+export async function loadKnowledgeEntries(
+  tokenKey?: string
+): Promise<KnowledgeEntry[]> {
+  const query = tokenKey?.trim()
+    ? `?token=${encodeURIComponent(tokenKey.trim())}`
+    : "";
+  const res = await tryApiJson<{ ok?: boolean; entries?: KnowledgeEntry[] }>(
+    `/api/knowledge${query}`,
+    { cache: "no-store" }
+  );
+
+  if (res.reachable && res.ok && Array.isArray(res.data.entries)) {
+    writeStorage(STORAGE_KEYS.knowledge, res.data.entries);
+    return res.data.entries;
+  }
+
+  return getLocalKnowledgeEntries();
+}
+
+export async function createKnowledgeEntry(input: {
+  question: string;
+  answer: string;
+  category: KnowledgeCategory;
+  tokenKey?: string;
+}): Promise<{ entry: KnowledgeEntry; entries: KnowledgeEntry[] }> {
+  const cleanQuestion = input.question.trim();
+  const cleanAnswer = input.answer.trim();
+  const category = normalizeKnowledgeCategory(input.category);
+
+  const res = await tryApiJson<{
+    ok?: boolean;
+    entry?: KnowledgeEntry;
+    entries?: KnowledgeEntry[];
+    error?: string;
+  }>("/api/knowledge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      question: cleanQuestion,
+      answer: cleanAnswer,
+      category,
+      active: true,
+      tokenKey: input.tokenKey,
+    }),
+  });
+
+  if (res.reachable && res.ok && res.data.entry && Array.isArray(res.data.entries)) {
+    persistLocalKnowledgeEntries(res.data.entries);
+    return { entry: res.data.entry, entries: res.data.entries };
+  }
+
+  const now = new Date().toISOString();
+  const localEntry: KnowledgeEntry = {
+    id: `ke-${randomHex(8).toLowerCase()}`,
+    question: cleanQuestion,
+    answer: cleanAnswer,
+    category,
+    active: true,
+    tokenKey: input.tokenKey,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const next = [localEntry, ...getLocalKnowledgeEntries()];
+  persistLocalKnowledgeEntries(next);
+  return { entry: localEntry, entries: next };
+}
+
+export async function bulkImportKnowledgeEntries(
+  items: Array<{ question: string; answer: string; category?: KnowledgeCategory }>,
+  defaultCategory: KnowledgeCategory = "Technical",
+  tokenKey?: string
+): Promise<{ importedCount: number; entries: KnowledgeEntry[] }> {
+  const cleaned = items
+    .map((item) => ({
+      question: item.question.trim(),
+      answer: item.answer.trim(),
+      category: normalizeKnowledgeCategory(item.category || defaultCategory),
+    }))
+    .filter((item) => item.question.length > 0 && item.answer.length > 0);
+
+  if (cleaned.length === 0) {
+    return { importedCount: 0, entries: getLocalKnowledgeEntries() };
+  }
+
+  const res = await tryApiJson<{
+    ok?: boolean;
+    importedCount?: number;
+    entries?: KnowledgeEntry[];
+    error?: string;
+  }>("/api/knowledge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      items: cleaned,
+      category: defaultCategory,
+      tokenKey,
+    }),
+  });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.entries)) {
+    persistLocalKnowledgeEntries(res.data.entries);
+    return {
+      importedCount: res.data.importedCount ?? cleaned.length,
+      entries: res.data.entries,
+    };
+  }
+
+  const now = new Date().toISOString();
+  const created: KnowledgeEntry[] = cleaned.map((item) => ({
+    id: `ke-${randomHex(8).toLowerCase()}`,
+    question: item.question,
+    answer: item.answer,
+    category: item.category,
+    active: true,
+    tokenKey,
+    createdAt: now,
+    updatedAt: now,
+  }));
+  const next = [...created, ...getLocalKnowledgeEntries()];
+  persistLocalKnowledgeEntries(next);
+  return { importedCount: created.length, entries: next };
+}
+
+export async function updateKnowledgeEntry(
+  id: string,
+  patch: Partial<Pick<KnowledgeEntry, "question" | "answer" | "category" | "active">>
+): Promise<KnowledgeEntry[]> {
+  const res = await tryApiJson<{
+    ok?: boolean;
+    entries?: KnowledgeEntry[];
+    error?: string;
+  }>(`/api/knowledge/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.entries)) {
+    persistLocalKnowledgeEntries(res.data.entries);
+    return res.data.entries;
+  }
+
+  const now = new Date().toISOString();
+  const next = getLocalKnowledgeEntries().map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          ...(patch.question !== undefined ? { question: patch.question.trim() } : {}),
+          ...(patch.answer !== undefined ? { answer: patch.answer.trim() } : {}),
+          ...(patch.category !== undefined
+            ? { category: normalizeKnowledgeCategory(patch.category) }
+            : {}),
+          ...(typeof patch.active === "boolean" ? { active: patch.active } : {}),
+          updatedAt: now,
+        }
+      : item
+  );
+  persistLocalKnowledgeEntries(next);
+  return next;
+}
+
+export async function deleteKnowledgeEntry(id: string): Promise<KnowledgeEntry[]> {
+  const res = await tryApiJson<{
+    ok?: boolean;
+    entries?: KnowledgeEntry[];
+    error?: string;
+  }>(`/api/knowledge/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.entries)) {
+    persistLocalKnowledgeEntries(res.data.entries);
+    return res.data.entries;
+  }
+
+  const next = getLocalKnowledgeEntries().filter((item) => item.id !== id);
+  persistLocalKnowledgeEntries(next);
+  return next;
+}
+
+// =========================================================================
+// Pricing Checkout Pack Persistence & Credit Allocation
+// =========================================================================
+
+export function getPendingCheckoutPlan(): CheckoutPlanPayload | null {
+  return readStorage<CheckoutPlanPayload>(STORAGE_KEYS.pendingCheckout);
+}
+
+export function savePendingCheckoutPlan(plan: CheckoutPlanPayload | null): void {
+  writeStorage(STORAGE_KEYS.pendingCheckout, plan);
+}
+
+export async function applyCheckoutPlanToSession(
+  plan: CheckoutPlanPayload,
+  currentToken: SessionTokenState | null
+): Promise<SessionTokenState> {
+  const res = await tryApiJson<{
+    ok?: boolean;
+    token?: SessionTokenState;
+    error?: string;
+  }>("/api/checkout/apply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...plan,
+      token: currentToken?.token,
+    }),
+  });
+
+  if (res.reachable && res.ok && res.data.token) {
+    writeStorage(STORAGE_KEYS.token, res.data.token);
+    savePendingCheckoutPlan(null);
+    broadcastLocalSync({ type: "quota_updated", token: res.data.token });
+    return res.data.token;
+  }
+
+  // Local fallback allocation
+  const baseToken: SessionTokenState = currentToken ?? {
+    token: `CP-${randomHex(6)}-${randomHex(6)}-${randomHex(4)}`,
+    createdAt: new Date().toISOString(),
+    authenticated: false,
+    sessionActive: false,
+  };
+  const nextQuota = buildDefaultQuotaSnapshot(
+    baseToken.token,
+    plan.durationMinutes * 60
+  );
+  nextQuota.planType = plan.durationMinutes <= 30 ? "Starter" : "Pro Plan";
+  nextQuota.paymentStatus = "Paid";
+  nextQuota.captureLimit = plan.captureQuota;
+  nextQuota.promptLimit = plan.captureQuota;
+
+  const updated: SessionTokenState = {
+    ...baseToken,
+    quota: nextQuota,
+  };
+  writeStorage(STORAGE_KEYS.token, updated);
+  savePendingCheckoutPlan(null);
+  broadcastLocalSync({ type: "quota_updated", token: updated });
+  return updated;
+}
+

@@ -27,11 +27,16 @@ import {
   resolveActiveGroqChatModel,
   streamGroqChatCompletion,
 } from "./groqHelper.ts";
+import {
+  type MatchableKnowledgeEntry,
+  matchKnowledgeEntry,
+} from "./knowledgeMatcher.ts";
 import { buildDeepgramLiveWsUrl } from "./sttConfig.ts";
 
 export interface LiveQaContextProvider {
   getProfile: () => TargetProfile;
   getActiveProblem: () => ActiveProblemContext | null;
+  getKnowledgeEntries?: () => MatchableKnowledgeEntry[];
 }
 
 const DEEPGRAM_WS_URL = buildDeepgramLiveWsUrl("en-IN");
@@ -326,6 +331,24 @@ export function attachLiveQaWebSocketServer(
           });
         };
 
+        // Priority 0: Knowledge Engine custom Q&A instant match
+        const knowledgeMatch = matchKnowledgeEntry(
+          trimmed,
+          contextProvider?.getKnowledgeEntries?.()
+        );
+        if (knowledgeMatch) {
+          emitDelta(knowledgeMatch.entry.answer);
+          conversationHistory.push(
+            { role: "user", content: trimmed },
+            { role: "assistant", content: knowledgeMatch.entry.answer.trim() }
+          );
+          if (conversationHistory.length > 8) {
+            conversationHistory.splice(0, conversationHistory.length - 8);
+          }
+          sendJson(clientWs, { type: "answer_done", turnId });
+          return;
+        }
+
         // Try Pipeline A (Groq dynamic active chat model) first
         let answered = false;
         if (groqKey) {
@@ -333,7 +356,8 @@ export function attachLiveQaWebSocketServer(
             const { emittedChars } = await streamGroqChatCompletion({
               apiKey: groqKey,
               signal: abortController.signal,
-              temperature: 0.75,
+              temperature: 0.72,
+              topP: 0.9,
               maxTokens: 220,
               messages: [
                 { role: "system", content: systemPrompt },
@@ -369,7 +393,8 @@ export function attachLiveQaWebSocketServer(
               contents: geminiPrompt,
               config: {
                 systemInstruction: systemPrompt,
-                temperature: 0.75,
+                temperature: 0.72,
+                topP: 0.9,
                 maxOutputTokens: 240,
                 thinkingConfig: { thinkingBudget: 0 },
               },

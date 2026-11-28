@@ -63,3 +63,59 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Dual-Row Continuous Infinite Platform Marquee (GPU-Accelerated) */
+@keyframes cp-marquee-left {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes cp-marquee-right {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.cp-marquee-mask {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 8%,
+    black 92%,
+    transparent
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 8%,
+    black 92%,
+    transparent
+  );
+}
+
+.cp-marquee-track-left {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: cp-marquee-left 36s linear infinite;
+}
+
+.cp-marquee-track-right {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+  animation: cp-marquee-right 38s linear infinite;
+}
+
+.cp-marquee-row:hover .cp-marquee-track-left,
+.cp-marquee-row:hover .cp-marquee-track-right {
+  animation-play-state: paused;
+}
+

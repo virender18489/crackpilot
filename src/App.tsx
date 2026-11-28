@@ -8,13 +8,16 @@ import { SoftwareOverlay } from "./components/SoftwareOverlay";
 import { apiUrl, isDesktopApp } from "./lib/api";
 import {
   clearOverlayAuthStorage,
+  getPendingCheckoutPlan,
   hydrateWorkspaceState,
   logoutAccount,
   probeBackendHealth,
+  savePendingCheckoutPlan,
   subscribeLocalSync,
 } from "./lib/clientStore";
 import type {
   AccountQuotaSnapshot,
+  CheckoutPlanPayload,
   DashboardTab,
   RootView,
   SessionTokenState,
@@ -67,7 +70,13 @@ function getViewFromLocation(): RootView {
     if (pathname === "/admin" || mode === "admin") return "admin";
     if (pathname === "/overlay" || pathname === "/software" || mode === "software")
       return "software";
-    if (pathname === "/dashboard" || mode === "dashboard") return "dashboard";
+    if (
+      pathname === "/dashboard" ||
+      pathname === "/dashboard/knowledge" ||
+      pathname === "/dashboard/profile" ||
+      mode === "dashboard"
+    )
+      return "dashboard";
     if (pathname === "/login" || mode === "login") return "login";
     if (isDesktopApp()) return "software";
     return "landing";
@@ -76,17 +85,32 @@ function getViewFromLocation(): RootView {
   }
 }
 
+function getInitialDashboardTab(): DashboardTab {
+  if (typeof window === "undefined") return "overview";
+  const pathname = (window.location?.pathname || "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+  if (pathname === "/dashboard/knowledge") return "knowledge";
+  if (pathname === "/dashboard/profile") return "profile";
+  return "overview";
+}
+
 export default function App() {
   const [view, setView] = useState<RootView>(getViewFromLocation);
-  const [dashboardTab, setDashboardTab] = useState<DashboardTab>("overview");
+  const [dashboardTab, setDashboardTab] = useState<DashboardTab>(
+    getInitialDashboardTab
+  );
   const [user, setUser] = useState<UserAccount | null>(null);
   const [tokenState, setTokenState] = useState<SessionTokenState | null>(null);
   const [profile, setProfile] = useState<TargetProfile>(DEFAULT_PROFILE);
+  const [pendingCheckoutPlan, setPendingCheckoutPlan] =
+    useState<CheckoutPlanPayload | null>(() => getPendingCheckoutPlan());
 
   // Keep view synced with browser Back/Forward navigation
   useEffect(() => {
     const onPopState = () => {
       setView(getViewFromLocation());
+      setDashboardTab(getInitialDashboardTab());
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -260,6 +284,11 @@ export default function App() {
         onTabChange={setDashboardTab}
         tokenState={tokenState}
         profile={profile}
+        pendingCheckoutPlan={pendingCheckoutPlan}
+        onClearPendingCheckoutPlan={() => {
+          savePendingCheckoutPlan(null);
+          setPendingCheckoutPlan(null);
+        }}
         onTokenChange={setTokenState}
         onProfileChange={setProfile}
         onOpenSoftware={() => setView("software")}
@@ -278,10 +307,20 @@ export default function App() {
         navigateClean("dashboard", "/");
       }}
       onOpenTestingLab={() => {
-        setDashboardTab("testing");
+        setDashboardTab("knowledge");
         navigateClean("dashboard", "/");
       }}
       onOpenSoftware={() => setView("software")}
+      onCheckoutPlan={(plan) => {
+        savePendingCheckoutPlan(plan);
+        setPendingCheckoutPlan(plan);
+        if (user) {
+          setDashboardTab("overview");
+          navigateClean("dashboard", "/");
+        } else {
+          setView("login");
+        }
+      }}
     />
   );
 }

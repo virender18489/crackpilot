@@ -23,6 +23,10 @@ import {
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
 import { streamGroqChatCompletion } from "./server/groqHelper.ts";
+import {
+  type MatchableKnowledgeEntry,
+  matchKnowledgeEntry,
+} from "./server/knowledgeMatcher.ts";
 import { sanitizePhoneticQuestion } from "./server/phoneticSanitizer.ts";
 import {
   buildDeepgramLiveWsUrl,
@@ -34,6 +38,8 @@ import type {
   ActiveProblemContext,
   AnswerStyle,
   DsaAssessmentType,
+  KnowledgeCategory,
+  KnowledgeEntry,
   OaQuestionKind,
   ProgrammingLanguage,
 } from "./src/types.ts";
@@ -120,6 +126,70 @@ let activeProfile: StoredProfile = {
   preferredLanguage: "Python",
   updatedAt: new Date().toISOString(),
 };
+
+const VALID_KNOWLEDGE_CATEGORIES = new Set<KnowledgeCategory>([
+  "Technical",
+  "Project / Architecture",
+  "Coding / DSA",
+  "Behavioral / HR",
+]);
+
+function normalizeKnowledgeCategory(raw?: string): KnowledgeCategory {
+  if (raw && VALID_KNOWLEDGE_CATEGORIES.has(raw as KnowledgeCategory)) {
+    return raw as KnowledgeCategory;
+  }
+  return "Technical";
+}
+
+const KNOWLEDGE_STORE_DIR = path.resolve(__dirname, "data");
+const KNOWLEDGE_STORE_FILE = path.join(KNOWLEDGE_STORE_DIR, "knowledge-engine.json");
+
+function loadKnowledgeStoreFromDisk(): KnowledgeEntry[] {
+  try {
+    if (!fs.existsSync(KNOWLEDGE_STORE_FILE)) return [];
+    const raw = fs.readFileSync(KNOWLEDGE_STORE_FILE, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is KnowledgeEntry =>
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            typeof (item as KnowledgeEntry).id === "string" &&
+            typeof (item as KnowledgeEntry).question === "string" &&
+            typeof (item as KnowledgeEntry).answer === "string"
+        )
+    );
+  } catch (err) {
+    console.warn("[Knowledge Engine] Could not load persisted store:", err);
+    return [];
+  }
+}
+
+let knowledgeEntries: KnowledgeEntry[] = loadKnowledgeStoreFromDisk();
+
+function saveKnowledgeStoreToDisk(): void {
+  try {
+    if (!fs.existsSync(KNOWLEDGE_STORE_DIR)) {
+      fs.mkdirSync(KNOWLEDGE_STORE_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      KNOWLEDGE_STORE_FILE,
+      JSON.stringify(knowledgeEntries, null, 2),
+      "utf8"
+    );
+  } catch (err) {
+    console.warn("[Knowledge Engine] Could not write persisted store:", err);
+  }
+}
+
+function getScopedKnowledgeEntries(tokenKey?: string): KnowledgeEntry[] {
+  const cleanTok = (tokenKey || "").trim();
+  if (!cleanTok) return knowledgeEntries;
+  return knowledgeEntries.filter(
+    (entry) => !entry.tokenKey || entry.tokenKey === cleanTok
+  );
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -283,7 +353,7 @@ async function startServer() {
       return;
     }
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
     if (req.method === "OPTIONS") {
       res.status(204).end();
@@ -905,6 +975,196 @@ async function startServer() {
     res.json({ ok: true, profile: activeProfile });
   });
 
+  // =========================================================================
+  // Knowledge Engine CRUD Routes (Synced live with Overlay & AI pipeline)
+  // =========================================================================
+  app.get("/api/knowledge", (req, res) => {
+    const tokenKey = String(req.query.token || "").trim();
+    const scoped = getScopedKnowledgeEntries(tokenKey);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, entries: scoped });
+  });
+
+  app.post("/api/knowledge", (req, res) => {
+    const body = (req.body || {}) as {
+      question?: string;
+      answer?: string;
+      category?: string;
+      active?: boolean;
+      tokenKey?: string;
+      items?: Array<{ question?: string; answer?: string; category?: string }>;
+    };
+
+    const tokenKey = typeof body.tokenKey === "string" && body.tokenKey.trim()
+      ? body.tokenKey.trim()
+      : undefined;
+
+    if (Array.isArray(body.items)) {
+      const defaultCategory = normalizeKnowledgeCategory(body.category);
+      const now = new Date().toISOString();
+      const created: KnowledgeEntry[] = [];
+      for (const rawItem of body.items) {
+        const q = String(rawItem?.question || "").trim();
+        const a = String(rawItem?.answer || "").trim();
+        if (!q || !a) continue;
+        created.push({
+          id: `ke-${crypto.randomBytes(4).toString("hex")}`,
+          question: q,
+          answer: a,
+          category: normalizeKnowledgeCategory(rawItem?.category || defaultCategory),
+          active: true,
+          tokenKey,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (created.length === 0) {
+        res.status(400).json({ error: "No valid Q&A pairs found to import." });
+        return;
+      }
+      knowledgeEntries = [...created, ...knowledgeEntries];
+      saveKnowledgeStoreToDisk();
+      const scoped = getScopedKnowledgeEntries(tokenKey);
+      broadcastEvent({ type: "knowledge_updated", entries: knowledgeEntries });
+      res.status(201).json({
+        ok: true,
+        importedCount: created.length,
+        entries: scoped,
+      });
+      return;
+    }
+
+    const q = String(body.question || "").trim();
+    const a = String(body.answer || "").trim();
+    if (!q || !a) {
+      res.status(400).json({ error: "Both question and prepared answer are required." });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const entry: KnowledgeEntry = {
+      id: `ke-${crypto.randomBytes(4).toString("hex")}`,
+      question: q,
+      answer: a,
+      category: normalizeKnowledgeCategory(body.category),
+      active: body.active !== false,
+      tokenKey,
+      createdAt: now,
+      updatedAt: now,
+    };
+    knowledgeEntries = [entry, ...knowledgeEntries];
+    saveKnowledgeStoreToDisk();
+    const scoped = getScopedKnowledgeEntries(tokenKey);
+    broadcastEvent({ type: "knowledge_updated", entries: knowledgeEntries });
+    res.status(201).json({ ok: true, entry, entries: scoped });
+  });
+
+  app.put("/api/knowledge/:id", (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const idx = knowledgeEntries.findIndex((e) => e.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: "Knowledge entry not found." });
+      return;
+    }
+    const patch = (req.body || {}) as {
+      question?: string;
+      answer?: string;
+      category?: string;
+      active?: boolean;
+    };
+    const existing = knowledgeEntries[idx];
+    const updated: KnowledgeEntry = {
+      ...existing,
+      question:
+        typeof patch.question === "string" && patch.question.trim()
+          ? patch.question.trim()
+          : existing.question,
+      answer:
+        typeof patch.answer === "string" && patch.answer.trim()
+          ? patch.answer.trim()
+          : existing.answer,
+      category:
+        patch.category !== undefined
+          ? normalizeKnowledgeCategory(patch.category)
+          : existing.category,
+      active: typeof patch.active === "boolean" ? patch.active : existing.active,
+      updatedAt: new Date().toISOString(),
+    };
+    knowledgeEntries[idx] = updated;
+    saveKnowledgeStoreToDisk();
+    broadcastEvent({ type: "knowledge_updated", entries: knowledgeEntries });
+    res.json({ ok: true, entry: updated, entries: knowledgeEntries });
+  });
+
+  app.delete("/api/knowledge/:id", (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const before = knowledgeEntries.length;
+    knowledgeEntries = knowledgeEntries.filter((e) => e.id !== id);
+    if (knowledgeEntries.length === before) {
+      res.status(404).json({ error: "Knowledge entry not found." });
+      return;
+    }
+    saveKnowledgeStoreToDisk();
+    broadcastEvent({ type: "knowledge_updated", entries: knowledgeEntries });
+    res.json({ ok: true, entries: knowledgeEntries });
+  });
+
+  // Pricing Checkout Credit Allocation (30 Mins -> 40 Hours discrete plan steps)
+  app.post("/api/checkout/apply", (req, res) => {
+    const {
+      durationMinutes,
+      captureQuota,
+      token: requestedToken,
+    } = (req.body || {}) as {
+      durationMinutes?: number;
+      captureQuota?: number;
+      currency?: "INR" | "USD";
+      totalAmount?: number;
+      planLabel?: string;
+      token?: string;
+    };
+
+    const mins = Math.max(30, Math.min(2400, Math.round(Number(durationMinutes) || 30)));
+    const captures = Math.max(10, Math.min(800, Math.round(Number(captureQuota) || 10)));
+
+    let targetToken = (requestedToken || activeToken?.token || "").trim();
+    let acc = targetToken ? findAccountByToken(targetToken) : undefined;
+
+    if (!acc) {
+      targetToken =
+        targetToken ||
+        `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+      acc = registerRegularToken({
+        token: targetToken,
+        label: currentUser?.name || "Candidate Session",
+        email: currentUser?.email || "",
+        minutes: mins,
+        captureLimit: captures,
+        promptLimit: captures,
+        planType: mins <= 30 ? "Starter" : "Pro Plan",
+        paymentStatus: "Paid",
+      });
+    } else {
+      acc =
+        adjustAccountQuotas(targetToken, {
+          deltaMinutes: mins,
+          deltaCaptures: captures,
+          deltaPrompts: captures,
+        }) || acc;
+    }
+
+    const quota = buildQuotaSnapshot(acc);
+    activeToken = {
+      token: acc.token,
+      createdAt: acc.createdAt,
+      authenticated: Boolean(activeToken?.token === acc.token && activeToken.authenticated),
+      sessionActive: Boolean(activeToken?.token === acc.token && activeToken.sessionActive),
+    };
+    const tokenPayload = { ...activeToken, quota };
+    broadcastEvent({ type: "quota_updated", tokenValue: acc.token, quota });
+    res.json({ ok: true, token: tokenPayload, quota });
+  });
+
   // Persistent DSA Coding & Assessment Context Routes
   app.get("/api/dsa/context", (_req, res) => {
     res.json({ ok: true, activeProblemContext });
@@ -1052,6 +1312,7 @@ async function startServer() {
         token: activeToken,
         profile: activeProfile,
         activeProblemContext,
+        knowledgeEntries,
       })}\n\n`
     );
     sseClients.add(res);
@@ -1277,6 +1538,7 @@ async function startServer() {
       preferredLanguage,
       activeProblemContext: reqProblemContext,
       history = [],
+      knowledgeEntries: reqKnowledgeEntries,
     } = req.body as {
       token?: string;
       question?: string;
@@ -1292,6 +1554,7 @@ async function startServer() {
       preferredLanguage?: string;
       activeProblemContext?: ActiveProblemContext | null;
       history?: Array<{ question: string; answer: string }>;
+      knowledgeEntries?: MatchableKnowledgeEntry[];
     };
 
     if (!question || !question.trim()) {
@@ -1328,6 +1591,42 @@ async function startServer() {
     const sendEvent = (payload: Record<string, unknown>) => {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
+
+    // Priority 0: Knowledge Engine Custom Q&A Match (exact or paraphrased)
+    const serverScopedKnowledge = getScopedKnowledgeEntries(effectiveToken);
+    const mergedKnowledgeMap = new Map<string, MatchableKnowledgeEntry>();
+    for (const entry of serverScopedKnowledge) {
+      mergedKnowledgeMap.set(entry.id, entry);
+    }
+    if (Array.isArray(reqKnowledgeEntries)) {
+      for (const entry of reqKnowledgeEntries) {
+        if (entry && typeof entry.id === "string") {
+          mergedKnowledgeMap.set(entry.id, entry);
+        }
+      }
+    }
+    const knowledgeMatch = matchKnowledgeEntry(
+      cleanQuestion,
+      Array.from(mergedKnowledgeMap.values())
+    );
+    if (knowledgeMatch) {
+      sendEvent({
+        meta: {
+          engine: "knowledge",
+          model: "knowledge-engine",
+          matchedQuestion: knowledgeMatch.entry.question,
+          category: knowledgeMatch.entry.category,
+          score: Number(knowledgeMatch.score.toFixed(2)),
+        },
+      });
+      sendEvent({
+        chunk: knowledgeMatch.entry.answer,
+        text: knowledgeMatch.entry.answer,
+      });
+      sendEvent({ done: true });
+      res.end();
+      return;
+    }
 
     const effectiveDsaMode =
       typeof dsaModeEnabled === "boolean"
@@ -1404,7 +1703,8 @@ async function startServer() {
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
           ],
-          temperature: 0.75,
+          temperature: 0.72,
+          topP: 0.9,
           maxTokens: isCodeReq || isDsaFollowUp ? 1400 : 220,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
@@ -1522,7 +1822,8 @@ async function startServer() {
         contents: userPrompt,
         config: {
           systemInstruction: systemPrompt,
-          temperature: 0.75,
+          temperature: 0.72,
+          topP: 0.9,
           maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : 240,
           thinkingConfig: { thinkingBudget: 0 },
         },
@@ -2067,6 +2368,7 @@ async function startServer() {
   attachLiveQaWebSocketServer(httpServer, {
     getProfile: () => activeProfile,
     getActiveProblem: () => activeProblemContext,
+    getKnowledgeEntries: () => getScopedKnowledgeEntries(activeToken?.token),
   });
 
   httpServer.listen(PORT, "0.0.0.0", () => {

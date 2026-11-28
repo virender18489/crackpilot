@@ -117,6 +117,7 @@ export interface StreamGroqChatParams {
   apiKey: string;
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   temperature?: number;
+  topP?: number;
   maxTokens?: number;
   signal?: AbortSignal;
   onMeta?: (model: string) => void;
@@ -131,7 +132,7 @@ export async function streamGroqChatCompletion(
   params: StreamGroqChatParams
 ): Promise<{ model: string; emittedChars: number }> {
   const now = Date.now();
-  // Fast path: try llama-3.1-8b-instant immediately with ZERO blocking /models pre-flight lookup
+  // Fast path: try llama-3.3-70b-versatile immediately with ZERO blocking /models pre-flight lookup
   const fastOrder = PREFERRED_GROQ_MODELS.filter(
     (m) => (deadModelsUntil.get(m) || 0) <= now
   );
@@ -146,7 +147,8 @@ export async function streamGroqChatCompletion(
     const requestPayload: Record<string, unknown> = {
       model,
       stream: true,
-      temperature: params.temperature ?? 0.75,
+      temperature: params.temperature ?? 0.72,
+      top_p: params.topP ?? 0.9,
       max_tokens: params.maxTokens ?? 220,
       messages: params.messages,
     };

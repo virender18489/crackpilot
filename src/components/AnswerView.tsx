@@ -332,12 +332,27 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
   );
 }
 
+function stripWrappingQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  // Strip opening quote (" or “) and matching closing quote (" or ”) wrapping the full response
+  let result = trimmed;
+  if (result.startsWith('"') || result.startsWith("“")) {
+    result = result.slice(1).trimStart();
+  }
+  if (result.endsWith('"') || result.endsWith("”")) {
+    result = result.slice(0, -1).trimEnd();
+  }
+  return result;
+}
+
 export function AnswerView({
   markdown,
   isStreaming,
   fontSizePx = 15,
 }: AnswerViewProps) {
-  const blocks = parseSimpleMarkdown(markdown);
+  const cleanedMarkdown = stripWrappingQuotes(markdown);
+  const blocks = parseSimpleMarkdown(cleanedMarkdown);
 
   return (
     <div

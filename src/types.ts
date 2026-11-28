@@ -1,6 +1,33 @@
 export type RootView = "landing" | "login" | "dashboard" | "software" | "admin";
 
-export type DashboardTab = "overview" | "profile" | "testing" | "downloads";
+export type DashboardTab = "overview" | "profile" | "knowledge";
+
+export type KnowledgeCategory =
+  | "Technical"
+  | "Project / Architecture"
+  | "Coding / DSA"
+  | "Behavioral / HR";
+
+export interface KnowledgeEntry {
+  id: string;
+  question: string;
+  answer: string;
+  category: KnowledgeCategory;
+  active: boolean;
+  tokenKey?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CheckoutPlanPayload {
+  stepIndex: number;
+  planLabel: string;
+  durationMinutes: number;
+  captureQuota: number;
+  currency: "INR" | "USD";
+  totalAmount: number;
+  effectiveRateLabel: string;
+}
 
 export type AnswerLanguage = "English" | "Hinglish" | "Hindi";
 
