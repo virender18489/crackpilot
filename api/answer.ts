@@ -6,7 +6,10 @@ import {
   isCodeCreationRequest,
   normalizeProgrammingLanguage,
 } from "../server/dsaEngine.ts";
-import { streamGroqChatCompletion } from "../server/groqHelper.ts";
+import {
+  createQuoteStripEmitter,
+  streamGroqChatCompletion,
+} from "../server/groqHelper.ts";
 import {
   type MatchableKnowledgeEntry,
   matchKnowledgeEntry,
@@ -76,7 +79,9 @@ async function streamOpenAICompatible(params: {
     body: JSON.stringify({
       model: params.model,
       stream: true,
-      temperature: 0.35,
+      temperature: 0.65,
+      frequency_penalty: 0.4,
+      presence_penalty: 0.25,
       max_tokens: 1400,
       messages: [
         { role: "system", content: params.systemPrompt },
@@ -97,6 +102,16 @@ async function streamOpenAICompatible(params: {
   let buf = "";
   let metaSent = false;
   let emittedChars = 0;
+  const quoteStripper = createQuoteStripEmitter((cleanText) => {
+    if (!metaSent) {
+      metaSent = true;
+      params.sendEvent({
+        meta: { engine: params.engineLabel.toLowerCase(), model: params.model },
+      });
+    }
+    emittedChars += cleanText.length;
+    params.sendEvent({ chunk: cleanText, text: cleanText });
+  });
 
   while (true) {
     const { done, value } = await reader.read();
@@ -116,14 +131,7 @@ async function streamOpenAICompatible(params: {
         };
         const text = parsed.choices?.[0]?.delta?.content;
         if (text) {
-          if (!metaSent) {
-            metaSent = true;
-            params.sendEvent({
-              meta: { engine: params.engineLabel.toLowerCase(), model: params.model },
-            });
-          }
-          emittedChars += text.length;
-          params.sendEvent({ chunk: text, text });
+          quoteStripper.push(text);
         }
       } catch {
         // Ignore partial SSE JSON chunk
@@ -131,6 +139,7 @@ async function streamOpenAICompatible(params: {
     }
   }
 
+  quoteStripper.flush();
   return emittedChars;
 }
 
@@ -308,8 +317,8 @@ export default async function handler(
         ],
         temperature: 0.65,
         topP: 0.9,
-        frequencyPenalty: 0.35,
-        presencePenalty: 0.2,
+        frequencyPenalty: 0.4,
+        presencePenalty: 0.25,
         maxTokens: isCodeReq || useDsaFollowUp ? 1400 : 240,
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
@@ -385,12 +394,16 @@ export default async function handler(
         },
       });
       sendEvent({ meta: { engine: "gemini", model } });
+      const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+        streamedAnyChunk = true;
+        sendEvent({ chunk: cleanText, text: cleanText });
+      });
       for await (const chunk of stream) {
         if (chunk.text) {
-          streamedAnyChunk = true;
-          sendEvent({ chunk: chunk.text, text: chunk.text });
+          geminiQuoteStripper.push(chunk.text);
         }
       }
+      geminiQuoteStripper.flush();
       sendEvent({ done: true });
       res.end();
       return;

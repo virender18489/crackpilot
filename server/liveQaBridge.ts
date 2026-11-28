@@ -372,8 +372,8 @@ export function attachLiveQaWebSocketServer(
               signal: abortController.signal,
               temperature: 0.65,
               topP: 0.9,
-              frequencyPenalty: 0.35,
-              presencePenalty: 0.2,
+              frequencyPenalty: 0.4,
+              presencePenalty: 0.25,
               maxTokens: 240,
               messages: [
                 { role: "system", content: systemPrompt },

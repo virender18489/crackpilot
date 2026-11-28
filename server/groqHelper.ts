@@ -130,6 +130,73 @@ export interface StreamGroqChatParams {
 const deadModelsUntil = new Map<string, number>();
 const DEAD_MODEL_TTL_MS = 60 * 60 * 1000;
 
+/**
+ * Streaming wrapper that cleanly strips any outer wrapping quotation marks ("..." / “...”)
+ * without adding latency or stripping internal quotes inside code blocks.
+ */
+export function createQuoteStripEmitter(emit: (chunk: string) => void): {
+  push: (delta: string) => void;
+  flush: () => void;
+} {
+  let started = false;
+  let heldTrailingQuote = "";
+  let endedWithSpace = false;
+  let insideCodeBlock = false;
+  let fenceCarry = "";
+
+  return {
+    push(delta: string) {
+      if (!delta) return;
+      let text = heldTrailingQuote + delta.replace(/\u2011/g, "-");
+      heldTrailingQuote = "";
+
+      if (!started) {
+        const withoutLeadingWs = text.replace(/^\s+/, "");
+        if (!withoutLeadingWs) return;
+        started = true;
+        text = withoutLeadingWs.replace(/^["“]+/, "");
+        if (!text) return;
+      }
+
+      // Track fenced code blocks so code indentation is never touched
+      const combinedFence = fenceCarry + text;
+      const fenceMatches = combinedFence.match(/```/g);
+      if (fenceMatches && fenceMatches.length % 2 === 1) {
+        insideCodeBlock = !insideCodeBlock;
+      }
+      fenceCarry = combinedFence.slice(-2);
+
+      // Hold a trailing quote character briefly in case it is the closing wrapping quote
+      const trailingMatch = text.match(/(["”]+\s*)$/);
+      if (trailingMatch) {
+        heldTrailingQuote = trailingMatch[1];
+        text = text.slice(0, text.length - heldTrailingQuote.length);
+      }
+
+      if (!insideCodeBlock && text) {
+        text = text.replace(/ {2,}/g, " ");
+        if (endedWithSpace && text.startsWith(" ")) {
+          text = text.slice(1);
+        }
+        endedWithSpace = text.endsWith(" ");
+      }
+
+      if (text) {
+        emit(text);
+      }
+    },
+    flush() {
+      if (heldTrailingQuote) {
+        const cleaned = heldTrailingQuote.replace(/["”]+/g, "");
+        heldTrailingQuote = "";
+        if (cleaned.trim()) {
+          emit(cleaned);
+        }
+      }
+    },
+  };
+}
+
 export async function streamGroqChatCompletion(
   params: StreamGroqChatParams
 ): Promise<{ model: string; emittedChars: number }> {
@@ -151,8 +218,8 @@ export async function streamGroqChatCompletion(
       stream: true,
       temperature: params.temperature ?? 0.65,
       top_p: params.topP ?? 0.9,
-      frequency_penalty: params.frequencyPenalty ?? 0.35,
-      presence_penalty: params.presencePenalty ?? 0.2,
+      frequency_penalty: params.frequencyPenalty ?? 0.4,
+      presence_penalty: params.presencePenalty ?? 0.25,
       max_tokens: params.maxTokens ?? 240,
       messages: params.messages,
     };
@@ -189,6 +256,14 @@ export async function streamGroqChatCompletion(
     let buffer = "";
     let metaSent = false;
     let emittedChars = 0;
+    const quoteStripper = createQuoteStripEmitter((cleanText) => {
+      if (!metaSent) {
+        metaSent = true;
+        params.onMeta?.(model);
+      }
+      emittedChars += cleanText.length;
+      params.onDelta(cleanText);
+    });
 
     while (true) {
       const { done, value } = await reader.read();
@@ -208,18 +283,15 @@ export async function streamGroqChatCompletion(
           };
           const delta = parsed.choices?.[0]?.delta?.content;
           if (delta) {
-            if (!metaSent) {
-              metaSent = true;
-              params.onMeta?.(model);
-            }
-            emittedChars += delta.length;
-            params.onDelta(delta);
+            quoteStripper.push(delta);
           }
         } catch {
           // Ignore incomplete SSE fragments
         }
       }
     }
+
+    quoteStripper.flush();
 
     if (emittedChars > 0) {
       return { model, emittedChars };

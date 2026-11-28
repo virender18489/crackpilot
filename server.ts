@@ -22,7 +22,10 @@ import {
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
-import { streamGroqChatCompletion } from "./server/groqHelper.ts";
+import {
+  createQuoteStripEmitter,
+  streamGroqChatCompletion,
+} from "./server/groqHelper.ts";
 import {
   MAX_KNOWLEDGE_ENTRIES,
   type MatchableKnowledgeEntry,
@@ -2015,8 +2018,8 @@ async function startServer() {
           ],
           temperature: 0.65,
           topP: 0.9,
-          frequencyPenalty: 0.35,
-          presencePenalty: 0.2,
+          frequencyPenalty: 0.4,
+          presencePenalty: 0.25,
           maxTokens: isCodeReq || isDsaFollowUp ? 1400 : 240,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
@@ -2058,6 +2061,9 @@ async function startServer() {
             body: JSON.stringify({
               model: "gpt-4o-mini",
               stream: true,
+              temperature: 0.65,
+              frequency_penalty: 0.4,
+              presence_penalty: 0.25,
               messages: [
                 { role: "system", content: systemPrompt },
                 { role: "user", content: userPrompt },
@@ -2078,6 +2084,15 @@ async function startServer() {
         let buffer = "";
         let metaSent = false;
         let emittedChars = 0;
+        const openaiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+          if (!metaSent) {
+            metaSent = true;
+            sendEvent({ meta: { engine: "openai", model: "gpt-4o-mini" } });
+          }
+          emittedChars += cleanText.length;
+          streamedAnyChunk = true;
+          sendEvent({ chunk: cleanText, text: cleanText });
+        });
 
         while (true) {
           const { done, value } = await reader.read();
@@ -2096,19 +2111,15 @@ async function startServer() {
               };
               const delta = parsed.choices?.[0]?.delta?.content;
               if (delta) {
-                if (!metaSent) {
-                  metaSent = true;
-                  sendEvent({ meta: { engine: "openai", model: "gpt-4o-mini" } });
-                }
-                emittedChars += delta.length;
-                streamedAnyChunk = true;
-                sendEvent({ chunk: delta, text: delta });
+                openaiQuoteStripper.push(delta);
               }
             } catch {
               // Ignore incomplete fragments
             }
           }
         }
+
+        openaiQuoteStripper.flush();
 
         if (emittedChars > 0) {
           sendEvent({ done: true });
@@ -2141,13 +2152,17 @@ async function startServer() {
         },
       });
       sendEvent({ meta: { engine: "gemini", model } });
+      const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+        streamedAnyChunk = true;
+        sendEvent({ chunk: cleanText, text: cleanText });
+      });
 
       for await (const chunk of stream) {
         if (chunk.text) {
-          streamedAnyChunk = true;
-          sendEvent({ chunk: chunk.text, text: chunk.text });
+          geminiQuoteStripper.push(chunk.text);
         }
       }
+      geminiQuoteStripper.flush();
       sendEvent({ done: true });
       res.end();
     } catch (error) {
