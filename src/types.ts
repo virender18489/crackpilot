@@ -1,6 +1,11 @@
 export type RootView = "landing" | "login" | "dashboard" | "software" | "admin";
 
-export type DashboardTab = "overview" | "profile" | "knowledge";
+export type DashboardTab =
+  | "overview"
+  | "profile"
+  | "knowledge"
+  | "history"
+  | "billing";
 
 export type KnowledgeCategory =
   | "Technical"
@@ -210,3 +215,40 @@ export interface QAItem {
   error?: string;
   dsaData?: DsaTeleprompterData;
 }
+
+export interface SessionTranscriptTurn {
+  id: string;
+  timestamp: string;
+  interviewer_question: string;
+  software_answer: string;
+  candidate_response: string;
+  engine?: string;
+}
+
+export interface InterviewSessionRecord {
+  id: string;
+  startedAt: string;
+  endedAt: string;
+  durationSeconds: number;
+  role: string;
+  experience?: string;
+  tokenKey?: string;
+  turns: SessionTranscriptTurn[];
+}
+
+export interface BillingInvoiceRecord {
+  id: string;
+  orderId: string;
+  paymentId: string;
+  planLabel: string;
+  durationMinutes: number;
+  captureQuota: number;
+  currency: "INR" | "USD";
+  amount: number;
+  status: "Paid";
+  mode: "live" | "test";
+  createdAt: string;
+  token?: string;
+  email?: string;
+}
+

@@ -16,6 +16,7 @@ import {
   normalizeImagePayload,
   streamScreenVisionSSE,
 } from "../server/visionHelper.ts";
+import { shouldBackendIgnoreTranscript } from "../src/lib/questionFilter.ts";
 import type { ActiveProblemContext } from "../src/types.ts";
 
 interface AnswerBody {
@@ -174,6 +175,29 @@ export default async function handler(
     return;
   }
 
+  // Fast Second-Layer Question & Intent Gate for text/voice transcripts
+  const cleanQuestion = rawQuestion ? sanitizePhoneticQuestion(rawQuestion) : "";
+  if (!normalizedImage) {
+    const backendGate = shouldBackendIgnoreTranscript(cleanQuestion, {
+      role: body.role,
+      skills: body.skills,
+      resumeText: body.resumeText,
+      jdText: body.jdText,
+    });
+    if (backendGate.ignored) {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          ok: true,
+          ignored: true,
+          reason: backendGate.reason,
+        })
+      );
+      return;
+    }
+  }
+
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
@@ -198,8 +222,6 @@ export default async function handler(
     res.end();
     return;
   }
-
-  const cleanQuestion = sanitizePhoneticQuestion(rawQuestion);
 
   // Priority 0: Knowledge Engine custom Q&A match (exact or paraphrased)
   const knowledgeMatch = matchKnowledgeEntry(cleanQuestion, body.knowledgeEntries);

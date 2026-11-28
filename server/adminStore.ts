@@ -809,6 +809,56 @@ export function adjustAccountQuotas(
   return sanitizePublicAccount(acc);
 }
 
+export function creditPurchasedPlan(params: {
+  token: string;
+  minutes: number;
+  captures: number;
+  label?: string;
+  email?: string;
+}): AdminAccountRecord {
+  const db = ensureStoreLoaded();
+  const cleanToken = params.token.trim();
+  const addMinutes = Math.max(1, Math.min(43200, Math.round(params.minutes)));
+  const addCaptures = Math.max(1, Math.min(50000, Math.round(params.captures)));
+
+  const existing = db.accounts.find((a) => a.token === cleanToken);
+  if (!existing) {
+    return registerRegularToken({
+      token: cleanToken,
+      label: params.label || "Candidate Session",
+      email: params.email || "",
+      minutes: addMinutes,
+      captureLimit: addCaptures,
+      promptLimit: addCaptures,
+      planType: addMinutes <= 30 ? "Starter" : "Pro Plan",
+      paymentStatus: "Paid",
+    });
+  }
+
+  existing.remainingSeconds = Math.max(0, existing.remainingSeconds) + addMinutes * 60;
+  existing.totalMinutesGranted += addMinutes;
+  existing.captureLimit = Math.max(0, existing.captureLimit) + addCaptures;
+  existing.promptLimit = Math.max(existing.captureLimit, existing.promptLimit + addCaptures);
+  existing.paymentStatus = "Paid";
+  existing.accountType = "REGULAR";
+  if (existing.planType === "Demo" || (existing.planType === "Starter" && addMinutes > 30)) {
+    existing.planType = "Pro Plan";
+  }
+  existing.status = "Active";
+  if (existing.expiresAt && Date.parse(existing.expiresAt) <= Date.now()) {
+    existing.expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
+  }
+  if (params.email && !existing.email) {
+    existing.email = params.email.trim().slice(0, 120);
+  }
+  if (params.label && existing.label === "Candidate Session") {
+    existing.label = params.label.trim().slice(0, 80);
+  }
+
+  persistStore();
+  return sanitizePublicAccount(existing);
+}
+
 export function deleteAccountByToken(token: string): boolean {
   const db = ensureStoreLoaded();
   const idx = db.accounts.findIndex((a) => a.token === token.trim());

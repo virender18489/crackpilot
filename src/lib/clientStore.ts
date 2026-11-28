@@ -1,9 +1,11 @@
 import type {
   AccountQuotaSnapshot,
   ActiveProblemContext,
+  BillingInvoiceRecord,
   CheckoutPlanPayload,
   DsaAssessmentType,
   DsaTeleprompterData,
+  InterviewSessionRecord,
   KnowledgeCategory,
   KnowledgeEntry,
   OaQuestionKind,
@@ -37,6 +39,8 @@ const STORAGE_KEYS = {
   profile: "crackpilot_profile_v1",
   knowledge: "crackpilot_knowledge_v1",
   pendingCheckout: "crackpilot_pending_checkout_v1",
+  sessions: "crackpilot_session_history_v1",
+  invoices: "crackpilot_billing_invoices_v1",
 } as const;
 
 const SYNC_CHANNEL_NAME = "crackpilot_live_sync_v1";
@@ -47,6 +51,7 @@ export interface SyncPayload {
   token?: SessionTokenState | null;
   profile?: TargetProfile;
   knowledgeEntries?: KnowledgeEntry[];
+  sessions?: InterviewSessionRecord[];
   question?: string;
 }
 
@@ -1135,4 +1140,219 @@ export async function applyCheckoutPlanToSession(
   broadcastLocalSync({ type: "quota_updated", token: updated });
   return updated;
 }
+
+// =========================================================================
+// Session History Persistence (Interviewer + Crackpilot AI + Candidate)
+// =========================================================================
+
+export function getLocalSessionHistory(): InterviewSessionRecord[] {
+  const saved = readStorage<InterviewSessionRecord[]>(STORAGE_KEYS.sessions);
+  return Array.isArray(saved) ? saved : [];
+}
+
+function persistLocalSessionHistory(sessions: InterviewSessionRecord[]): void {
+  const sorted = [...sessions]
+    .sort((a, b) => Date.parse(b.startedAt || "") - Date.parse(a.startedAt || ""))
+    .slice(0, 150);
+  writeStorage(STORAGE_KEYS.sessions, sorted);
+  broadcastLocalSync({ type: "session_history_updated", sessions: sorted });
+}
+
+export async function loadSessionHistory(): Promise<InterviewSessionRecord[]> {
+  const res = await tryApiJson<{
+    ok?: boolean;
+    sessions?: InterviewSessionRecord[];
+  }>("/api/sessions", { cache: "no-store" });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.sessions)) {
+    // Merge any unsynced local sessions with server sessions by id
+    const byId = new Map<string, InterviewSessionRecord>();
+    for (const s of getLocalSessionHistory()) {
+      byId.set(s.id, s);
+    }
+    for (const s of res.data.sessions) {
+      byId.set(s.id, s);
+    }
+    const merged = Array.from(byId.values()).sort(
+      (a, b) => Date.parse(b.startedAt || "") - Date.parse(a.startedAt || "")
+    );
+    writeStorage(STORAGE_KEYS.sessions, merged);
+    return merged;
+  }
+
+  return getLocalSessionHistory();
+}
+
+export async function saveSessionRecord(
+  session: InterviewSessionRecord
+): Promise<InterviewSessionRecord[]> {
+  // Always persist locally immediately so zero data is ever lost on refresh
+  const existing = getLocalSessionHistory();
+  const nextLocal = [
+    session,
+    ...existing.filter((item) => item.id !== session.id),
+  ];
+  persistLocalSessionHistory(nextLocal);
+
+  const res = await tryApiJson<{
+    ok?: boolean;
+    sessions?: InterviewSessionRecord[];
+  }>("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(session),
+  });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.sessions)) {
+    persistLocalSessionHistory(res.data.sessions);
+    return res.data.sessions;
+  }
+
+  return nextLocal;
+}
+
+export async function deleteSessionRecord(
+  id: string
+): Promise<InterviewSessionRecord[]> {
+  const res = await tryApiJson<{
+    ok?: boolean;
+    sessions?: InterviewSessionRecord[];
+  }>(`/api/sessions/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.sessions)) {
+    persistLocalSessionHistory(res.data.sessions);
+    return res.data.sessions;
+  }
+
+  const nextLocal = getLocalSessionHistory().filter((s) => s.id !== id);
+  persistLocalSessionHistory(nextLocal);
+  return nextLocal;
+}
+
+// =========================================================================
+// Billing & Payments (Razorpay Order, Verification & Invoice History)
+// =========================================================================
+
+export interface CreateRazorpayOrderResponse {
+  ok: boolean;
+  checkoutProvider: "razorpay" | "test_checkout";
+  keyId: string | null;
+  orderId: string;
+  mode: "live" | "test";
+  amount: number;
+  amountSubunits: number;
+  currency: "INR" | "USD";
+  planLabel: string;
+  durationMinutes: number;
+  captureQuota: number;
+  testPaymentHint?: { paymentId: string; signature: string };
+  error?: string;
+}
+
+export interface VerifyRazorpayPaymentResponse {
+  ok: boolean;
+  verified?: boolean;
+  token?: SessionTokenState;
+  quota?: AccountQuotaSnapshot;
+  invoice?: BillingInvoiceRecord;
+  invoices?: BillingInvoiceRecord[];
+  error?: string;
+}
+
+export function getLocalBillingInvoices(): BillingInvoiceRecord[] {
+  const saved = readStorage<BillingInvoiceRecord[]>(STORAGE_KEYS.invoices);
+  return Array.isArray(saved) ? saved : [];
+}
+
+export async function loadBillingInvoices(): Promise<{
+  invoices: BillingInvoiceRecord[];
+  razorpayMode: "live" | "test";
+  razorpayConfigured: boolean;
+}> {
+  const res = await tryApiJson<{
+    ok?: boolean;
+    invoices?: BillingInvoiceRecord[];
+    razorpay?: { configured?: boolean; mode?: "live" | "test" };
+  }>("/api/billing/invoices", { cache: "no-store" });
+
+  if (res.reachable && res.ok && Array.isArray(res.data.invoices)) {
+    writeStorage(STORAGE_KEYS.invoices, res.data.invoices);
+    return {
+      invoices: res.data.invoices,
+      razorpayMode: res.data.razorpay?.mode === "live" ? "live" : "test",
+      razorpayConfigured: Boolean(res.data.razorpay?.configured),
+    };
+  }
+
+  return {
+    invoices: getLocalBillingInvoices(),
+    razorpayMode: "test",
+    razorpayConfigured: false,
+  };
+}
+
+export async function createRazorpayOrder(params: {
+  stepIndex: number;
+  currency: "INR" | "USD";
+  token?: string;
+  email?: string;
+}): Promise<CreateRazorpayOrderResponse> {
+  const res = await tryApiJson<CreateRazorpayOrderResponse>(
+    "/api/razorpay/create-order",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+
+  if (!res.reachable) {
+    throw new Error("Could not reach payment server. Please check your connection.");
+  }
+  if (!res.ok || !res.data.ok) {
+    throw new Error(res.data.error || "Could not create Razorpay order.");
+  }
+  return res.data;
+}
+
+export async function verifyRazorpayPayment(params: {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+  token?: string;
+  email?: string;
+}): Promise<VerifyRazorpayPaymentResponse> {
+  const res = await tryApiJson<VerifyRazorpayPaymentResponse>(
+    "/api/razorpay/verify-payment",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+
+  if (!res.reachable) {
+    throw new Error("Could not reach payment verification server.");
+  }
+  if (!res.ok || !res.data.ok || !res.data.token) {
+    throw new Error(res.data.error || "Payment verification failed.");
+  }
+
+  writeStorage(STORAGE_KEYS.token, res.data.token);
+  if (Array.isArray(res.data.invoices)) {
+    writeStorage(STORAGE_KEYS.invoices, res.data.invoices);
+  } else if (res.data.invoice) {
+    const merged = [
+      res.data.invoice,
+      ...getLocalBillingInvoices().filter((i) => i.id !== res.data.invoice!.id),
+    ];
+    writeStorage(STORAGE_KEYS.invoices, merged);
+  }
+  savePendingCheckoutPlan(null);
+  broadcastLocalSync({ type: "quota_updated", token: res.data.token });
+  return res.data;
+}
+
 

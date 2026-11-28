@@ -312,9 +312,9 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
             <h1 className="text-2xl font-bold text-white">Knowledge Engine</h1>
           </div>
           <p className="max-w-2xl text-xs leading-relaxed text-zinc-400">
-            Store your custom interview questions &amp; prepared answers. Direct
-            matches surface your exact saved answer immediately during live
-            interviews.
+            Store your custom technical interview questions &amp; prepared
+            answers. Direct matches surface your exact saved technical answer
+            immediately during live interviews.
           </p>
         </div>
 
@@ -329,9 +329,9 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
       {/* Two-Column Informational Guidance Box ("What You Can Add" vs. "What You Cannot Add") */}
       <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-5 space-y-4">
         <p className="text-xs leading-relaxed text-zinc-200">
-          Add custom technical questions related to your personal profile, past
-          projects, and experience. Crackpilot gives these answers top priority
-          during your live interview.
+          Add custom technical interview questions &amp; answers only. Personal
+          information is not allowed here. Crackpilot gives these saved
+          technical answers top priority during your live interview.
         </p>
 
         <div className="grid gap-4 md:grid-cols-2">
@@ -347,21 +347,22 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
               <li className="flex items-start gap-2">
                 <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#b4f416] shrink-0" />
                 <span>
-                  Personal introduction, background &amp; experience questions
+                  Core technical concepts, frameworks &amp; language-specific
+                  Q&amp;As
                 </span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#b4f416] shrink-0" />
                 <span>
-                  Technical &amp; architecture questions specific to your own
-                  projects
+                  System design, API, database &amp; architecture technical
+                  questions
                 </span>
               </li>
               <li className="flex items-start gap-2">
                 <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-[#b4f416] shrink-0" />
                 <span>
-                  Custom role-based technical Q&amp;As written in your natural
-                  speaking style
+                  Debugging, optimization &amp; role-specific technical
+                  interview questions
                 </span>
               </li>
               <li className="flex items-start gap-2">
@@ -369,15 +370,15 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
                 <span>
                   Up to{" "}
                   <strong className="text-white">
-                    300 custom question-and-answer pairs
+                    300 custom technical question-and-answer pairs
                   </strong>
                 </span>
               </li>
             </ul>
           </div>
 
-          {/* Column 2: What You Cannot Add (Muted/Amber Accent) */}
-          <div className="rounded-xl border border-amber-400/25 bg-amber-500/[0.05] p-4 space-y-2.5">
+          {/* Column 2: What You Cannot Add (Amber/Red Accent) */}
+          <div className="rounded-xl border border-rose-500/30 bg-amber-500/[0.05] p-4 space-y-2.5">
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0" />
               <h2 className="text-xs font-bold uppercase tracking-wider text-amber-300">
@@ -385,6 +386,15 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
               </h2>
             </div>
             <ul className="space-y-1.5 text-xs leading-relaxed text-zinc-300">
+              <li className="flex items-start gap-2">
+                <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0" />
+                <span>
+                  <strong className="text-white">
+                    Personal information, self-introduction, bio, or personal
+                    background stories
+                  </strong>
+                </span>
+              </li>
               <li className="flex items-start gap-2">
                 <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-amber-300 shrink-0" />
                 <span>
@@ -400,13 +410,11 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
               </li>
               <li className="flex items-start gap-2">
                 <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-amber-300 shrink-0" />
-                <span>Massive full-project multi-file code dumps</span>
-              </li>
-              <li className="flex items-start gap-2">
-                <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-amber-300 shrink-0" />
                 <span>
                   More than the maximum limit of{" "}
-                  <strong className="text-amber-200">300 questions</strong>
+                  <strong className="text-amber-200">
+                    300 technical questions
+                  </strong>
                 </span>
               </li>
             </ul>
@@ -493,7 +501,7 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
               rows={5}
               value={bulkRawText}
               onChange={(e) => setBulkRawText(e.target.value)}
-              placeholder={`Q: How did you optimize performance in your large React application?\nA: In my last React project, I used React Profiler to catch wasted re-renders, virtualized our main data table, and code-split admin routes to cut load time by 45%.\n\nQ: Walk me through your current project architecture.\nA: I work on a multi-tenant SaaS dashboard built with React, TypeScript, Node.js, and PostgreSQL...`}
+              placeholder={`Q: What is the difference between Virtual DOM and Real DOM?\nA: The real DOM is the actual tree of HTML elements the browser renders. The virtual DOM is a lightweight copy React keeps in memory so it can diff changes and update only what actually changed.\n\nQ: How does database indexing speed up SQL queries?\nA: An index works like a book's table of contents using a B-tree structure, letting the database jump directly to matching rows instead of scanning the entire table.`}
               className="w-full rounded-lg border border-white/10 bg-[#111111] p-3 font-mono text-xs leading-relaxed text-zinc-200 placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
             />
 
@@ -603,7 +611,7 @@ export function KnowledgeEnginePanel({ tokenKey }: KnowledgeEnginePanelProps) {
                         e.target.value
                       )
                     }
-                    placeholder="Write the exact answer, project metrics, or spoken story you want Crackpilot to display when this question is asked..."
+                    placeholder="Write the exact technical explanation you want Crackpilot to display when this question is asked..."
                     className="w-full rounded-xl border border-white/10 bg-[#111111] p-3.5 text-sm leading-relaxed text-zinc-100 placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
                   />
                 </div>

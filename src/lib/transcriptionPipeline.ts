@@ -10,10 +10,161 @@
  *    single Q card without premature mid-thought cutoff (1.6s true silence pause trigger).
  */
 
+import {
+  INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+  hasTrailingIncompleteWord,
+} from "./questionFilter.ts";
+
 export const DEEPGRAM_ENDPOINTING_MS = 1200;
 export const DEEPGRAM_UTTERANCE_END_MS = 1800;
 export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
+
+/** Default microphone distance noise-gate thresholds (dBFS). */
+export const DEFAULT_MIC_GATE_OPEN_DB = -34; // Close speaker / laptop voice easily exceeds -30 dBFS
+export const DEFAULT_MIC_GATE_CLOSE_DB = -39; // Hysteresis prevents mid-word chattering
+export const DEFAULT_MIC_GATE_HOLD_MS = 380; // Preserve trailing consonants/syllables
+export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 2400; // Digital silence tail so Deepgram finalizes cleanly
+
+export interface NoiseGateDecision {
+  /** Whether the gate is currently open for active close speech. */
+  isOpen: boolean;
+  /** True when PCM audio should be sent to Deepgram (either active speech or post-speech digital silence tail). */
+  shouldStreamToStt: boolean;
+  /** True when the gate is sending digital zeros instead of raw room audio to let Deepgram close the utterance. */
+  sendDigitalSilence: boolean;
+  /** Any buffered pre-roll frames to flush right before the current frame when the gate transitions CLOSED -> OPEN. */
+  preRollFrames: Float32Array[];
+  rms: number;
+  db: number;
+}
+
+/**
+ * Computes Root-Mean-Square (RMS) amplitude and dBFS level for a Float32 PCM frame.
+ */
+export function computeRmsAndDb(samples: Float32Array): { rms: number; db: number } {
+  if (samples.length === 0) return { rms: 0, db: -140 };
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    sumSq += s * s;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  const db = 20 * Math.log10(Math.max(rms, 1e-7));
+  return { rms, db };
+}
+
+/**
+ * Real-time Microphone Distance Noise Gate (RMS / dBFS Threshold).
+ *
+ * Blocks soft, distant background room voices below the speech threshold from
+ * reaching Deepgram while preserving close-mic speech (including pre-roll lead-in
+ * and trailing consonants).
+ */
+export class MicrophoneNoiseGate {
+  private readonly openThresholdDb: number;
+  private readonly closeThresholdDb: number;
+  private readonly holdMs: number;
+  private readonly silenceTailMs: number;
+  private readonly maxPreRollFrames: number;
+
+  private isOpen = false;
+  private lastAboveThresholdAtMs = 0;
+  private lastGateClosedAtMs = 0;
+  private hasOpenedOnce = false;
+  private preRollBuffer: Float32Array[] = [];
+
+  constructor(opts?: {
+    openThresholdDb?: number;
+    closeThresholdDb?: number;
+    holdMs?: number;
+    silenceTailMs?: number;
+    maxPreRollFrames?: number;
+  }) {
+    this.openThresholdDb = opts?.openThresholdDb ?? DEFAULT_MIC_GATE_OPEN_DB;
+    this.closeThresholdDb = opts?.closeThresholdDb ?? DEFAULT_MIC_GATE_CLOSE_DB;
+    this.holdMs = opts?.holdMs ?? DEFAULT_MIC_GATE_HOLD_MS;
+    this.silenceTailMs = opts?.silenceTailMs ?? DEFAULT_MIC_GATE_SILENCE_TAIL_MS;
+    this.maxPreRollFrames = opts?.maxPreRollFrames ?? 2;
+  }
+
+  public processFrame(
+    monoFrame: Float32Array,
+    nowMs: number = Date.now(),
+    overrideRms?: number
+  ): NoiseGateDecision {
+    const measured =
+      typeof overrideRms === "number" && Number.isFinite(overrideRms)
+        ? {
+            rms: Math.max(0, overrideRms),
+            db: 20 * Math.log10(Math.max(overrideRms, 1e-7)),
+          }
+        : computeRmsAndDb(monoFrame);
+
+    const { rms, db } = measured;
+    const wasOpen = this.isOpen;
+
+    if (!this.isOpen) {
+      if (db >= this.openThresholdDb) {
+        this.isOpen = true;
+        this.hasOpenedOnce = true;
+        this.lastAboveThresholdAtMs = nowMs;
+      }
+    } else {
+      if (db >= this.closeThresholdDb) {
+        this.lastAboveThresholdAtMs = nowMs;
+      } else if (nowMs - this.lastAboveThresholdAtMs >= this.holdMs) {
+        this.isOpen = false;
+        this.lastGateClosedAtMs = nowMs;
+      }
+    }
+
+    if (this.isOpen) {
+      const preRollFrames = !wasOpen ? this.preRollBuffer.splice(0) : [];
+      return {
+        isOpen: true,
+        shouldStreamToStt: true,
+        sendDigitalSilence: false,
+        preRollFrames,
+        rms,
+        db,
+      };
+    }
+
+    // Gate is CLOSED: keep a tiny pre-roll buffer of recent frames so the opening
+    // consonant of close speech is never clipped, but NEVER stream distant room audio.
+    if (this.maxPreRollFrames > 0 && monoFrame.length > 0) {
+      const copy = new Float32Array(monoFrame.length);
+      copy.set(monoFrame);
+      this.preRollBuffer.push(copy);
+      if (this.preRollBuffer.length > this.maxPreRollFrames) {
+        this.preRollBuffer.shift();
+      }
+    }
+
+    const inSilenceTail =
+      this.hasOpenedOnce &&
+      this.lastGateClosedAtMs > 0 &&
+      nowMs - this.lastGateClosedAtMs <= this.silenceTailMs;
+
+    return {
+      isOpen: false,
+      shouldStreamToStt: inSilenceTail,
+      sendDigitalSilence: inSilenceTail,
+      preRollFrames: [],
+      rms,
+      db,
+    };
+  }
+
+  public reset(): void {
+    this.isOpen = false;
+    this.lastAboveThresholdAtMs = 0;
+    this.lastGateClosedAtMs = 0;
+    this.hasOpenedOnce = false;
+    this.preRollBuffer = [];
+  }
+}
 
 export interface DeepgramStreamMessage {
   type?: string;
@@ -360,26 +511,36 @@ export class TranscriptAccumulator {
       }
 
       if (speechFinal && this.hasContent()) {
-        // Speaker paused at end of a clause/sentence: wait 1.6s true silence before answering
-        // so natural 1-second mid-thought pauses during long questions NEVER cut off early.
+        // Speaker paused at end of a clause/sentence: wait 1.6s true silence before answering.
+        // If the sentence ends on a hanging/incomplete word ("How can we create", "What is..."),
+        // automatically extend the wait by +2.2s so the speaker can finish their question.
         this.speechFinalAtMs = nowMs;
+        const extraIncompleteMs = hasTrailingIncompleteWord(nextDisplay)
+          ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
+          : 0;
         return {
           displayText: nextDisplay,
           didUpdate,
           shouldFinalizeNow: false,
-          silenceTimerActionMs: this.silenceTriggerMs,
+          silenceTimerActionMs: this.silenceTriggerMs + extraIncompleteMs,
         };
       }
 
       if (transcript) {
         // Active speech detected: cancel any pending silence trigger if interim,
-        // or set a generous silence fallback (2.2s) after final words in case speech_final isn't sent.
+        // or set a generous silence fallback (2.2s, or +2.2s more if trailing incomplete)
+        // after final words in case speech_final isn't sent.
         this.speechFinalAtMs = null;
+        const extraIncompleteMs = hasTrailingIncompleteWord(nextDisplay)
+          ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
+          : 0;
         return {
           displayText: nextDisplay,
           didUpdate,
           shouldFinalizeNow: false,
-          silenceTimerActionMs: isFinal ? this.silenceTriggerMs + 600 : -1,
+          silenceTimerActionMs: isFinal
+            ? this.silenceTriggerMs + 600 + extraIncompleteMs
+            : -1,
         };
       }
 
@@ -394,7 +555,12 @@ export class TranscriptAccumulator {
     if (msg.type === "UtteranceEnd" && this.hasContent()) {
       const elapsedSinceSpeech =
         this.lastSpeechAtMs > 0 ? nowMs - this.lastSpeechAtMs : this.silenceTriggerMs;
-      const remainingMs = Math.max(0, this.silenceTriggerMs - elapsedSinceSpeech);
+      const effectiveTriggerMs =
+        this.silenceTriggerMs +
+        (hasTrailingIncompleteWord(prevDisplay)
+          ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
+          : 0);
+      const remainingMs = Math.max(0, effectiveTriggerMs - elapsedSinceSpeech);
       return {
         displayText: prevDisplay,
         didUpdate: false,
@@ -414,6 +580,8 @@ export class TranscriptAccumulator {
   /**
    * Returns true if enough true silence has elapsed since the last speech/speech_final
    * to automatically trigger the AI answer (used by both timers and deterministic tests).
+   * Automatically waits an additional 2.2 seconds when the transcript ends with a
+   * hanging/incomplete word.
    */
   public isSilenceReadyToTrigger(nowMs: number = Date.now()): boolean {
     if (!this.hasContent()) return false;
@@ -422,7 +590,12 @@ export class TranscriptAccumulator {
     }
     const anchor = this.speechFinalAtMs ?? this.lastSpeechAtMs;
     if (!anchor) return false;
-    return nowMs - anchor >= this.silenceTriggerMs;
+    const requiredSilenceMs =
+      this.silenceTriggerMs +
+      (hasTrailingIncompleteWord(this.getDisplayText())
+        ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
+        : 0);
+    return nowMs - anchor >= requiredSilenceMs;
   }
 
   /**

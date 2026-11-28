@@ -38,6 +38,16 @@ import {
   transcribeWithGroqWhisperEnglish,
   type SttProfileContext,
 } from "./server/sttConfig.ts";
+import {
+  createServerRazorpayOrder,
+  deleteInterviewSession,
+  getRazorpayConfigStatus,
+  listBillingInvoices,
+  listInterviewSessions,
+  upsertInterviewSession,
+  verifyServerRazorpayPayment,
+} from "./server/workspaceDataStore.ts";
+import { shouldBackendIgnoreTranscript } from "./src/lib/questionFilter.ts";
 import type {
   ActiveProblemContext,
   AnswerStyle,
@@ -61,6 +71,7 @@ import {
   computeAdminStats,
   consumeAccountUsage,
   createManagedAccount,
+  creditPurchasedPlan,
   deleteAccountByToken,
   findAccountByEmail,
   findAccountByToken,
@@ -1248,6 +1259,177 @@ async function startServer() {
     res.json({ ok: true, token: tokenPayload, quota });
   });
 
+  // =========================================================================
+  // Session History Routes (Full Conversation Log: Interviewer + AI + Candidate)
+  // =========================================================================
+  app.get("/api/sessions", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, sessions: listInterviewSessions() });
+  });
+
+  app.post("/api/sessions", (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const saved = upsertInterviewSession({
+      id: typeof body.id === "string" ? body.id : undefined,
+      startedAt: typeof body.startedAt === "string" ? body.startedAt : undefined,
+      endedAt: typeof body.endedAt === "string" ? body.endedAt : undefined,
+      durationSeconds:
+        typeof body.durationSeconds === "number" ? body.durationSeconds : undefined,
+      role: typeof body.role === "string" ? body.role : activeProfile.role,
+      experience:
+        typeof body.experience === "string"
+          ? body.experience
+          : activeProfile.experience,
+      tokenKey:
+        typeof body.tokenKey === "string" ? body.tokenKey : activeToken?.token,
+      turns: Array.isArray(body.turns)
+        ? (body.turns as unknown as NonNullable<Parameters<typeof upsertInterviewSession>[0]["turns"]>)
+        : [],
+    });
+    broadcastEvent({ type: "session_history_updated", session: saved });
+    res.status(201).json({ ok: true, session: saved, sessions: listInterviewSessions() });
+  });
+
+  app.delete("/api/sessions/:id", (req, res) => {
+    const id = String(req.params.id || "").trim();
+    const deleted = deleteInterviewSession(id);
+    if (!deleted) {
+      res.status(404).json({ ok: false, error: "Session not found." });
+      return;
+    }
+    res.json({ ok: true, sessions: listInterviewSessions() });
+  });
+
+  // =========================================================================
+  // Billing & Payments Routes (Razorpay Checkout + Automatic Credit Allocation)
+  // =========================================================================
+  app.get("/api/billing/invoices", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      razorpay: getRazorpayConfigStatus(),
+      invoices: listBillingInvoices(),
+    });
+  });
+
+  app.post("/api/razorpay/create-order", async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        stepIndex?: number;
+        currency?: "INR" | "USD";
+        token?: string;
+        email?: string;
+      };
+      const stepIndex = Number(body.stepIndex);
+      if (!Number.isFinite(stepIndex) || stepIndex < 0 || stepIndex > 40) {
+        res.status(400).json({ ok: false, error: "Invalid plan stepIndex (expected 0..40)." });
+        return;
+      }
+
+      const created = await createServerRazorpayOrder({
+        stepIndex,
+        currency: body.currency === "USD" ? "USD" : "INR",
+        token: (body.token || activeToken?.token || "").trim() || undefined,
+        email: (body.email || currentUser?.email || "").trim() || undefined,
+      });
+
+      res.json({
+        ok: true,
+        checkoutProvider: created.checkoutProvider,
+        keyId: created.keyId,
+        orderId: created.order.orderId,
+        mode: created.order.mode,
+        amount: created.order.amount,
+        amountSubunits: created.order.amountSubunits,
+        currency: created.order.currency,
+        planLabel: created.order.planLabel,
+        durationMinutes: created.order.durationMinutes,
+        captureQuota: created.order.captureQuota,
+        testPaymentHint: created.testPaymentHint,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Could not create Razorpay order.";
+      console.error("[/api/razorpay/create-order]", message);
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  app.post("/api/razorpay/verify-payment", (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        razorpay_order_id?: string;
+        razorpay_payment_id?: string;
+        razorpay_signature?: string;
+        token?: string;
+        email?: string;
+      };
+
+      const verification = verifyServerRazorpayPayment({
+        razorpay_order_id: String(body.razorpay_order_id || ""),
+        razorpay_payment_id: String(body.razorpay_payment_id || ""),
+        razorpay_signature: String(body.razorpay_signature || ""),
+        token: (body.token || activeToken?.token || "").trim() || undefined,
+        email: (body.email || currentUser?.email || "").trim() || undefined,
+      });
+
+      if (!verification.ok) {
+        res.status(verification.status).json({
+          ok: false,
+          error: verification.error,
+        });
+        return;
+      }
+
+      const { order, invoice } = verification;
+      const targetToken =
+        (body.token || order.token || activeToken?.token || "").trim() ||
+        `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+
+      // 100% Automatic Credit Allocation: immediately add purchased minutes + screen captures
+      const creditedAccount = creditPurchasedPlan({
+        token: targetToken,
+        minutes: order.durationMinutes,
+        captures: order.captureQuota,
+        label: currentUser?.name || "Candidate Session",
+        email: body.email || order.email || currentUser?.email || "",
+      });
+
+      const quota = buildQuotaSnapshot(creditedAccount);
+      activeToken = {
+        token: creditedAccount.token,
+        createdAt: creditedAccount.createdAt,
+        authenticated: Boolean(
+          activeToken?.token === creditedAccount.token && activeToken.authenticated
+        ),
+        sessionActive: Boolean(
+          activeToken?.token === creditedAccount.token && activeToken.sessionActive
+        ),
+      };
+      const tokenPayload = { ...activeToken, quota };
+
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: creditedAccount.token,
+        quota,
+      });
+
+      res.json({
+        ok: true,
+        verified: true,
+        token: tokenPayload,
+        quota,
+        invoice,
+        invoices: listBillingInvoices(),
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Could not verify Razorpay payment.";
+      console.error("[/api/razorpay/verify-payment]", message);
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
+
   // Persistent DSA Coding & Assessment Context Routes
   app.get("/api/dsa/context", (_req, res) => {
     res.json({ ok: true, activeProblemContext });
@@ -1609,9 +1791,23 @@ async function startServer() {
       question?: string;
     };
     if (bodyObj.broadcastOnly && bodyObj.question?.trim()) {
+      const cleanedBroadcast = sanitizePhoneticQuestion(bodyObj.question.trim());
+      const broadcastGate = shouldBackendIgnoreTranscript(
+        cleanedBroadcast,
+        activeProfile
+      );
+      if (broadcastGate.ignored) {
+        res.json({
+          ok: true,
+          ignored: true,
+          reason: broadcastGate.reason,
+          deliveredTo: 0,
+        });
+        return;
+      }
       broadcastEvent({
         type: "incoming_question",
-        question: bodyObj.question.trim(),
+        question: cleanedBroadcast,
         source: bodyObj.source || "system-audio",
         timestamp: new Date().toISOString(),
       });
@@ -1658,6 +1854,26 @@ async function startServer() {
       return;
     }
 
+    const cleanQuestion = sanitizePhoneticQuestion(question.trim());
+
+    // Fast Second-Layer Question & Intent Gate:
+    // Silently ignore casual room chatter, non-questions, and incomplete fragments
+    // BEFORE deducting any prompt credit or invoking any LLM.
+    const backendGate = shouldBackendIgnoreTranscript(cleanQuestion, {
+      role: role || activeProfile.role,
+      skills: skills ?? activeProfile.skills,
+      resumeText: resumeText ?? activeProfile.resumeText,
+      jdText: jdText ?? activeProfile.jdText,
+    });
+    if (backendGate.ignored) {
+      res.status(200).json({
+        ok: true,
+        ignored: true,
+        reason: backendGate.reason,
+      });
+      return;
+    }
+
     const effectiveToken = (token || activeToken?.token || "").trim();
     const quotaCheck = checkQuotaForAction(effectiveToken, "answer");
     if (!quotaCheck.allowed) {
@@ -1681,8 +1897,6 @@ async function startServer() {
     res.setHeader("X-Accel-Buffering", "no");
     res.setHeader("Content-Encoding", "none");
     res.flushHeaders();
-
-    const cleanQuestion = sanitizePhoneticQuestion(question.trim());
 
     const sendEvent = (payload: Record<string, unknown>) => {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);

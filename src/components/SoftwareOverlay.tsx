@@ -65,11 +65,18 @@ import {
   verifySessionToken,
 } from "../lib/clientStore";
 import {
+  MicrophoneNoiseGate,
   SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
+  computeRmsAndDb,
   downmixToMonoFloat32,
   downsampleFloat32ToInt16,
 } from "../lib/transcriptionPipeline";
+import {
+  INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+  evaluateQuestionGate,
+  hasTrailingIncompleteWord,
+} from "../lib/questionFilter";
 import { encodePcm16WavBlob } from "../lib/wavEncoder";
 import type {
   AccountQuotaSnapshot,
@@ -297,7 +304,9 @@ export function SoftwareOverlay({
   const chunkSeqRef = useRef<number>(0);
   const orderedChunkTextsRef = useRef<Map<number, string>>(new Map());
   const inFlightChunksRef = useRef<number>(0);
-  const pendingFinalizeRef = useRef<{ fastMode: boolean } | null>(null);
+  const pendingFinalizeRef = useRef<{ fastMode: boolean; forceFinalize?: boolean } | null>(null);
+  const incompleteWaitExtendedRef = useRef<boolean>(false);
+  const noiseGateRef = useRef<MicrophoneNoiseGate>(new MicrophoneNoiseGate());
   const activeQuestionEpochRef = useRef<number>(0);
   const recognitionWorkingRef = useRef<boolean>(false);
   const lastAskedRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
@@ -843,6 +852,23 @@ export function SoftwareOverlay({
         });
 
         const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+
+        // Fast second-layer backend Question & Intent Gate:
+        // If backend returned { ignored: true }, silently remove the card and refund optimistic prompt count.
+        if (resp.ok && contentType.includes("application/json")) {
+          const jsonText = await resp.text();
+          try {
+            const parsed = JSON.parse(jsonText) as { ignored?: boolean };
+            if (parsed.ignored) {
+              setQaList((prev) => prev.filter((q) => q.id !== qaId));
+              setPromptsUsed((c) => Math.max(0, c - 1));
+              return;
+            }
+          } catch {
+            // Fall through to standard error handling if malformed JSON
+          }
+        }
+
         if (!resp.ok || !resp.body || !contentType.includes("text/event-stream")) {
           const errText = await resp.text();
           if (resp.status === 403 && contentType.includes("application/json")) {
@@ -1032,47 +1058,6 @@ export function SoftwareOverlay({
     []
   );
 
-  const upsertLiveQuestionCard = useCallback((liveText: string) => {
-    const cleaned = liveText.replace(/\s+/g, " ").trim();
-    if (!cleaned) return;
-    if (!liveQaCardIdRef.current) {
-      const id = `qa-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      liveQaCardIdRef.current = id;
-      setQaList((prev) => [
-        {
-          id,
-          timestamp: formatNow(),
-          question: cleaned,
-          answer: "",
-          engine: "AI",
-          isStreaming: false,
-        },
-        ...prev,
-      ]);
-      if (!isAtTopRef.current) {
-        setHasUnseenLatest(true);
-      }
-      return;
-    }
-    const targetId = liveQaCardIdRef.current;
-    setQaList((prev) => {
-      const exists = prev.some((q) => q.id === targetId);
-      if (!exists) {
-        return [
-          {
-            id: targetId,
-            timestamp: formatNow(),
-            question: cleaned,
-            answer: "",
-            engine: "AI",
-            isStreaming: false,
-          },
-          ...prev,
-        ];
-      }
-      return prev.map((q) => (q.id === targetId ? { ...q, question: cleaned } : q));
-    });
-  }, []);
 
   const askQuestion = useCallback(
     async (
@@ -1094,6 +1079,21 @@ export function SoftwareOverlay({
       }
       if (glitchActiveRef.current) {
         return;
+      }
+
+      // Strict Question & Intent Gate for auto-captured voice transcripts:
+      // NEVER create a Q&A card or deduct prompt quota for casual chatter or unfinished fragments.
+      if (!allowWhenPaused) {
+        const gateCheck = evaluateQuestionGate(cleaned, {
+          profile: profileRef.current,
+          isFinalAfterWait: true,
+        });
+        if (gateCheck.action !== "allow") {
+          if (existingCardId) {
+            setQaList((prev) => prev.filter((q) => q.id !== existingCardId));
+          }
+          return;
+        }
       }
 
       // Prevent duplicate triggers from overlapping speech recognition / VAD chunks
@@ -1348,6 +1348,8 @@ export function SoftwareOverlay({
     orderedChunkTextsRef.current.clear();
     inFlightChunksRef.current = 0;
     pendingFinalizeRef.current = null;
+    incompleteWaitExtendedRef.current = false;
+    noiseGateRef.current.reset();
     speechSessionStartedAtRef.current = 0;
     speechActiveRef.current = false;
 
@@ -1474,18 +1476,45 @@ export function SoftwareOverlay({
       pauseTriggerTimerRef.current = null;
     }
 
-    // Prefer the deduplicated TranscriptAccumulator; fall back to ordered chunks if used
-    const accCombined = transcriptAccRef.current.flushAndReset();
-    const fallbackCombined = [liveTranscriptRef.current, interimTextRef.current]
+    // Peek at the accumulated utterance BEFORE flushing so trailing-incomplete fragments
+    // ("How can we create", "What is...") can wait an additional 2.2s without losing context.
+    const accPreview = transcriptAccRef.current.getDisplayText();
+    const fallbackPreview = [liveTranscriptRef.current, interimTextRef.current]
       .map((s) => s.trim())
       .filter(Boolean)
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
-    const combined = accCombined || fallbackCombined;
+    const candidateText = (accPreview || fallbackPreview)
+      .replace(/\s+/g, " ")
+      .trim();
 
+    const gate = evaluateQuestionGate(candidateText, {
+      profile: profileRef.current,
+      isFinalAfterWait:
+        incompleteWaitExtendedRef.current || Boolean(pending.forceFinalize),
+    });
+
+    if (gate.action === "wait_incomplete") {
+      // Speaker paused on a hanging word — keep listening for an extra 2.2 seconds
+      incompleteWaitExtendedRef.current = true;
+      pauseTriggerTimerRef.current = window.setTimeout(() => {
+        if (transcriptAccRef.current.hasContent() || liveTranscriptRef.current || interimTextRef.current) {
+          pendingFinalizeRef.current = {
+            fastMode: pending.fastMode,
+            forceFinalize: true,
+          };
+          commitPendingAnswerIfReady();
+        }
+      }, gate.extraWaitMs || INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS);
+      return;
+    }
+
+    // Flush & reset all transcript buffers cleanly
+    transcriptAccRef.current.flushAndReset();
     const targetCardId = liveQaCardIdRef.current;
     liveQaCardIdRef.current = null;
+    incompleteWaitExtendedRef.current = false;
     activeQuestionEpochRef.current += 1;
     orderedChunkTextsRef.current.clear();
     chunkSeqRef.current = 0;
@@ -1495,10 +1524,16 @@ export function SoftwareOverlay({
     speechSessionStartedAtRef.current = 0;
     speechActiveRef.current = false;
 
-    if (combined.length > 2) {
-      // Zero artificial delay: stream AI answer directly into the locked Q card's A section
-      void askQuestion(combined, pending.fastMode, false, targetCardId);
+    if (gate.action === "ignore") {
+      // Silently discard casual room chatter / abandoned fragments (0 cards, 0 prompts deducted)
+      if (targetCardId) {
+        setQaList((prev) => prev.filter((q) => q.id !== targetCardId));
+      }
+      return;
     }
+
+    // Valid complete interview question: create ONE clean Q&A card and stream AI answer immediately
+    void askQuestion(gate.cleanedText, pending.fastMode, false, targetCardId);
   }, [askQuestion]);
 
   const transcribeWavBlob = useCallback(
@@ -1588,11 +1623,9 @@ export function SoftwareOverlay({
         if (!data.skipped && opts.epoch === activeQuestionEpochRef.current) {
           const cleanedChunk = (data.text || "").trim();
           if (cleanedChunk.length > 0) {
+            incompleteWaitExtendedRef.current = false;
             orderedChunkTextsRef.current.set(opts.seq, cleanedChunk);
-            const merged = rebuildLiveTranscript();
-            if (merged) {
-              upsertLiveQuestionCard(merged);
-            }
+            rebuildLiveTranscript();
           }
         }
       } catch (err) {
@@ -1607,7 +1640,7 @@ export function SoftwareOverlay({
         }
       }
     },
-    [commitPendingAnswerIfReady, rebuildLiveTranscript, upsertLiveQuestionCard]
+    [commitPendingAnswerIfReady, rebuildLiveTranscript]
   );
 
   // Instant flush trigger (Alt+X) — works anytime during a short or 4-10 minute explanation
@@ -1632,7 +1665,12 @@ export function SoftwareOverlay({
   // 16-bit mono Linear16 PCM, deduplicates all finalized vs interim text, and accumulates continuous
   // questions up to 5 full minutes (300s) before triggering an answer after 1.6s true silence.
   const attachAudioMeter = useCallback(
-    (audioStream: MediaStream, monitor: boolean, allowWebSpeechFallback = false) => {
+    (
+      audioStream: MediaStream,
+      monitor: boolean,
+      allowWebSpeechFallback = false,
+      enableMicNoiseGate = false
+    ) => {
       try {
         const AudioCtx =
           window.AudioContext ||
@@ -1741,6 +1779,10 @@ export function SoftwareOverlay({
                 transcriptAccRef.current.setInterim("", now);
               }
 
+              if (cleanedFinal || cleanedInterim) {
+                incompleteWaitExtendedRef.current = false;
+              }
+
               committedTextRef.current = [
                 ...transcriptAccRef.current.getCommittedSegments(),
               ];
@@ -1750,18 +1792,22 @@ export function SoftwareOverlay({
                 transcriptAccRef.current.getInterimText();
 
               const display = transcriptAccRef.current.getDisplayText();
-              if (display) {
-                upsertLiveQuestionCard(display);
-              }
 
               if (pauseTriggerTimerRef.current !== null) {
                 window.clearTimeout(pauseTriggerTimerRef.current);
               }
               if (transcriptAccRef.current.hasContent()) {
+                const waitMs = hasTrailingIncompleteWord(display)
+                  ? SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS +
+                    INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
+                  : SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
                 pauseTriggerTimerRef.current = window.setTimeout(() => {
-                  pendingFinalizeRef.current = { fastMode: false };
+                  pendingFinalizeRef.current = {
+                    fastMode: false,
+                    forceFinalize: hasTrailingIncompleteWord(display),
+                  };
                   commitPendingAnswerIfReady();
-                }, SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS);
+                }, waitMs);
               }
             };
 
@@ -1919,6 +1965,7 @@ export function SoftwareOverlay({
                 );
 
                 // Sync mirror refs cleanly from single-source-of-truth TranscriptAccumulator
+                // Never spawn a Q card prematurely before Question & Intent Gate validation.
                 committedTextRef.current = [
                   ...transcriptAccRef.current.getCommittedSegments(),
                 ];
@@ -1928,15 +1975,22 @@ export function SoftwareOverlay({
                   transcriptAccRef.current.getInterimText();
 
                 if (result.didUpdate && result.displayText) {
-                  upsertLiveQuestionCard(result.displayText);
+                  incompleteWaitExtendedRef.current = false;
                 }
+
+                const trailingIncompleteNow = hasTrailingIncompleteWord(
+                  result.displayText
+                );
 
                 if (result.shouldFinalizeNow) {
                   if (pauseTriggerTimerRef.current !== null) {
                     window.clearTimeout(pauseTriggerTimerRef.current);
                     pauseTriggerTimerRef.current = null;
                   }
-                  pendingFinalizeRef.current = { fastMode: false };
+                  pendingFinalizeRef.current = {
+                    fastMode: false,
+                    forceFinalize: trailingIncompleteNow,
+                  };
                   commitPendingAnswerIfReady();
                 } else if (result.silenceTimerActionMs === -1) {
                   if (pauseTriggerTimerRef.current !== null) {
@@ -1949,7 +2003,10 @@ export function SoftwareOverlay({
                   }
                   pauseTriggerTimerRef.current = window.setTimeout(() => {
                     if (transcriptAccRef.current.hasContent()) {
-                      pendingFinalizeRef.current = { fastMode: false };
+                      pendingFinalizeRef.current = {
+                        fastMode: false,
+                        forceFinalize: trailingIncompleteNow,
+                      };
                       commitPendingAnswerIfReady();
                     }
                   }, result.silenceTimerActionMs);
@@ -2058,6 +2115,22 @@ export function SoftwareOverlay({
 
         flushPcmUtteranceRef.current = flushSpeechToWav;
 
+        const analyserTimeDomainBuf = new Float32Array(analyser.fftSize);
+        noiseGateRef.current.reset();
+
+        const sendPcm16ToDeepgram = (ws: WebSocket, pcm16: Int16Array) => {
+          if (pcm16.length === 0) return;
+          try {
+            const byteView = (pcm16.buffer as ArrayBuffer).slice(
+              pcm16.byteOffset,
+              pcm16.byteOffset + pcm16.byteLength
+            );
+            ws.send(byteView);
+          } catch {
+            // Ignore transient send error
+          }
+        };
+
         processor.onaudioprocess = (ev) => {
           if (!isListeningRef.current) return;
           const channelCount = ev.inputBuffer.numberOfChannels;
@@ -2073,22 +2146,50 @@ export function SoftwareOverlay({
           // Primary zero-lag path: stream exact 16,000 Hz 16-bit mono Linear16 PCM to Deepgram Nova-3
           const ws = dgWsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
+            if (enableMicNoiseGate) {
+              // Real-time RMS / Decibel Noise Gate via Web Audio AnalyserNode:
+              // blocks soft distant room voices from reaching Deepgram as active speech.
+              let analyserRms = 0;
+              try {
+                analyser.getFloatTimeDomainData(analyserTimeDomainBuf);
+                analyserRms = computeRmsAndDb(analyserTimeDomainBuf).rms;
+              } catch {
+                analyserRms = 0;
+              }
+              const frameRms = computeRmsAndDb(monoInput).rms;
+              const gateDecision = noiseGateRef.current.processFrame(
+                monoInput,
+                Date.now(),
+                Math.max(analyserRms, frameRms)
+              );
+
+              if (!gateDecision.shouldStreamToStt) {
+                return;
+              }
+
+              if (gateDecision.sendDigitalSilence) {
+                const silenceLen = Math.max(
+                  1,
+                  Math.floor(monoInput.length / (ctx.sampleRate / 16000))
+                );
+                sendPcm16ToDeepgram(ws, new Int16Array(silenceLen));
+                return;
+              }
+
+              for (const preFrame of gateDecision.preRollFrames) {
+                sendPcm16ToDeepgram(
+                  ws,
+                  downsampleFloat32ToInt16(preFrame, ctx.sampleRate, 16000)
+                );
+              }
+            }
+
             const pcm16 = downsampleFloat32ToInt16(
               monoInput,
               ctx.sampleRate,
               16000
             );
-            if (pcm16.length > 0) {
-              try {
-                const byteView = (pcm16.buffer as ArrayBuffer).slice(
-                  pcm16.byteOffset,
-                  pcm16.byteOffset + pcm16.byteLength
-                );
-                ws.send(byteView);
-              } catch {
-                // Ignore transient send error
-              }
-            }
+            sendPcm16ToDeepgram(ws, pcm16);
             return;
           }
 
@@ -2181,7 +2282,7 @@ export function SoftwareOverlay({
         console.warn("[Crackpilot Audio] Web Audio live stream init warning:", err);
       }
     },
-    [commitPendingAnswerIfReady, transcribeWavBlob, upsertLiveQuestionCard]
+    [commitPendingAnswerIfReady, transcribeWavBlob]
   );
 
   // Capture purely from Physical Microphone with echoCancellation, noiseSuppression, and autoGainControl
@@ -2234,7 +2335,7 @@ export function SoftwareOverlay({
         setListenMode("mic");
         setMonitorAudio(true);
 
-        attachAudioMeter(micStream, false, true);
+        attachAudioMeter(micStream, false, true, true);
         setMicDiagError(null);
       } catch (err) {
         console.error("[Crackpilot Audio] Microphone capture error:", err);
@@ -2316,7 +2417,7 @@ export function SoftwareOverlay({
       setListenMode("tab");
       setMonitorAudio(true);
       setMicDiagError(null);
-      attachAudioMeter(audioOnly, false);
+      attachAudioMeter(audioOnly, false, false, false);
     } catch (err) {
       console.warn("[Crackpilot Audio] System / Loopback audio capture cancelled:", err);
     }
@@ -2468,7 +2569,7 @@ export function SoftwareOverlay({
     setListenMode(hasLoopback ? "tab" : "mic");
     setMonitorAudio(true);
 
-    attachAudioMeter(finalStream, false, false);
+    attachAudioMeter(finalStream, false, false, true);
   }, [
     attachAudioMeter,
     refreshAudioInputDevices,
@@ -3860,71 +3961,88 @@ export function SoftwareOverlay({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {/* Explicit Audio Source Switcher: Call + Mic (Zoom/Meet Loopback + Mic), Microphone, or System / Tab Audio */}
-                  <div className="inline-flex items-center overflow-hidden rounded-md border border-slate-700/80 bg-[#0c1424]/90 p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedAudioInput("call-both");
-                        selectedAudioInputRef.current = "call-both";
-                        if (isEngineRunningRef.current) {
-                          void startSelectedAudioSource("call-both");
-                        }
-                      }}
-                      title="Capture both Zoom/Meet/Teams System Loopback Audio AND Physical Microphone (best for 2-laptop / mobile calls)"
-                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
-                        selectedAudioInput === "call-both"
-                          ? "bg-[#b4f416]/20 text-[#d9ff66]"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      <Headphones className="h-3 w-3" />
-                      <span>Call + Mic</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const targetMic =
-                          selectedAudioInput === "system-loopback" ||
+                  {/* Explicit Audio Source Switcher: Call + Mic, Mic (close voice + noise gate), or System (0% room noise) */}
+                  <div className="flex flex-col items-end gap-0.5">
+                    <div className="inline-flex items-center overflow-hidden rounded-md border border-slate-700/80 bg-[#0c1424]/90 p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedAudioInput("call-both");
+                          selectedAudioInputRef.current = "call-both";
+                          if (isEngineRunningRef.current) {
+                            void startSelectedAudioSource("call-both");
+                          }
+                        }}
+                        title="Call + Mic: Captures Zoom/Meet/Teams audio + close laptop/speaker voice (room noise gate active)"
+                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
                           selectedAudioInput === "call-both"
-                            ? "default"
-                            : selectedAudioInput;
-                        setSelectedAudioInput(targetMic);
-                        selectedAudioInputRef.current = targetMic;
-                        if (isEngineRunningRef.current) {
-                          void startSelectedAudioSource(targetMic);
-                        }
-                      }}
-                      title="Use Physical Microphone only (for external Laptop B / Mobile B speaker audio)"
-                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
-                        selectedAudioInput !== "system-loopback" &&
-                        selectedAudioInput !== "call-both"
-                          ? "bg-[#b4f416]/20 text-[#d9ff66]"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      <Mic className="h-3 w-3" />
-                      <span>Mic</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedAudioInput("system-loopback");
-                        selectedAudioInputRef.current = "system-loopback";
-                        if (isEngineRunningRef.current) {
-                          void startSelectedAudioSource("system-loopback");
-                        }
-                      }}
-                      title="Capture Zoom / Google Meet / Teams System Loopback Audio only"
-                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
-                        selectedAudioInput === "system-loopback"
-                          ? "bg-sky-500/25 text-sky-200"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      <Headphones className="h-3 w-3" />
-                      <span>System</span>
-                    </button>
+                            ? "bg-[#b4f416]/20 text-[#d9ff66]"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <Headphones className="h-3 w-3" />
+                        <span>Call + Mic</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetMic =
+                            selectedAudioInput === "system-loopback" ||
+                            selectedAudioInput === "call-both"
+                              ? "default"
+                              : selectedAudioInput;
+                          setSelectedAudioInput(targetMic);
+                          selectedAudioInputRef.current = targetMic;
+                          if (isEngineRunningRef.current) {
+                            void startSelectedAudioSource(targetMic);
+                          }
+                        }}
+                        title="Mic: Captures close laptop/speaker voice (room noise gate active)"
+                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                          selectedAudioInput !== "system-loopback" &&
+                          selectedAudioInput !== "call-both"
+                            ? "bg-[#b4f416]/20 text-[#d9ff66]"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <Mic className="h-3 w-3" />
+                        <span>Mic</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedAudioInput("system-loopback");
+                          selectedAudioInputRef.current = "system-loopback";
+                          if (isEngineRunningRef.current) {
+                            void startSelectedAudioSource("system-loopback");
+                          }
+                        }}
+                        title="System: Captures ONLY Zoom/Meet/Teams interviewer audio (0% room noise)"
+                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
+                          selectedAudioInput === "system-loopback"
+                            ? "bg-sky-500/25 text-sky-200"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <Headphones className="h-3 w-3" />
+                        <span>System</span>
+                      </button>
+                    </div>
+                    <span className="text-[10px] text-slate-400/90 leading-tight">
+                      {selectedAudioInput === "system-loopback" ? (
+                        <>
+                          <strong className="text-sky-300 font-medium">System</strong> = Captures ONLY Zoom/Meet/Teams interviewer audio (0% room noise)
+                        </>
+                      ) : selectedAudioInput === "call-both" ? (
+                        <>
+                          <strong className="text-[#d9ff66] font-medium">Call + Mic</strong> = Zoom/Meet audio + close laptop/speaker voice (noise gate ON)
+                        </>
+                      ) : (
+                        <>
+                          <strong className="text-[#d9ff66] font-medium">Mic</strong> = Captures close laptop/speaker voice (noise gate ON)
+                        </>
+                      )}
+                    </span>
                   </div>
 
                   {/* Live Mic / Audio Level Meter + Hardware Mic Selector */}
