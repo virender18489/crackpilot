@@ -370,9 +370,11 @@ export function attachLiveQaWebSocketServer(
             const { emittedChars } = await streamGroqChatCompletion({
               apiKey: groqKey,
               signal: abortController.signal,
-              temperature: 0.72,
+              temperature: 0.65,
               topP: 0.9,
-              maxTokens: 220,
+              frequencyPenalty: 0.35,
+              presencePenalty: 0.2,
+              maxTokens: 240,
               messages: [
                 { role: "system", content: systemPrompt },
                 ...conversationHistory.slice(-4),
@@ -407,7 +409,7 @@ export function attachLiveQaWebSocketServer(
               contents: geminiPrompt,
               config: {
                 systemInstruction: systemPrompt,
-                temperature: 0.72,
+                temperature: 0.65,
                 topP: 0.9,
                 maxOutputTokens: 240,
                 thinkingConfig: { thinkingBudget: 0 },

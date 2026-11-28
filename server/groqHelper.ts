@@ -118,6 +118,8 @@ export interface StreamGroqChatParams {
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   temperature?: number;
   topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
   maxTokens?: number;
   signal?: AbortSignal;
   onMeta?: (model: string) => void;
@@ -147,9 +149,11 @@ export async function streamGroqChatCompletion(
     const requestPayload: Record<string, unknown> = {
       model,
       stream: true,
-      temperature: params.temperature ?? 0.72,
+      temperature: params.temperature ?? 0.65,
       top_p: params.topP ?? 0.9,
-      max_tokens: params.maxTokens ?? 220,
+      frequency_penalty: params.frequencyPenalty ?? 0.35,
+      presence_penalty: params.presencePenalty ?? 0.2,
+      max_tokens: params.maxTokens ?? 240,
       messages: params.messages,
     };
     if (isGptOssReasoning) {

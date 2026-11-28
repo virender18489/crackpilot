@@ -100,7 +100,7 @@ function renderInlineFormatting(text: string) {
       return (
         <code
           key={idx}
-          className="rounded border border-cyan-500/25 bg-[#11192b] px-1.5 py-0.5 font-mono text-[0.88em] text-cyan-300"
+          className="inline rounded-md border border-cyan-500/25 bg-[#11192b] px-1.5 py-[1px] font-mono text-[0.88em] font-medium text-cyan-300 align-baseline whitespace-nowrap"
         >
           {token.slice(1, -1)}
         </code>
