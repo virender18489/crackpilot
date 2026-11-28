@@ -41,6 +41,11 @@ import {
   type DownloadPlatform,
 } from "../data/crackpilotPackages";
 import type { CheckoutPlanPayload } from "../types";
+import {
+  PRICING_STEPS,
+  formatCurrencyAmount,
+  getPlanPricing,
+} from "../utils/pricing";
 
 interface LandingPageProps {
   isLoggedIn: boolean;
@@ -332,79 +337,6 @@ const FAQ_ITEMS = [
   },
 ];
 
-interface PricingStep {
-  index: number;
-  durationMinutes: number;
-  hours: number;
-  captureQuota: number;
-  headingNumber: string;
-  headingUnit: string;
-  planLabel: string;
-}
-
-// 41 discrete steps: index 0 = 30 Mins (10 captures), index 1..40 = 1..40 Hours (20..800 captures)
-const PRICING_STEPS: PricingStep[] = [
-  {
-    index: 0,
-    durationMinutes: 30,
-    hours: 0.5,
-    captureQuota: 10,
-    headingNumber: "30",
-    headingUnit: "Mins",
-    planLabel: "30 Mins",
-  },
-  ...Array.from({ length: 40 }, (_, i) => {
-    const h = i + 1;
-    return {
-      index: h,
-      durationMinutes: h * 60,
-      hours: h,
-      captureQuota: h * 20,
-      headingNumber: String(h),
-      headingUnit: h === 1 ? "Hour" : "Hours",
-      planLabel: h === 1 ? "1 Hour" : `${h} Hours`,
-    };
-  }),
-];
-
-function computePricingForStep(step: PricingStep, currency: "INR" | "USD") {
-  const sym = currency === "INR" ? "₹" : "$";
-
-  // Step 0: Starting 30-Minute Pack (₹499 INR / $6 USD, 10 Captures)
-  if (step.index === 0) {
-    const total = currency === "INR" ? 499 : 6;
-    return {
-      original: total,
-      total,
-      discountPct: 0,
-      effectiveRateLabel: `${sym}${total.toLocaleString()} / 30 mins`,
-    };
-  }
-
-  // Steps 1..40: Progressive volume discount from 0% at 1 hr (₹799) up to 68.7% at 40 hrs
-  const hours = step.hours;
-  const baseUnit = currency === "INR" ? 799 : 10;
-  let discountPct = 0;
-  if (hours === 1) discountPct = 0;
-  else if (hours === 2) discountPct = 12;
-  else if (hours === 3) discountPct = 21;
-  else if (hours <= 5) discountPct = 28;
-  else if (hours <= 10) discountPct = 40;
-  else if (hours <= 20) discountPct = 52;
-  else if (hours <= 30) discountPct = 60;
-  else discountPct = 68.7;
-
-  const original = Math.round(hours * baseUnit);
-  const total = Math.round(original * (1 - discountPct / 100));
-  const perHour = Math.round(total / hours);
-  return {
-    original,
-    total,
-    discountPct: Math.round(discountPct),
-    effectiveRateLabel: `${sym}${perHour.toLocaleString()}/hour`,
-  };
-}
-
 export function LandingPage({
   isLoggedIn,
   onGoLogin,
@@ -434,8 +366,8 @@ export function LandingPage({
   const activeHero = HERO_TABS[heroTab];
   const activeRole = ROLE_TABS[roleTab];
   const activeStep = PRICING_STEPS[stepIndex] ?? PRICING_STEPS[0];
-  const price = computePricingForStep(activeStep, currency);
-  const sym = currency === "INR" ? "₹" : "$";
+  const price = getPlanPricing(stepIndex, currency);
+  const sym = price.symbol;
 
   const visibleTestimonials = [0, 1, 2].map(
     (idx) => TESTIMONIALS[(testimonialOffset + idx) % TESTIMONIALS.length]
@@ -1825,9 +1757,12 @@ export function LandingPage({
                 aria-label="Select interview time pack from 30 minutes to 40 hours"
                 className="w-full accent-[#b8e81c] cursor-pointer"
               />
-              <div className="flex items-center justify-between text-[11px] font-semibold text-[#3c4337]">
-                <span>30 Mins (10 Qs)</span>
-                <span>40 Hrs (800 Qs · Up to 68.7% Off)</span>
+              <div className="relative h-4 text-[10px] font-mono font-semibold text-[#4a5244] select-none">
+                <span className="absolute left-0">30 Mins</span>
+                <span className="absolute left-1/4 -translate-x-1/2">10 Hrs</span>
+                <span className="absolute left-1/2 -translate-x-1/2">20 Hrs</span>
+                <span className="absolute left-3/4 -translate-x-1/2">30 Hrs</span>
+                <span className="absolute right-0">40 Hrs</span>
               </div>
             </div>
 
@@ -1850,15 +1785,15 @@ export function LandingPage({
               <div>
                 <p className="text-xs text-[#6d7367]">Total Amount</p>
                 <div className="mt-1 flex items-baseline gap-2.5">
-                  {price.discountPct > 0 && (
+                  {price.savePercent > 0 && (
                     <span className="text-base text-[#909689] line-through tabular-nums">
                       {sym}
-                      {price.original.toLocaleString()}
+                      {formatCurrencyAmount(price.basePrice, currency)}
                     </span>
                   )}
                   <span className="text-3xl sm:text-4xl font-extrabold text-[#0c100d] tabular-nums">
                     {sym}
-                    {price.total.toLocaleString()}
+                    {formatCurrencyAmount(price.totalPrice, currency)}
                   </span>
                 </div>
               </div>
