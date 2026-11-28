@@ -406,8 +406,8 @@ export function buildDeepgramLiveWsUrl(
   params.set("smart_format", "true");
   params.set("punctuate", "true");
   params.set("interim_results", "true");
-  params.set("endpointing", "500");
-  params.set("utterance_end_ms", "1000");
+  params.set("endpointing", "1200");
+  params.set("utterance_end_ms", "1800");
   if (includeKeyterms) {
     const terms = extractDynamicTechKeyterms(profile, 75);
     for (const term of terms) {

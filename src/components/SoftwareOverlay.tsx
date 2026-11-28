@@ -64,6 +64,12 @@ import {
   syncTokenElapsedSeconds,
   verifySessionToken,
 } from "../lib/clientStore";
+import {
+  SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
+  TranscriptAccumulator,
+  downmixToMonoFloat32,
+  downsampleFloat32ToInt16,
+} from "../lib/transcriptionPipeline";
 import { encodePcm16WavBlob } from "../lib/wavEncoder";
 import type {
   AccountQuotaSnapshot,
@@ -117,44 +123,6 @@ function formatNow(): string {
     second: "2-digit",
     hour12: false,
   });
-}
-
-function downsampleFloat32ToInt16(
-  input: Float32Array,
-  inputSampleRate: number,
-  targetSampleRate = 16000
-): Int16Array {
-  if (inputSampleRate === targetSampleRate) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const s = Math.max(-1, Math.min(1, input[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return out;
-  }
-  const ratio = inputSampleRate / targetSampleRate;
-  const outputLength = Math.max(1, Math.round(input.length / ratio));
-  const result = new Int16Array(outputLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-  while (offsetResult < result.length) {
-    const nextOffsetBuffer = Math.min(
-      input.length,
-      Math.round((offsetResult + 1) * ratio)
-    );
-    let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
-      accum += input[i];
-      count++;
-    }
-    const sample = count > 0 ? accum / count : 0;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    result[offsetResult] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    offsetResult++;
-    offsetBuffer = nextOffsetBuffer;
-  }
-  return result;
 }
 
 export function SoftwareOverlay({
@@ -315,6 +283,10 @@ export function SoftwareOverlay({
   const lastSpeechAtRef = useRef<number>(0);
   const chunkStartedAtRef = useRef<number>(0);
   const speechSessionStartedAtRef = useRef<number>(0);
+  const committedTextRef = useRef<string[]>([]);
+  const transcriptAccRef = useRef<TranscriptAccumulator>(
+    new TranscriptAccumulator()
+  );
   const liveTranscriptRef = useRef<string>("");
   const interimTextRef = useRef<string>("");
   const liveQaCardIdRef = useRef<string | null>(null);
@@ -1365,6 +1337,8 @@ export function SoftwareOverlay({
     setIsListening(false);
     setListenMode(null);
     setMonitorAudio(false);
+    committedTextRef.current = [];
+    transcriptAccRef.current.reset();
     interimTextRef.current = "";
     liveTranscriptRef.current = "";
     liveQaCardIdRef.current = null;
@@ -1479,41 +1453,12 @@ export function SoftwareOverlay({
       .map(([, txt]) => txt.trim())
       .filter(Boolean);
 
-    const normalizeWord = (w: string) =>
-      w.toLowerCase().replace(/^[^\w]+|[^\w]+$/g, "");
-
-    const accWords: string[] = [];
+    const tempAcc = new TranscriptAccumulator();
     for (const chunk of orderedChunks) {
-      const nextWords = chunk.split(/\s+/).filter(Boolean);
-      if (nextWords.length === 0) continue;
-
-      // Boundary deduplication: strip up to 3 overlapping words between adjacent chunks
-      // so phrases like "multiple multiple" never duplicate across 3s micro-chunk boundaries
-      let overlap = 0;
-      const maxCheck = Math.min(3, accWords.length, nextWords.length);
-      for (let k = maxCheck; k >= 1; k--) {
-        let allMatch = true;
-        for (let i = 0; i < k; i++) {
-          const prevW = normalizeWord(accWords[accWords.length - k + i]);
-          const currW = normalizeWord(nextWords[i]);
-          if (!prevW || prevW !== currW) {
-            allMatch = false;
-            break;
-          }
-        }
-        if (allMatch) {
-          overlap = k;
-          break;
-        }
-      }
-
-      const trimmedNext = nextWords.slice(overlap);
-      for (const w of trimmedNext) {
-        accWords.push(w);
-      }
+      tempAcc.commitFinalSegment(chunk);
     }
-
-    const merged = accWords.join(" ").replace(/\s+/g, " ").trim();
+    const merged = tempAcc.getCommittedText();
+    committedTextRef.current = [...tempAcc.getCommittedSegments()];
     liveTranscriptRef.current = merged;
     return merged;
   }, []);
@@ -1529,25 +1474,29 @@ export function SoftwareOverlay({
       pauseTriggerTimerRef.current = null;
     }
 
-    const combined = [liveTranscriptRef.current, interimTextRef.current]
+    // Prefer the deduplicated TranscriptAccumulator; fall back to ordered chunks if used
+    const accCombined = transcriptAccRef.current.flushAndReset();
+    const fallbackCombined = [liveTranscriptRef.current, interimTextRef.current]
       .map((s) => s.trim())
       .filter(Boolean)
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
+    const combined = accCombined || fallbackCombined;
 
     const targetCardId = liveQaCardIdRef.current;
     liveQaCardIdRef.current = null;
     activeQuestionEpochRef.current += 1;
     orderedChunkTextsRef.current.clear();
     chunkSeqRef.current = 0;
+    committedTextRef.current = [];
     liveTranscriptRef.current = "";
     interimTextRef.current = "";
     speechSessionStartedAtRef.current = 0;
     speechActiveRef.current = false;
 
     if (combined.length > 2) {
-      // Zero artificial delay: stream AI answer directly into the live Q card's A section
+      // Zero artificial delay: stream AI answer directly into the locked Q card's A section
       void askQuestion(combined, pending.fastMode, false, targetCardId);
     }
   }, [askQuestion]);
@@ -1678,23 +1627,21 @@ export function SoftwareOverlay({
     [commitPendingAnswerIfReady]
   );
 
-  // Real-Time Continuous Deepgram Nova-3 WebSocket PCM Streaming (zero 4-second chunking lag)
-  // Streams 16kHz 16-bit mono PCM every ~100ms directly to Deepgram Nova-3 (interim_results=true, endpointing=500)
-  // so spoken words appear live in Q and stream the AI answer into A immediately after a 500ms pause.
+  // Real-Time Continuous Deepgram Nova-3 WebSocket PCM Streaming
+  // Captures native hardware audio (44.1kHz/48kHz), cleanly downmixes + resamples to exact 16,000 Hz
+  // 16-bit mono Linear16 PCM, deduplicates all finalized vs interim text, and accumulates continuous
+  // questions up to 5 full minutes (300s) before triggering an answer after 1.6s true silence.
   const attachAudioMeter = useCallback(
-    (audioStream: MediaStream, monitor: boolean) => {
+    (audioStream: MediaStream, monitor: boolean, allowWebSpeechFallback = false) => {
       try {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext: typeof AudioContext })
             .webkitAudioContext;
 
-        let ctx: AudioContext;
-        try {
-          ctx = new AudioCtx({ sampleRate: 16000 });
-        } catch {
-          ctx = new AudioCtx();
-        }
+        // Run AudioContext at native device rate (44.1kHz / 48kHz) and perform exact anti-aliased
+        // downsampling to 16,000 Hz in JS to avoid buggy OS/WASAPI hardware sample-rate distortion.
+        const ctx = new AudioCtx();
         if (ctx.state === "suspended") {
           void ctx.resume().catch(() => {});
         }
@@ -1711,9 +1658,10 @@ export function SoftwareOverlay({
         analyser.connect(gain);
         gain.connect(ctx.destination);
 
-        // ~85-128ms low-latency PCM frames for continuous WebSocket streaming
-        const bufferSize = ctx.sampleRate >= 44100 ? 4096 : 2048;
-        const processor = ctx.createScriptProcessor(bufferSize, 1, 1);
+        // ~85-93ms low-latency PCM frames (4096 @ 48kHz/44.1kHz, 2048 @ <=24kHz)
+        // Accept 2 input channels so stereo loopback is downmixed cleanly without dropping either ear
+        const bufferSize = ctx.sampleRate >= 32000 ? 4096 : 2048;
+        const processor = ctx.createScriptProcessor(bufferSize, 2, 1);
         const silentSink = ctx.createGain();
         silentSink.gain.value = 0.0;
         source.connect(processor);
@@ -1731,12 +1679,137 @@ export function SoftwareOverlay({
         speechSessionStartedAtRef.current = 0;
         preRollPcmRef.current = [];
         speechPcmRef.current = [];
+        transcriptAccRef.current.reset();
+        committedTextRef.current = [];
+        liveTranscriptRef.current = "";
+        interimTextRef.current = "";
+
+        const startWebSpeechBackup = () => {
+          if (
+            !allowWebSpeechFallback ||
+            !isListeningRef.current ||
+            !isEngineRunningRef.current ||
+            dgWsActiveRef.current ||
+            recognitionRef.current ||
+            isDesktopApp()
+          ) {
+            return;
+          }
+          const SpeechRecCtor =
+            (
+              window as unknown as {
+                SpeechRecognition?: new () => SpeechRecognitionLike;
+                webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+              }
+            ).SpeechRecognition ||
+            (
+              window as unknown as {
+                webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+              }
+            ).webkitSpeechRecognition;
+          if (!SpeechRecCtor) return;
+
+          try {
+            const rec = new SpeechRecCtor();
+            rec.continuous = true;
+            rec.interimResults = true;
+            rec.lang = "en-IN";
+
+            rec.onresult = (event) => {
+              if (dgWsActiveRef.current) return;
+              recognitionWorkingRef.current = true;
+              const now = Date.now();
+              let interim = "";
+              let finalChunk = "";
+              for (let i = event.resultIndex; i < event.results.length; i++) {
+                const text = event.results[i][0]?.transcript || "";
+                if (event.results[i].isFinal) {
+                  finalChunk += `${text} `;
+                } else {
+                  interim += text;
+                }
+              }
+
+              const cleanedFinal = finalChunk.trim();
+              const cleanedInterim = interim.trim();
+              if (cleanedFinal) {
+                transcriptAccRef.current.commitFinalSegment(cleanedFinal, now);
+              }
+              if (cleanedInterim) {
+                transcriptAccRef.current.setInterim(cleanedInterim, now);
+              } else if (cleanedFinal) {
+                transcriptAccRef.current.setInterim("", now);
+              }
+
+              committedTextRef.current = [
+                ...transcriptAccRef.current.getCommittedSegments(),
+              ];
+              liveTranscriptRef.current =
+                transcriptAccRef.current.getCommittedText();
+              interimTextRef.current =
+                transcriptAccRef.current.getInterimText();
+
+              const display = transcriptAccRef.current.getDisplayText();
+              if (display) {
+                upsertLiveQuestionCard(display);
+              }
+
+              if (pauseTriggerTimerRef.current !== null) {
+                window.clearTimeout(pauseTriggerTimerRef.current);
+              }
+              if (transcriptAccRef.current.hasContent()) {
+                pauseTriggerTimerRef.current = window.setTimeout(() => {
+                  pendingFinalizeRef.current = { fastMode: false };
+                  commitPendingAnswerIfReady();
+                }, SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS);
+              }
+            };
+
+            rec.onerror = (ev) => {
+              if (
+                ev.error === "network" ||
+                ev.error === "service-not-allowed" ||
+                ev.error === "not-allowed"
+              ) {
+                recognitionWorkingRef.current = false;
+                try {
+                  rec.onend = null;
+                  rec.stop();
+                } catch {
+                  // Ignore
+                }
+              }
+            };
+
+            rec.onend = () => {
+              if (
+                isListeningRef.current &&
+                isEngineRunningRef.current &&
+                !dgWsActiveRef.current
+              ) {
+                try {
+                  rec.start();
+                } catch {
+                  recognitionWorkingRef.current = false;
+                }
+              }
+            };
+
+            recognitionRef.current = rec;
+            rec.start();
+          } catch {
+            recognitionWorkingRef.current = false;
+          }
+        };
 
         // Open continuous Deepgram Nova-3 WebSocket (direct short-lived JWT or Express /ws/deepgram proxy)
         // Dynamically passes Target Profile, Core Skills, Resume, and JD for domain keyterm boosting
         const openDeepgramLiveSocket = async (attempt = 0) => {
           if (!isListeningRef.current || !isEngineRunningRef.current) return;
-          if (!hasConfiguredBackend()) return;
+          if (!hasConfiguredBackend()) {
+            startWebSpeechBackup();
+            return;
+          }
           try {
             const cur = profileRef.current;
             const tokenRes = await fetch(apiUrl("/api/deepgram-token"), {
@@ -1752,7 +1825,10 @@ export function SoftwareOverlay({
                 jdText: (cur.jdText || "").slice(0, 6000),
               }),
             });
-            if (!tokenRes.ok) return;
+            if (!tokenRes.ok) {
+              startWebSpeechBackup();
+              return;
+            }
             const cfg = (await tokenRes.json()) as {
               ok?: boolean;
               mode?: "bearer" | "proxy" | "fallback";
@@ -1762,7 +1838,10 @@ export function SoftwareOverlay({
               wsPath?: string;
             };
             if (!isListeningRef.current || !isEngineRunningRef.current) return;
-            if (!cfg.ok || cfg.mode === "fallback") return;
+            if (!cfg.ok || cfg.mode === "fallback") {
+              startWebSpeechBackup();
+              return;
+            }
 
             let ws: WebSocket | null = null;
             if (cfg.mode === "bearer" && cfg.token && cfg.wsUrl) {
@@ -1782,7 +1861,10 @@ export function SoftwareOverlay({
               ws = new WebSocket(proxyWsUrl);
             }
 
-            if (!ws) return;
+            if (!ws) {
+              startWebSpeechBackup();
+              return;
+            }
             ws.binaryType = "arraybuffer";
             dgWsRef.current = ws;
 
@@ -1831,71 +1913,46 @@ export function SoftwareOverlay({
                   };
                 };
 
-                if (msg.type === "Results") {
-                  const transcript = (
-                    msg.channel?.alternatives?.[0]?.transcript || ""
-                  ).trim();
+                const result = transcriptAccRef.current.ingestDeepgramEvent(
+                  msg,
+                  Date.now()
+                );
 
-                  if (transcript) {
-                    if (msg.is_final) {
-                      const prev = liveTranscriptRef.current.trim();
-                      liveTranscriptRef.current = prev
-                        ? `${prev} ${transcript}`.replace(/\s+/g, " ").trim()
-                        : transcript;
-                      interimTextRef.current = "";
-                    } else {
-                      interimTextRef.current = transcript;
-                    }
+                // Sync mirror refs cleanly from single-source-of-truth TranscriptAccumulator
+                committedTextRef.current = [
+                  ...transcriptAccRef.current.getCommittedSegments(),
+                ];
+                liveTranscriptRef.current =
+                  transcriptAccRef.current.getCommittedText();
+                interimTextRef.current =
+                  transcriptAccRef.current.getInterimText();
 
-                    const liveCombined = [
-                      liveTranscriptRef.current,
-                      interimTextRef.current,
-                    ]
-                      .filter(Boolean)
-                      .join(" ")
-                      .replace(/\s+/g, " ")
-                      .trim();
+                if (result.didUpdate && result.displayText) {
+                  upsertLiveQuestionCard(result.displayText);
+                }
 
-                    if (liveCombined) {
-                      upsertLiveQuestionCard(liveCombined);
-                    }
-
-                    // Crisp 500ms silence pause timer after latest spoken word
-                    if (pauseTriggerTimerRef.current !== null) {
-                      window.clearTimeout(pauseTriggerTimerRef.current);
-                    }
-                    pauseTriggerTimerRef.current = window.setTimeout(() => {
-                      if (
-                        liveTranscriptRef.current ||
-                        interimTextRef.current
-                      ) {
-                        pendingFinalizeRef.current = { fastMode: false };
-                        commitPendingAnswerIfReady();
-                      }
-                    }, 500);
-                  }
-
-                  if (
-                    msg.speech_final &&
-                    (liveTranscriptRef.current || interimTextRef.current)
-                  ) {
-                    if (pauseTriggerTimerRef.current !== null) {
-                      window.clearTimeout(pauseTriggerTimerRef.current);
-                      pauseTriggerTimerRef.current = null;
-                    }
-                    pendingFinalizeRef.current = { fastMode: false };
-                    commitPendingAnswerIfReady();
-                  }
-                } else if (
-                  msg.type === "UtteranceEnd" &&
-                  (liveTranscriptRef.current || interimTextRef.current)
-                ) {
+                if (result.shouldFinalizeNow) {
                   if (pauseTriggerTimerRef.current !== null) {
                     window.clearTimeout(pauseTriggerTimerRef.current);
                     pauseTriggerTimerRef.current = null;
                   }
                   pendingFinalizeRef.current = { fastMode: false };
                   commitPendingAnswerIfReady();
+                } else if (result.silenceTimerActionMs === -1) {
+                  if (pauseTriggerTimerRef.current !== null) {
+                    window.clearTimeout(pauseTriggerTimerRef.current);
+                    pauseTriggerTimerRef.current = null;
+                  }
+                } else if (result.silenceTimerActionMs > 0) {
+                  if (pauseTriggerTimerRef.current !== null) {
+                    window.clearTimeout(pauseTriggerTimerRef.current);
+                  }
+                  pauseTriggerTimerRef.current = window.setTimeout(() => {
+                    if (transcriptAccRef.current.hasContent()) {
+                      pendingFinalizeRef.current = { fastMode: false };
+                      commitPendingAnswerIfReady();
+                    }
+                  }, result.silenceTimerActionMs);
                 }
               } catch {
                 // Ignore non-JSON frames
@@ -1923,18 +1980,21 @@ export function SoftwareOverlay({
                 dgReconnectTimerRef.current = window.setTimeout(() => {
                   void openDeepgramLiveSocket(attempt + 1);
                 }, 1200);
+              } else if (isListeningRef.current && isEngineRunningRef.current) {
+                startWebSpeechBackup();
               }
             };
           } catch (wsErr) {
             console.warn("[Crackpilot Audio] Deepgram live WS fallback:", wsErr);
+            startWebSpeechBackup();
           }
         };
 
         void openDeepgramLiveSocket(0);
 
-        // Emergency fast-utterance fallback (500ms pause trigger, ONLY used if Deepgram WS is unavailable)
-        const FALLBACK_PAUSE_MS = 500;
-        const FALLBACK_MAX_UTTERANCE_MS = 1_800;
+        // Emergency WAV fallback (1.6s silence pause, ONLY used if Deepgram WS is unavailable)
+        const FALLBACK_PAUSE_MS = SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
+        const FALLBACK_MAX_UTTERANCE_MS = 4_000;
 
         const maxPreRollFrames = Math.max(
           1,
@@ -2000,17 +2060,34 @@ export function SoftwareOverlay({
 
         processor.onaudioprocess = (ev) => {
           if (!isListeningRef.current) return;
-          const input = ev.inputBuffer.getChannelData(0);
-          if (!input || input.length === 0) return;
+          const channelCount = ev.inputBuffer.numberOfChannels;
+          if (channelCount === 0) return;
 
-          // Primary zero-lag path: stream continuous 16kHz Int16 PCM directly over Deepgram Nova-3 WebSocket
+          const channels: Float32Array[] = [];
+          for (let c = 0; c < channelCount; c++) {
+            channels.push(ev.inputBuffer.getChannelData(c));
+          }
+          const monoInput = downmixToMonoFloat32(channels);
+          if (monoInput.length === 0) return;
+
+          // Primary zero-lag path: stream exact 16,000 Hz 16-bit mono Linear16 PCM to Deepgram Nova-3
           const ws = dgWsRef.current;
           if (ws && ws.readyState === WebSocket.OPEN) {
-            const pcm16 = downsampleFloat32ToInt16(input, ctx.sampleRate, 16000);
-            try {
-              ws.send(pcm16.buffer as ArrayBuffer);
-            } catch {
-              // Ignore transient send error
+            const pcm16 = downsampleFloat32ToInt16(
+              monoInput,
+              ctx.sampleRate,
+              16000
+            );
+            if (pcm16.length > 0) {
+              try {
+                const byteView = (pcm16.buffer as ArrayBuffer).slice(
+                  pcm16.byteOffset,
+                  pcm16.byteOffset + pcm16.byteLength
+                );
+                ws.send(byteView);
+              } catch {
+                // Ignore transient send error
+              }
             }
             return;
           }
@@ -2018,8 +2095,8 @@ export function SoftwareOverlay({
           // Secondary fallback ONLY if WebSocket is unavailable and Web Speech is not running
           if (recognitionWorkingRef.current) return;
 
-          const frameCopy = new Float32Array(input.length);
-          frameCopy.set(input);
+          const frameCopy = new Float32Array(monoInput.length);
+          frameCopy.set(monoInput);
 
           let sumSq = 0;
           for (let i = 0; i < frameCopy.length; i++) {
@@ -2107,7 +2184,8 @@ export function SoftwareOverlay({
     [commitPendingAnswerIfReady, transcribeWavBlob, upsertLiveQuestionCard]
   );
 
-  // Capture Microphone audio with noiseSuppression: false so external laptop speaker audio across the desk is never suppressed
+  // Capture purely from Physical Microphone with echoCancellation, noiseSuppression, and autoGainControl
+  // and zero system loopback mixing. Web Speech backup ONLY starts if Deepgram WS fails.
   const startMicrophoneAudio = useCallback(
     async (deviceId?: string) => {
       if (!isEngineRunningRef.current || !isConnectedRef.current) {
@@ -2119,8 +2197,9 @@ export function SoftwareOverlay({
       try {
         const audioConstraint: MediaTrackConstraints = {
           echoCancellation: true,
-          noiseSuppression: false,
+          noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         };
         if (deviceId && deviceId !== "default" && deviceId !== "system-loopback") {
           audioConstraint.deviceId = { exact: deviceId };
@@ -2135,7 +2214,7 @@ export function SoftwareOverlay({
           micStream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
-              noiseSuppression: false,
+              noiseSuppression: true,
               autoGainControl: true,
             },
           });
@@ -2155,119 +2234,7 @@ export function SoftwareOverlay({
         setListenMode("mic");
         setMonitorAudio(true);
 
-        attachAudioMeter(micStream, false);
-
-        // Browser Web Speech backup ONLY if Deepgram live WebSocket hasn't taken over
-        const SpeechRecCtor =
-          (
-            window as unknown as {
-              SpeechRecognition?: new () => SpeechRecognitionLike;
-              webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-            }
-          ).SpeechRecognition ||
-          (
-            window as unknown as {
-              webkitSpeechRecognition?: new () => SpeechRecognitionLike;
-            }
-          ).webkitSpeechRecognition;
-
-        if (SpeechRecCtor && !isDesktopApp()) {
-          try {
-            const rec = new SpeechRecCtor();
-            rec.continuous = true;
-            rec.interimResults = true;
-            rec.lang = "en-IN";
-
-            rec.onresult = (event) => {
-              if (dgWsActiveRef.current) return;
-              recognitionWorkingRef.current = true;
-              let interim = "";
-              let finalChunk = "";
-              for (let i = event.resultIndex; i < event.results.length; i++) {
-                const text = event.results[i][0]?.transcript || "";
-                if (event.results[i].isFinal) {
-                  finalChunk += `${text} `;
-                } else {
-                  interim += text;
-                }
-              }
-              const trimmedInterim = interim.trim();
-              interimTextRef.current = trimmedInterim;
-
-              if (speechSessionStartedAtRef.current === 0 && (trimmedInterim || finalChunk.trim())) {
-                speechSessionStartedAtRef.current = Date.now();
-              }
-
-              const cleanedFinal = finalChunk.trim();
-              if (cleanedFinal.length > 0) {
-                const seq = ++chunkSeqRef.current;
-                orderedChunkTextsRef.current.set(seq, cleanedFinal);
-                rebuildLiveTranscript();
-                interimTextRef.current = "";
-              }
-
-              const liveCombined = [
-                liveTranscriptRef.current,
-                interimTextRef.current,
-              ]
-                .filter(Boolean)
-                .join(" ")
-                .replace(/\s+/g, " ")
-                .trim();
-
-              if (liveCombined) {
-                upsertLiveQuestionCard(liveCombined);
-              }
-
-              // Crisp 500ms silence trigger after latest word
-              if (pauseTriggerTimerRef.current !== null) {
-                window.clearTimeout(pauseTriggerTimerRef.current);
-              }
-              if (liveTranscriptRef.current || interimTextRef.current) {
-                pauseTriggerTimerRef.current = window.setTimeout(() => {
-                  pendingFinalizeRef.current = { fastMode: false };
-                  commitPendingAnswerIfReady();
-                }, 500);
-              }
-            };
-
-            rec.onerror = (ev) => {
-              if (
-                ev.error === "network" ||
-                ev.error === "service-not-allowed" ||
-                ev.error === "not-allowed"
-              ) {
-                recognitionWorkingRef.current = false;
-                try {
-                  rec.onend = null;
-                  rec.stop();
-                } catch {
-                  // Ignore
-                }
-              }
-            };
-
-            rec.onend = () => {
-              if (
-                isListeningRef.current &&
-                isEngineRunningRef.current &&
-                !dgWsActiveRef.current
-              ) {
-                try {
-                  rec.start();
-                } catch {
-                  recognitionWorkingRef.current = false;
-                }
-              }
-            };
-
-            recognitionRef.current = rec;
-            rec.start();
-          } catch {
-            recognitionWorkingRef.current = false;
-          }
-        }
-
+        attachAudioMeter(micStream, false, true);
         setMicDiagError(null);
       } catch (err) {
         console.error("[Crackpilot Audio] Microphone capture error:", err);
@@ -2288,11 +2255,8 @@ export function SoftwareOverlay({
     },
     [
       attachAudioMeter,
-      commitPendingAnswerIfReady,
-      rebuildLiveTranscript,
       refreshAudioInputDevices,
       stopAudioListening,
-      upsertLiveQuestionCard,
     ]
   );
 
@@ -2412,14 +2376,16 @@ export function SoftwareOverlay({
       console.warn("[Crackpilot Audio] Loopback display capture unavailable, continuing with mic:", err);
     }
 
-    // 2) Also attach Physical Microphone with noiseSuppression: false so external Laptop B / Mobile B speaker audio is never suppressed
+    // 2) Also attach Physical Microphone with echoCancellation + noiseSuppression + autoGainControl
+    // so speaker bleed never echoes or phase-cancels against system loopback audio
     let micStreamAcquired: MediaStream | null = null;
     try {
       const micStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: false,
+          noiseSuppression: true,
           autoGainControl: true,
+          channelCount: 1,
         },
       });
       if (!isEngineRunningRef.current) {
@@ -2445,7 +2411,8 @@ export function SoftwareOverlay({
       return;
     }
 
-    // Properly merge System Loopback + Physical Microphone via AudioContext GainNodes without muting the physical mic
+    // Properly mix System Loopback + Physical Microphone through balanced GainNodes + DynamicsCompressorNode
+    // so the combined signal never clips, echoes, or phase-cancels before 16kHz PCM encoding.
     let finalStream: MediaStream = acquiredStreams[0];
     if (acquiredStreams.length > 1) {
       try {
@@ -2458,17 +2425,34 @@ export function SoftwareOverlay({
         if (mixCtx.state === "suspended") {
           await mixCtx.resume().catch(() => {});
         }
+
+        const compressor = mixCtx.createDynamicsCompressor();
+        compressor.threshold.setValueAtTime(-18, mixCtx.currentTime);
+        compressor.knee.setValueAtTime(18, mixCtx.currentTime);
+        compressor.ratio.setValueAtTime(6, mixCtx.currentTime);
+        compressor.attack.setValueAtTime(0.003, mixCtx.currentTime);
+        compressor.release.setValueAtTime(0.2, mixCtx.currentTime);
+
+        const masterGain = mixCtx.createGain();
+        masterGain.gain.setValueAtTime(0.95, mixCtx.currentTime);
+
         const dest = mixCtx.createMediaStreamDestination();
+        compressor.connect(masterGain);
+        masterGain.connect(dest);
+
         for (const s of acquiredStreams) {
           s.getAudioTracks().forEach((t) => {
             t.enabled = true;
           });
           const src = mixCtx.createMediaStreamSource(s);
           const trackGain = mixCtx.createGain();
-          // Preserve full physical mic level (slight 1.2x lift for external speaker across the desk)
-          trackGain.gain.value = s === micStreamAcquired ? 1.2 : 1.0;
+          // Balanced gain staging prevents clipping when both system call & mic are active
+          trackGain.gain.setValueAtTime(
+            s === micStreamAcquired ? 0.85 : 0.85,
+            mixCtx.currentTime
+          );
           src.connect(trackGain);
-          trackGain.connect(dest);
+          trackGain.connect(compressor);
         }
         extraAudioStreamsRef.current = acquiredStreams;
         finalStream = dest.stream;
@@ -2484,7 +2468,7 @@ export function SoftwareOverlay({
     setListenMode(hasLoopback ? "tab" : "mic");
     setMonitorAudio(true);
 
-    attachAudioMeter(finalStream, false);
+    attachAudioMeter(finalStream, false, false);
   }, [
     attachAudioMeter,
     refreshAudioInputDevices,
@@ -3174,8 +3158,19 @@ export function SoftwareOverlay({
 
   const handleSendSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!questionInput.trim()) return;
     const text = questionInput.trim();
+    if (!text) {
+      // Allow clicking Send / pressing Enter to immediately lock in & answer an accumulating live question
+      if (
+        transcriptAccRef.current.hasContent() ||
+        liveTranscriptRef.current ||
+        interimTextRef.current ||
+        speechPcmRef.current.length > 0
+      ) {
+        handleAnswerNow(false);
+      }
+      return;
+    }
     setQuestionInput("");
     void askQuestion(text, false, true);
   };

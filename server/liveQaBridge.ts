@@ -17,6 +17,11 @@ import type {
   TargetProfile,
 } from "../src/types.ts";
 import {
+  DEEPGRAM_ENDPOINTING_MS,
+  DEEPGRAM_UTTERANCE_END_MS,
+  TranscriptAccumulator,
+} from "../src/lib/transcriptionPipeline.ts";
+import {
   buildDsaFollowUpSystemPrompt,
   buildHumanInterviewSystemPrompt,
   generateContentStreamResilient,
@@ -300,7 +305,6 @@ export function attachLiveQaWebSocketServer(
       }
 
       let closed = false;
-      let utteranceBuffer = "";
       let currentGroqAbort: AbortController | null = null;
       const conversationHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
@@ -458,6 +462,30 @@ export function attachLiveQaWebSocketServer(
         },
       });
 
+      const transcriptAcc = new TranscriptAccumulator();
+      let silenceTriggerTimer: NodeJS.Timeout | null = null;
+
+      const clearSilenceTimer = () => {
+        if (silenceTriggerTimer !== null) {
+          clearTimeout(silenceTriggerTimer);
+          silenceTriggerTimer = null;
+        }
+      };
+
+      const finalizeLiveQuestion = () => {
+        clearSilenceTimer();
+        const completeQuestion = transcriptAcc.flushAndReset();
+        if (!completeQuestion) return;
+        sendJson(clientWs, {
+          type: "transcript",
+          text: completeQuestion,
+          isFinal: true,
+          speechFinal: true,
+          speechEndedAt: Date.now(),
+        });
+        void streamGroqAnswer(completeQuestion, Date.now());
+      };
+
       // KeepAlive ping every 8 seconds so Deepgram stays open during quiet pauses
       const keepAliveTimer = setInterval(() => {
         if (dgWs.readyState === WebSocket.OPEN) {
@@ -478,7 +506,7 @@ export function attachLiveQaWebSocketServer(
           sendJson(clientWs, {
             type: "ready",
             pipeline: "deepgram-groq",
-            modelInfo: `Deepgram Nova-3 (endpointing=900ms, utterance_end=1200ms) → ${groqKey ? `Groq ${activeModel}` : activeModel}`,
+            modelInfo: `Deepgram Nova-3 (endpointing=${DEEPGRAM_ENDPOINTING_MS}ms, utterance_end=${DEEPGRAM_UTTERANCE_END_MS}ms) → ${groqKey ? `Groq ${activeModel}` : activeModel}`,
           });
         })();
       });
@@ -493,48 +521,28 @@ export function attachLiveQaWebSocketServer(
             channel?: { alternatives?: Array<{ transcript?: string }> };
           };
 
-          if (msg.type === "Results") {
-            const transcript = msg.channel?.alternatives?.[0]?.transcript?.trim() || "";
-            const isFinal = Boolean(msg.is_final);
-            const speechFinal = Boolean(msg.speech_final);
+          const result = transcriptAcc.ingestDeepgramEvent(msg, Date.now());
 
-            if (transcript) {
-              if (isFinal) {
-                utteranceBuffer = utteranceBuffer
-                  ? `${utteranceBuffer} ${transcript}`
-                  : transcript;
-              }
-              const displayText = isFinal
-                ? utteranceBuffer
-                : utteranceBuffer
-                  ? `${utteranceBuffer} ${transcript}`
-                  : transcript;
-
-              sendJson(clientWs, {
-                type: "transcript",
-                text: displayText,
-                isFinal,
-                speechFinal,
-                speechEndedAt: speechFinal ? Date.now() : undefined,
-              });
-            }
-
-            if (speechFinal && utteranceBuffer.trim()) {
-              const completeQuestion = utteranceBuffer.trim();
-              utteranceBuffer = "";
-              void streamGroqAnswer(completeQuestion, Date.now());
-            }
-          } else if (msg.type === "UtteranceEnd" && utteranceBuffer.trim()) {
-            const completeQuestion = utteranceBuffer.trim();
-            utteranceBuffer = "";
+          if (result.didUpdate && result.displayText) {
             sendJson(clientWs, {
               type: "transcript",
-              text: completeQuestion,
-              isFinal: true,
-              speechFinal: true,
-              speechEndedAt: Date.now(),
+              text: result.displayText,
+              isFinal: Boolean(msg.is_final),
+              speechFinal: false,
             });
-            void streamGroqAnswer(completeQuestion, Date.now());
+          }
+
+          if (result.shouldFinalizeNow) {
+            finalizeLiveQuestion();
+          } else if (result.silenceTimerActionMs === -1) {
+            clearSilenceTimer();
+          } else if (result.silenceTimerActionMs > 0) {
+            clearSilenceTimer();
+            silenceTriggerTimer = setTimeout(() => {
+              if (!closed) {
+                finalizeLiveQuestion();
+              }
+            }, result.silenceTimerActionMs);
           }
         } catch (err) {
           console.error("[LiveQA Pipeline A - Deepgram parse]", err);
@@ -542,6 +550,7 @@ export function attachLiveQaWebSocketServer(
       });
 
       dgWs.on("error", (err) => {
+        clearSilenceTimer();
         console.error("[LiveQA Pipeline A - Deepgram WS error]:", err.message);
         sendJson(clientWs, {
           type: "error",
@@ -550,6 +559,7 @@ export function attachLiveQaWebSocketServer(
       });
 
       dgWs.on("close", (code, reason) => {
+        clearSilenceTimer();
         if (!closed && code !== 1000) {
           const reasonStr = reason?.toString() || `code ${code}`;
           sendJson(clientWs, {
@@ -566,7 +576,8 @@ export function attachLiveQaWebSocketServer(
       };
 
       activeTextSender = (text: string) => {
-        utteranceBuffer = "";
+        clearSilenceTimer();
+        transcriptAcc.reset();
         sendJson(clientWs, {
           type: "transcript",
           text,
@@ -579,6 +590,7 @@ export function attachLiveQaWebSocketServer(
 
       activeCleanup = () => {
         closed = true;
+        clearSilenceTimer();
         clearInterval(keepAliveTimer);
         if (currentGroqAbort) {
           currentGroqAbort.abort();

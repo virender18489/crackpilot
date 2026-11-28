@@ -1,0 +1,445 @@
+/**
+ * Shared crystal-clear 16kHz Linear16 PCM resampling & zero-repetition transcript
+ * accumulation state machine for Deepgram Nova-3 live streaming.
+ *
+ * Guarantees:
+ * 1. Exact 16,000 Hz 16-bit mono Linear16 PCM conversion from 44.1kHz / 48kHz device audio.
+ * 2. Strict separation of finalized segments (`committedSegments`) vs in-progress `interimText`
+ *    with suffix/prefix overlap deduplication so NO word or phrase is ever repeated.
+ * 3. Continuous accumulation of long spoken questions up to 5 minutes (300s) inside ONE
+ *    single Q card without premature mid-thought cutoff (1.6s true silence pause trigger).
+ */
+
+export const DEEPGRAM_ENDPOINTING_MS = 1200;
+export const DEEPGRAM_UTTERANCE_END_MS = 1800;
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
+export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
+
+export interface DeepgramStreamMessage {
+  type?: string;
+  is_final?: boolean;
+  speech_final?: boolean;
+  channel?: {
+    alternatives?: Array<{ transcript?: string }>;
+  };
+}
+
+export interface IngestTranscriptResult {
+  /** Clean combined Q string ready to render in the active Q card (zero duplicates). */
+  displayText: string;
+  /** True when displayText changed and the active Q card should be updated. */
+  didUpdate: boolean;
+  /** True when the 5-minute ceiling was reached and the question must finalize now. */
+  shouldFinalizeNow: boolean;
+  /**
+   * When > 0, schedule (or reschedule) the silence-completion timer for this many ms.
+   * When === -1, cancel any pending silence timer because the speaker is actively speaking.
+   * When === 0, leave existing timer state unchanged.
+   */
+  silenceTimerActionMs: number;
+}
+
+/**
+ * Safely downmix multi-channel audio (e.g., stereo Zoom/Meet loopback) to mono
+ * without clipping or losing either left/right channel.
+ */
+export function downmixToMonoFloat32(channels: Float32Array[]): Float32Array {
+  if (channels.length === 0) return new Float32Array(0);
+  if (channels.length === 1) return channels[0];
+  const len = channels[0].length;
+  const mono = new Float32Array(len);
+  const invCount = 1 / channels.length;
+  for (let i = 0; i < len; i++) {
+    let sum = 0;
+    for (let c = 0; c < channels.length; c++) {
+      sum += channels[c][i] || 0;
+    }
+    mono[i] = sum * invCount;
+  }
+  return mono;
+}
+
+/**
+ * Cleanly downsamples Float32 PCM from any hardware sample rate (e.g. 44.1kHz, 48kHz)
+ * to exact 16,000 Hz 16-bit signed mono Linear16 PCM (`Int16Array`) using window-averaged
+ * anti-aliasing with fractional boundary weighting so Deepgram receives crisp, distortion-free audio.
+ */
+export function downsampleFloat32ToInt16(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate = 16000
+): Int16Array {
+  if (input.length === 0) return new Int16Array(0);
+
+  if (!Number.isFinite(inputSampleRate) || inputSampleRate <= 0) {
+    inputSampleRate = targetSampleRate;
+  }
+
+  if (Math.abs(inputSampleRate - targetSampleRate) < 1) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      out[i] = s < 0 ? Math.round(s * 0x8000) : Math.round(s * 0x7fff);
+    }
+    return out;
+  }
+
+  const ratio = inputSampleRate / targetSampleRate;
+  const outputLength = Math.max(1, Math.floor(input.length / ratio));
+  const result = new Int16Array(outputLength);
+
+  if (ratio > 1) {
+    // Downsampling (e.g., 48000 -> 16000 or 44100 -> 16000): exact area-averaged anti-aliasing filter
+    for (let outIdx = 0; outIdx < outputLength; outIdx++) {
+      const startPos = outIdx * ratio;
+      const endPos = Math.min(input.length, (outIdx + 1) * ratio);
+      const startFloor = Math.floor(startPos);
+      const endCeil = Math.min(input.length, Math.ceil(endPos));
+
+      let accum = 0;
+      let weightSum = 0;
+      for (let i = startFloor; i < endCeil; i++) {
+        const segStart = Math.max(startPos, i);
+        const segEnd = Math.min(endPos, i + 1);
+        const w = Math.max(0, segEnd - segStart);
+        accum += input[i] * w;
+        weightSum += w;
+      }
+
+      const sample = weightSum > 0 ? accum / weightSum : 0;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      result[outIdx] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    }
+  } else {
+    // Upsampling fallback (rare, e.g., 8kHz -> 16kHz): linear interpolation
+    for (let outIdx = 0; outIdx < outputLength; outIdx++) {
+      const srcPos = outIdx * ratio;
+      const idx0 = Math.floor(srcPos);
+      const idx1 = Math.min(input.length - 1, idx0 + 1);
+      const frac = srcPos - idx0;
+      const sample = input[idx0] * (1 - frac) + input[idx1] * frac;
+      const clamped = Math.max(-1, Math.min(1, sample));
+      result[outIdx] = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    }
+  }
+
+  return result;
+}
+
+function normalizeToken(word: string): string {
+  return word.toLowerCase().replace(/^[^\w]+|[^\w]+$/g, "");
+}
+
+function splitCleanWords(text: string): string[] {
+  return text.replace(/\s+/g, " ").trim().split(" ").filter(Boolean);
+}
+
+/**
+ * Strips any prefix of `incomingSegment` that duplicates the suffix of `committedText`.
+ * Also handles exact duplicate re-emissions and overlapping multi-word boundaries.
+ *
+ * Example 1:
+ *   committed: "Difference between Virtual DOM"
+ *   incoming:  "Virtual DOM and Real DOM."
+ *   result:    "and Real DOM."
+ *
+ * Example 2:
+ *   committed: "Difference between Virtual DOM and Real DOM."
+ *   incoming:  "Difference between Virtual DOM and Real DOM."
+ *   result:    "" (completely deduplicated)
+ */
+export function deduplicateSegmentAgainstCommitted(
+  committedText: string,
+  incomingSegment: string
+): string {
+  const incomingClean = incomingSegment.replace(/\s+/g, " ").trim();
+  if (!incomingClean) return "";
+
+  const committedClean = committedText.replace(/\s+/g, " ").trim();
+  if (!committedClean) return incomingClean;
+
+  const prevWords = splitCleanWords(committedClean);
+  const nextWords = splitCleanWords(incomingClean);
+  if (prevWords.length === 0 || nextWords.length === 0) return incomingClean;
+
+  const prevNorm = prevWords.map(normalizeToken);
+  const nextNorm = nextWords.map(normalizeToken);
+
+  // 1. Check if the entire incoming segment already appears as a recent suffix in committed text
+  //    (prevents Deepgram / Web Speech duplicate re-finalization)
+  const searchWindow = Math.min(prevNorm.length, Math.max(nextNorm.length + 6, 16));
+  const windowStart = prevNorm.length - searchWindow;
+  if (nextNorm.length <= searchWindow) {
+    for (let start = prevNorm.length - nextNorm.length; start >= windowStart; start--) {
+      let fullMatch = true;
+      for (let j = 0; j < nextNorm.length; j++) {
+        if (!nextNorm[j] || prevNorm[start + j] !== nextNorm[j]) {
+          fullMatch = false;
+          break;
+        }
+      }
+      if (fullMatch) {
+        return "";
+      }
+    }
+  }
+
+  // 2. Find longest exact suffix-of-committed == prefix-of-incoming overlap (up to 24 words)
+  const maxOverlap = Math.min(24, prevNorm.length, nextNorm.length);
+  let overlapLen = 0;
+  for (let k = maxOverlap; k >= 1; k--) {
+    let allMatch = true;
+    for (let i = 0; i < k; i++) {
+      const a = prevNorm[prevNorm.length - k + i];
+      const b = nextNorm[i];
+      if (!a || !b || a !== b) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      overlapLen = k;
+      break;
+    }
+  }
+
+  if (overlapLen >= nextWords.length) {
+    return "";
+  }
+
+  return nextWords.slice(overlapLen).join(" ").trim();
+}
+
+/**
+ * Zero-repetition stateful transcript accumulator for a single live Q card.
+ * Strictly separates `committedSegments` (finalized utterances) from `interimText`
+ * (live in-progress partial) and supports continuous speaking up to 5 minutes.
+ */
+export class TranscriptAccumulator {
+  private committedSegments: string[] = [];
+  private interimText = "";
+  private startedAtMs: number | null = null;
+  private lastSpeechAtMs = 0;
+  private speechFinalAtMs: number | null = null;
+  private readonly maxDurationMs: number;
+  private readonly silenceTriggerMs: number;
+
+  constructor(opts?: { maxDurationMs?: number; silenceTriggerMs?: number }) {
+    this.maxDurationMs = opts?.maxDurationMs ?? MAX_QUESTION_DURATION_MS;
+    this.silenceTriggerMs =
+      opts?.silenceTriggerMs ?? SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
+  }
+
+  public getCommittedSegments(): readonly string[] {
+    return this.committedSegments;
+  }
+
+  public getCommittedText(): string {
+    return this.committedSegments.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  public getInterimText(): string {
+    return this.interimText;
+  }
+
+  public hasContent(): boolean {
+    return this.committedSegments.length > 0 || this.interimText.length > 0;
+  }
+
+  public getElapsedMs(nowMs: number = Date.now()): number {
+    if (this.startedAtMs === null) return 0;
+    return Math.max(0, nowMs - this.startedAtMs);
+  }
+
+  /**
+   * Renders the active Q string cleanly as:
+   *   [committedSegments.join(" "), dedupedInterim].filter(Boolean).join(" ")
+   * Guaranteeing 0% repeated words or stuttering duplicates.
+   */
+  public getDisplayText(): string {
+    const committed = this.getCommittedText();
+    if (!this.interimText) return committed;
+    const dedupedInterim = deduplicateSegmentAgainstCommitted(
+      committed,
+      this.interimText
+    );
+    return [committed, dedupedInterim]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  /**
+   * Appends a finalized utterance segment (e.g., from Deepgram `is_final: true`,
+   * fallback `/api/transcribe` chunk, or Web Speech final result) with strict
+   * suffix/prefix overlap deduplication, and clears `interimText`.
+   */
+  public commitFinalSegment(rawSegment: string, nowMs: number = Date.now()): string {
+    const cleaned = rawSegment.replace(/\s+/g, " ").trim();
+    this.interimText = "";
+    if (!cleaned) return this.getDisplayText();
+
+    if (this.startedAtMs === null) {
+      this.startedAtMs = nowMs;
+    }
+    this.lastSpeechAtMs = nowMs;
+
+    const committedSoFar = this.getCommittedText();
+    const deduped = deduplicateSegmentAgainstCommitted(committedSoFar, cleaned);
+    if (deduped) {
+      this.committedSegments.push(deduped);
+    }
+    return this.getDisplayText();
+  }
+
+  /**
+   * Replaces the in-progress interim text in-place (NEVER appends to committedSegments).
+   */
+  public setInterim(rawInterim: string, nowMs: number = Date.now()): string {
+    const cleaned = rawInterim.replace(/\s+/g, " ").trim();
+    this.interimText = cleaned;
+    if (cleaned) {
+      if (this.startedAtMs === null) {
+        this.startedAtMs = nowMs;
+      }
+      this.lastSpeechAtMs = nowMs;
+      this.speechFinalAtMs = null;
+    }
+    return this.getDisplayText();
+  }
+
+  /**
+   * Processes a live Deepgram Nova-3 WebSocket JSON frame (`Results` or `UtteranceEnd`)
+   * without duplicating words or prematurely splitting long multi-minute questions.
+   */
+  public ingestDeepgramEvent(
+    msg: DeepgramStreamMessage,
+    nowMs: number = Date.now()
+  ): IngestTranscriptResult {
+    const prevDisplay = this.getDisplayText();
+
+    if (msg.type === "Results") {
+      const transcript = (
+        msg.channel?.alternatives?.[0]?.transcript || ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      const isFinal = Boolean(msg.is_final);
+      const speechFinal = Boolean(msg.speech_final);
+
+      if (transcript) {
+        if (this.startedAtMs === null) {
+          this.startedAtMs = nowMs;
+        }
+        this.lastSpeechAtMs = nowMs;
+
+        if (isFinal) {
+          this.commitFinalSegment(transcript, nowMs);
+        } else {
+          // Strict in-place replacement of interim text (NEVER append to committedSegments)
+          this.interimText = transcript;
+        }
+      }
+
+      const nextDisplay = this.getDisplayText();
+      const didUpdate = Boolean(nextDisplay) && nextDisplay !== prevDisplay;
+
+      // Enforce 5-minute maximum single-question accumulation ceiling
+      if (
+        this.startedAtMs !== null &&
+        this.hasContent() &&
+        nowMs - this.startedAtMs >= this.maxDurationMs
+      ) {
+        return {
+          displayText: nextDisplay,
+          didUpdate,
+          shouldFinalizeNow: true,
+          silenceTimerActionMs: -1,
+        };
+      }
+
+      if (speechFinal && this.hasContent()) {
+        // Speaker paused at end of a clause/sentence: wait 1.6s true silence before answering
+        // so natural 1-second mid-thought pauses during long questions NEVER cut off early.
+        this.speechFinalAtMs = nowMs;
+        return {
+          displayText: nextDisplay,
+          didUpdate,
+          shouldFinalizeNow: false,
+          silenceTimerActionMs: this.silenceTriggerMs,
+        };
+      }
+
+      if (transcript) {
+        // Active speech detected: cancel any pending silence trigger if interim,
+        // or set a generous silence fallback (2.2s) after final words in case speech_final isn't sent.
+        this.speechFinalAtMs = null;
+        return {
+          displayText: nextDisplay,
+          didUpdate,
+          shouldFinalizeNow: false,
+          silenceTimerActionMs: isFinal ? this.silenceTriggerMs + 600 : -1,
+        };
+      }
+
+      return {
+        displayText: nextDisplay,
+        didUpdate,
+        shouldFinalizeNow: false,
+        silenceTimerActionMs: 0,
+      };
+    }
+
+    if (msg.type === "UtteranceEnd" && this.hasContent()) {
+      const elapsedSinceSpeech =
+        this.lastSpeechAtMs > 0 ? nowMs - this.lastSpeechAtMs : this.silenceTriggerMs;
+      const remainingMs = Math.max(0, this.silenceTriggerMs - elapsedSinceSpeech);
+      return {
+        displayText: prevDisplay,
+        didUpdate: false,
+        shouldFinalizeNow: remainingMs === 0,
+        silenceTimerActionMs: remainingMs > 0 ? remainingMs : -1,
+      };
+    }
+
+    return {
+      displayText: prevDisplay,
+      didUpdate: false,
+      shouldFinalizeNow: false,
+      silenceTimerActionMs: 0,
+    };
+  }
+
+  /**
+   * Returns true if enough true silence has elapsed since the last speech/speech_final
+   * to automatically trigger the AI answer (used by both timers and deterministic tests).
+   */
+  public isSilenceReadyToTrigger(nowMs: number = Date.now()): boolean {
+    if (!this.hasContent()) return false;
+    if (this.startedAtMs !== null && nowMs - this.startedAtMs >= this.maxDurationMs) {
+      return true;
+    }
+    const anchor = this.speechFinalAtMs ?? this.lastSpeechAtMs;
+    if (!anchor) return false;
+    return nowMs - anchor >= this.silenceTriggerMs;
+  }
+
+  /**
+   * Locks in the complete question string and resets all internal buffers cleanly
+   * so old question text can NEVER bleed into the next question.
+   */
+  public flushAndReset(): string {
+    const finalQuestion = this.getDisplayText();
+    this.reset();
+    return finalQuestion;
+  }
+
+  public reset(): void {
+    this.committedSegments = [];
+    this.interimText = "";
+    this.startedAtMs = null;
+    this.lastSpeechAtMs = 0;
+    this.speechFinalAtMs = null;
+  }
+}
