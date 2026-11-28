@@ -1,5 +1,7 @@
 import { sanitizePhoneticQuestion } from "./phoneticSanitizer.ts";
 
+export const MAX_KNOWLEDGE_ENTRIES = 300;
+
 export interface MatchableKnowledgeEntry {
   id: string;
   question: string;
@@ -11,179 +13,110 @@ export interface MatchableKnowledgeEntry {
 export interface KnowledgeMatchResult {
   entry: MatchableKnowledgeEntry;
   score: number;
-  matchType: "exact" | "semantic";
+  matchType: "exact";
 }
 
-const STOPWORDS = new Set([
-  "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
-  "can", "could", "did", "do", "does", "doing", "done", "explain", "for",
-  "from", "get", "give", "had", "has", "have", "having", "he", "her", "here",
-  "him", "his", "how", "i", "if", "in", "into", "is", "it", "its", "just",
-  "kind", "like", "make", "me", "more", "most", "my", "of", "on", "or",
-  "our", "out", "please", "really", "say", "she", "should", "so", "some",
-  "tell", "than", "that", "the", "their", "them", "then", "there", "these",
-  "they", "this", "those", "to", "us", "very", "walk", "was", "way", "we",
-  "were", "what", "when", "where", "which", "who", "why", "will", "with",
-  "would", "you", "your", "yourself", "between", "difference", "differences",
-  "versus", "vs", "about", "describe", "discuss", "define", "meaning",
+const LEAD_IN_PATTERNS: RegExp[] = [
+  /^(?:ok|okay|alright|right|so|well|um+|uh+|hmm+|hey|hi|hello|actually|basically|honestly|just)\s+/,
+  /^(?:quick\s+question|one\s+question|next\s+question|my\s+next\s+question\s+is|first\s+question|another\s+question)\s+/,
+  /^(?:i\s+wanted\s+to\s+ask(?:\s+you)?|i\s+want\s+to\s+ask(?:\s+you)?|i\s+would\s+like\s+to\s+ask(?:\s+you)?|let\s+me\s+ask(?:\s+you)?|can\s+i\s+ask(?:\s+you)?|may\s+i\s+ask(?:\s+you)?)\s+/,
+  /^(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:tell\s+me|explain(?:\s+to\s+me)?|walk\s+me\s+through|describe(?:\s+to\s+me)?|share(?:\s+with\s+me)?|elaborate\s+on)\s+/,
+  /^(?:please\s+)?(?:tell\s+me|explain(?:\s+to\s+me)?|walk\s+me\s+through|describe(?:\s+to\s+me)?|share(?:\s+with\s+me)?)\s+/,
+];
+
+const TRAILING_FILLER_PATTERNS: RegExp[] = [
+  /\s+(?:please|thanks|thank\s+you|briefly|in\s+short|if\s+you\s+can)$/,
+];
+
+const MINOR_FILLER_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "uh",
+  "um",
+  "please",
+  "just",
+  "actually",
+  "basically",
+  "about",
 ]);
 
-const SYNONYM_MAP: Record<string, string> = {
-  optimise: "optim",
-  optimize: "optim",
-  optimizing: "optim",
-  optimization: "optim",
-  improve: "optim",
-  improving: "optim",
-  improvement: "optim",
-  speedup: "optim",
-  faster: "optim",
-  fast: "optim",
-  large: "big",
-  huge: "big",
-  massive: "big",
-  complex: "big",
-  enterprise: "big",
-  scale: "scal",
-  scaling: "scal",
-  scalable: "scal",
-  application: "app",
-  applications: "app",
-  apps: "app",
-  app: "app",
-  project: "app",
-  projects: "app",
-  performance: "perf",
-  perf: "perf",
-  slow: "perf",
-  lag: "perf",
-  laggy: "perf",
-  rerender: "rerender",
-  rerenders: "rerender",
-  rerendering: "rerender",
-  render: "rerender",
-  rendering: "rerender",
-  renders: "rerender",
-  reactjs: "react",
-  nextjs: "next",
-  nodejs: "node",
-  javascript: "js",
-  typescript: "ts",
-  vdom: "virtualdom",
-  microservices: "microservic",
-  microservice: "microservic",
-  database: "db",
-  databases: "db",
-  postgres: "postgresql",
-  mongo: "mongodb",
-  auth: "authent",
-  authentication: "authent",
-  authorization: "authoriz",
-  memoization: "memo",
-  memoize: "memo",
-  usememo: "memo",
-  usecallback: "memo",
-  state: "stat",
-  management: "manag",
-  manage: "manag",
-  managing: "manag",
-  handle: "handl",
-  handling: "handl",
-  debug: "debug",
-  debugging: "debug",
-  troubleshoot: "debug",
-  troubleshooting: "debug",
-  fix: "debug",
-  fixing: "debug",
-  issue: "bug",
-  issues: "bug",
-  problem: "bug",
-  problems: "bug",
-  error: "bug",
-  errors: "bug",
-  architecture: "architectur",
-  design: "architectur",
-  system: "system",
-  systems: "system",
-  hiring: "hire",
-  hired: "hire",
-  hire: "hire",
-  strengths: "strength",
-  weaknesses: "weak",
-  weakness: "weak",
-  challenge: "challeng",
-  challenging: "challeng",
-  difficult: "challeng",
-  conflict: "conflict",
-  disagreement: "conflict",
-};
-
-function stemToken(raw: string): string {
-  const mapped = SYNONYM_MAP[raw];
-  if (mapped) return mapped;
-  let w = raw;
-  if (w.length > 5) {
-    w = w.replace(/(ations|ation|ition|ments|ment|ings|ing|ness|ities|ity|ies|ied|ers|est|ful|ous|ive|ize|ise|ed|es|s)$/, "");
-  } else if (w.length > 4) {
-    w = w.replace(/(ing|ed|es|s)$/, "");
-  }
-  return SYNONYM_MAP[w] || w;
-}
-
-function normalizeText(input: string): string {
+function normalizeBaseText(input: string): string {
   const sanitized = sanitizePhoneticQuestion(input || "");
   return sanitized
     .toLowerCase()
-    .replace(/virtual\s+dom/g, "virtualdom")
-    .replace(/real\s+dom/g, "realdom")
-    .replace(/re-?renders?/g, "rerender")
-    .replace(/next\.?js/g, "nextjs")
-    .replace(/node\.?js/g, "nodejs")
-    .replace(/react\.?js/g, "reactjs")
+    .replace(/\bwhat's\b/g, "what is")
+    .replace(/\bhow's\b/g, "how is")
+    .replace(/\bwho's\b/g, "who is")
+    .replace(/\bwhere's\b/g, "where is")
+    .replace(/\bwhen's\b/g, "when is")
+    .replace(/\bwhy's\b/g, "why is")
+    .replace(/\bit's\b/g, "it is")
+    .replace(/\bthat's\b/g, "that is")
+    .replace(/\byou're\b/g, "you are")
+    .replace(/\byou've\b/g, "you have")
+    .replace(/\bcan't\b/g, "cannot")
+    .replace(/\bdon't\b/g, "do not")
+    .replace(/\bdidn't\b/g, "did not")
+    .replace(/\bdoesn't\b/g, "does not")
+    .replace(/\bwon't\b/g, "will not")
+    .replace(/\bnext\.?js\b/g, "nextjs")
+    .replace(/\bnode\.?js\b/g, "nodejs")
+    .replace(/\breact\.?js\b/g, "reactjs")
     .replace(/[^a-z0-9\s]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function extractKeyTokens(normalized: string): string[] {
-  const rawTokens = normalized.split(" ").filter(Boolean);
-  const meaningful: string[] = [];
-  for (const t of rawTokens) {
-    if (t.length <= 1) continue;
-    if (STOPWORDS.has(t)) continue;
-    const stemmed = stemToken(t);
-    if (stemmed && stemmed.length > 1) {
-      meaningful.push(stemmed);
+function stripSpokenLeadIns(baseNormalized: string): string {
+  let current = baseNormalized;
+  let changed = true;
+  let guard = 0;
+
+  while (changed && guard < 6) {
+    changed = false;
+    guard++;
+    for (const pattern of LEAD_IN_PATTERNS) {
+      const next = current.replace(pattern, "").trim();
+      if (next && next !== current && next.length >= 3) {
+        current = next;
+        changed = true;
+      }
+    }
+    for (const pattern of TRAILING_FILLER_PATTERNS) {
+      const next = current.replace(pattern, "").trim();
+      if (next && next !== current && next.length >= 3) {
+        current = next;
+        changed = true;
+      }
     }
   }
-  return Array.from(new Set(meaningful));
+
+  return current;
 }
 
-function buildTrigrams(text: string): Set<string> {
-  const padded = `  ${text}  `;
-  const grams = new Set<string>();
-  for (let i = 0; i <= padded.length - 3; i++) {
-    grams.add(padded.slice(i, i + 3));
-  }
-  return grams;
+function lightInflectionNormalize(word: string): string {
+  if (word.length <= 4) return word;
+  return word.replace(/(ies|ied|ing|ed|es|s)$/, (suffix) =>
+    suffix === "ies" || suffix === "ied" ? "y" : ""
+  );
 }
 
-function trigramDice(a: string, b: string): number {
-  if (!a || !b) return 0;
-  const ga = buildTrigrams(a);
-  const gb = buildTrigrams(b);
-  let overlap = 0;
-  for (const g of ga) {
-    if (gb.has(g)) overlap++;
-  }
-  const denom = ga.size + gb.size;
-  return denom > 0 ? (2 * overlap) / denom : 0;
+function toCoreTokens(strippedText: string): string[] {
+  return strippedText
+    .split(" ")
+    .filter((w) => w.length > 0 && !MINOR_FILLER_WORDS.has(w))
+    .map(lightInflectionNormalize);
 }
 
 /**
- * Matches an incoming live interview question against the user's active Knowledge Engine Q&As.
- * Supports exact matches, phonetic variations, and paraphrased technical questions while
- * keeping precision strict enough to avoid unrelated false positives.
+ * STRICT DIRECT / EXACT MATCHER FOR KNOWLEDGE ENGINE:
+ * 1. Highest priority ONLY when the incoming question directly matches a saved question
+ *    (after normalizing case, punctuation, contractions, and minor spoken lead-ins such as
+ *    "Can you tell me..." or "Please explain...").
+ * 2. Slightly different, twisted, scenario-based, or follow-up variations return `null`
+ *    so the caller routes them to the standard AI software answer generator.
+ * 3. Unmatched questions return `null` so the caller uses the standard AI pipeline.
  */
 export function matchKnowledgeEntry(
   incomingQuestion: string,
@@ -204,74 +137,39 @@ export function matchKnowledgeEntry(
   );
   if (activeEntries.length === 0) return null;
 
-  const qNorm = normalizeText(incomingQuestion);
-  if (qNorm.length < 3) return null;
-  const qTokens = extractKeyTokens(qNorm);
-
-  let best: KnowledgeMatchResult | null = null;
+  const qBase = normalizeBaseText(incomingQuestion);
+  if (qBase.length < 3) return null;
+  const qStripped = stripSpokenLeadIns(qBase);
+  const qCore = toCoreTokens(qStripped);
 
   for (const entry of activeEntries) {
-    const eNorm = normalizeText(entry.question);
-    if (!eNorm) continue;
+    const eBase = normalizeBaseText(entry.question);
+    if (!eBase) continue;
 
-    // 1. Exact normalized match
-    if (qNorm === eNorm) {
+    // 1. Exact case/punctuation-normalized match
+    if (qBase === eBase) {
       return { entry, score: 1.0, matchType: "exact" };
     }
 
-    const eTokens = extractKeyTokens(eNorm);
+    // 2. Direct match after stripping minor spoken lead-ins ("Can you tell me...", "Please explain...")
+    const eStripped = stripSpokenLeadIns(eBase);
+    if (qStripped.length >= 3 && qStripped === eStripped) {
+      return { entry, score: 0.99, matchType: "exact" };
+    }
 
-    // 2. Direct phrase containment for multi-word questions
+    // 3. Exact core-token sequence match (tolerates only minor articles like "a"/"the" or tense inflection,
+    //    NEVER matches extra scenario words, follow-up twists, or different concepts)
+    const eCore = toCoreTokens(eStripped);
     if (
-      qTokens.length >= 2 &&
-      eTokens.length >= 2 &&
-      (qNorm.includes(eNorm) || eNorm.includes(qNorm))
+      qCore.length >= 3 &&
+      qCore.length === eCore.length &&
+      qCore.every((tok, idx) => tok === eCore[idx])
     ) {
-      const lengthRatio = Math.min(qNorm.length, eNorm.length) / Math.max(qNorm.length, eNorm.length);
-      if (lengthRatio >= 0.48) {
-        const score = Math.min(0.98, 0.86 + lengthRatio * 0.12);
-        if (!best || score > best.score) {
-          best = { entry, score, matchType: "semantic" };
-        }
-        continue;
-      }
-    }
-
-    // 3. Semantic stemmed keyword F1 + trigram similarity
-    if (qTokens.length === 0 || eTokens.length === 0) continue;
-
-    const eSet = new Set(eTokens);
-    let shared = 0;
-    for (const tok of qTokens) {
-      if (eSet.has(tok)) {
-        shared++;
-      } else if (tok.length >= 4) {
-        // Prefix match for slight inflection/stem differences (e.g. "optim" vs "optimiz")
-        for (const et of eTokens) {
-          if (et.length >= 4 && (et.startsWith(tok) || tok.startsWith(et))) {
-            shared += 0.85;
-            break;
-          }
-        }
-      }
-    }
-
-    const precision = shared / qTokens.length;
-    const recall = shared / eTokens.length;
-    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
-    const tri = trigramDice(qTokens.join(" "), eTokens.join(" "));
-    const combinedScore = f1 * 0.78 + tri * 0.22;
-
-    // Require strong semantic overlap (>= 2 shared concepts or high overlap on concise 1-2 keyword questions)
-    const minSharedNeeded = Math.min(qTokens.length, eTokens.length) >= 3 ? 2 : 1;
-    if (shared >= minSharedNeeded && combinedScore >= 0.54) {
-      if (!best || combinedScore > best.score) {
-        best = { entry, score: combinedScore, matchType: "semantic" };
-      }
+      return { entry, score: 0.97, matchType: "exact" };
     }
   }
 
-  return best;
+  return null;
 }
 
 export interface ParsedBulkQA {

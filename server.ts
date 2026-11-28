@@ -24,6 +24,7 @@ import {
 } from "./server/dsaEngine.ts";
 import { streamGroqChatCompletion } from "./server/groqHelper.ts";
 import {
+  MAX_KNOWLEDGE_ENTRIES,
   type MatchableKnowledgeEntry,
   matchKnowledgeEntry,
 } from "./server/knowledgeMatcher.ts";
@@ -976,13 +977,84 @@ async function startServer() {
   });
 
   // =========================================================================
-  // Knowledge Engine CRUD Routes (Synced live with Overlay & AI pipeline)
+  // Knowledge Engine CRUD Routes (Synced live with Overlay & AI pipeline, max 300)
   // =========================================================================
   app.get("/api/knowledge", (req, res) => {
     const tokenKey = String(req.query.token || "").trim();
     const scoped = getScopedKnowledgeEntries(tokenKey);
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, entries: scoped });
+    res.json({ ok: true, entries: scoped, limit: MAX_KNOWLEDGE_ENTRIES });
+  });
+
+  // Atomic bulk save for the unified Knowledge Engine repeatable Q&A editor
+  app.put("/api/knowledge", (req, res) => {
+    const body = (req.body || {}) as {
+      tokenKey?: string;
+      items?: Array<{ id?: string; question?: string; answer?: string; active?: boolean }>;
+    };
+
+    if (!Array.isArray(body.items)) {
+      res.status(400).json({ error: "items array is required." });
+      return;
+    }
+
+    const cleanedItems = body.items
+      .map((item) => ({
+        id: typeof item?.id === "string" && item.id.trim() ? item.id.trim() : "",
+        question: String(item?.question || "").trim(),
+        answer: String(item?.answer || "").trim(),
+        active: item?.active !== false,
+      }))
+      .filter((item) => item.question.length > 0 && item.answer.length > 0);
+
+    if (cleanedItems.length > MAX_KNOWLEDGE_ENTRIES) {
+      res.status(400).json({
+        error: `Maximum limit of ${MAX_KNOWLEDGE_ENTRIES} custom questions reached.`,
+      });
+      return;
+    }
+
+    const tokenKey =
+      typeof body.tokenKey === "string" && body.tokenKey.trim()
+        ? body.tokenKey.trim()
+        : undefined;
+    const now = new Date().toISOString();
+    const existingMap = new Map<string, KnowledgeEntry>(
+      knowledgeEntries.map((e) => [e.id, e])
+    );
+
+    const nextScoped: KnowledgeEntry[] = cleanedItems.map((item) => {
+      const prev = item.id ? existingMap.get(item.id) : undefined;
+      return {
+        id: prev?.id || `ke-${crypto.randomBytes(4).toString("hex")}`,
+        question: item.question,
+        answer: item.answer,
+        category: prev?.category || "Technical",
+        active: item.active,
+        tokenKey: tokenKey ?? prev?.tokenKey,
+        createdAt: prev?.createdAt || now,
+        updatedAt: now,
+      };
+    });
+
+    if (tokenKey) {
+      const otherEntries = knowledgeEntries.filter(
+        (entry) => entry.tokenKey && entry.tokenKey !== tokenKey
+      );
+      knowledgeEntries = [...nextScoped, ...otherEntries];
+    } else {
+      knowledgeEntries = nextScoped;
+    }
+
+    saveKnowledgeStoreToDisk();
+    const scoped = getScopedKnowledgeEntries(tokenKey);
+    broadcastEvent({ type: "knowledge_updated", entries: knowledgeEntries });
+    res.json({
+      ok: true,
+      savedCount: nextScoped.length,
+      entries: scoped,
+      limit: MAX_KNOWLEDGE_ENTRIES,
+    });
   });
 
   app.post("/api/knowledge", (req, res) => {
@@ -995,15 +1067,25 @@ async function startServer() {
       items?: Array<{ question?: string; answer?: string; category?: string }>;
     };
 
-    const tokenKey = typeof body.tokenKey === "string" && body.tokenKey.trim()
-      ? body.tokenKey.trim()
-      : undefined;
+    const tokenKey =
+      typeof body.tokenKey === "string" && body.tokenKey.trim()
+        ? body.tokenKey.trim()
+        : undefined;
+    const currentScopedCount = getScopedKnowledgeEntries(tokenKey).length;
 
     if (Array.isArray(body.items)) {
+      const remainingSlots = MAX_KNOWLEDGE_ENTRIES - currentScopedCount;
+      if (remainingSlots <= 0) {
+        res.status(400).json({
+          error: `Maximum limit of ${MAX_KNOWLEDGE_ENTRIES} custom questions reached.`,
+        });
+        return;
+      }
       const defaultCategory = normalizeKnowledgeCategory(body.category);
       const now = new Date().toISOString();
       const created: KnowledgeEntry[] = [];
       for (const rawItem of body.items) {
+        if (created.length >= remainingSlots) break;
         const q = String(rawItem?.question || "").trim();
         const a = String(rawItem?.answer || "").trim();
         if (!q || !a) continue;
@@ -1030,6 +1112,13 @@ async function startServer() {
         ok: true,
         importedCount: created.length,
         entries: scoped,
+      });
+      return;
+    }
+
+    if (currentScopedCount >= MAX_KNOWLEDGE_ENTRIES) {
+      res.status(400).json({
+        error: `Maximum limit of ${MAX_KNOWLEDGE_ENTRIES} custom questions reached.`,
       });
       return;
     }

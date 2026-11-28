@@ -820,14 +820,17 @@ function normalizeKnowledgeCategory(raw?: string): KnowledgeCategory {
   return "Technical";
 }
 
+export const MAX_KNOWLEDGE_QUESTIONS = 300;
+
 export function getLocalKnowledgeEntries(): KnowledgeEntry[] {
   const saved = readStorage<KnowledgeEntry[]>(STORAGE_KEYS.knowledge);
-  return Array.isArray(saved) ? saved : [];
+  return Array.isArray(saved) ? saved.slice(0, MAX_KNOWLEDGE_QUESTIONS) : [];
 }
 
 function persistLocalKnowledgeEntries(entries: KnowledgeEntry[]): void {
-  writeStorage(STORAGE_KEYS.knowledge, entries);
-  broadcastLocalSync({ type: "knowledge_updated", knowledgeEntries: entries });
+  const bounded = entries.slice(0, MAX_KNOWLEDGE_QUESTIONS);
+  writeStorage(STORAGE_KEYS.knowledge, bounded);
+  broadcastLocalSync({ type: "knowledge_updated", knowledgeEntries: bounded });
 }
 
 export async function loadKnowledgeEntries(
@@ -842,11 +845,72 @@ export async function loadKnowledgeEntries(
   );
 
   if (res.reachable && res.ok && Array.isArray(res.data.entries)) {
-    writeStorage(STORAGE_KEYS.knowledge, res.data.entries);
-    return res.data.entries;
+    const bounded = res.data.entries.slice(0, MAX_KNOWLEDGE_QUESTIONS);
+    writeStorage(STORAGE_KEYS.knowledge, bounded);
+    return bounded;
   }
 
   return getLocalKnowledgeEntries();
+}
+
+export async function saveAllKnowledgeEntries(
+  items: Array<{ id?: string; question: string; answer: string }>,
+  tokenKey?: string
+): Promise<{ savedCount: number; entries: KnowledgeEntry[] }> {
+  const cleaned = items
+    .map((item) => ({
+      id: item.id,
+      question: item.question.trim(),
+      answer: item.answer.trim(),
+    }))
+    .filter((item) => item.question.length > 0 && item.answer.length > 0)
+    .slice(0, MAX_KNOWLEDGE_QUESTIONS);
+
+  const res = await tryApiJson<{
+    ok?: boolean;
+    savedCount?: number;
+    entries?: KnowledgeEntry[];
+    error?: string;
+  }>("/api/knowledge", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      items: cleaned,
+      tokenKey,
+    }),
+  });
+
+  if (res.reachable) {
+    if (!res.ok || !Array.isArray(res.data.entries)) {
+      throw new Error(res.data.error || "Could not save Knowledge Engine entries.");
+    }
+    persistLocalKnowledgeEntries(res.data.entries);
+    return {
+      savedCount: res.data.savedCount ?? res.data.entries.length,
+      entries: res.data.entries,
+    };
+  }
+
+  // Local storage fallback when running statically without Express
+  const now = new Date().toISOString();
+  const existingMap = new Map<string, KnowledgeEntry>(
+    getLocalKnowledgeEntries().map((e) => [e.id, e])
+  );
+  const nextEntries: KnowledgeEntry[] = cleaned.map((item) => {
+    const prev = item.id ? existingMap.get(item.id) : undefined;
+    return {
+      id: prev?.id || `ke-${randomHex(8).toLowerCase()}`,
+      question: item.question,
+      answer: item.answer,
+      category: prev?.category || "Technical",
+      active: true,
+      tokenKey: tokenKey ?? prev?.tokenKey,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+    };
+  });
+  persistLocalKnowledgeEntries(nextEntries);
+  return { savedCount: nextEntries.length, entries: nextEntries };
 }
 
 export async function createKnowledgeEntry(input: {
