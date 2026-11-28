@@ -4,6 +4,7 @@ import {
   buildHumanInterviewSystemPrompt,
   generateContentStreamResilient,
   isCodeCreationRequest,
+  isComparisonQuestion,
   normalizeProgrammingLanguage,
 } from "../server/dsaEngine.ts";
 import {
@@ -292,13 +293,19 @@ export default async function handler(
           .join("\n\n")
       : "";
 
+  const isComparisonReq = !useDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
+
   const userPrompt = isCodeReq
     ? recentContext
       ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
       : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
-    : recentContext
-      ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language.`
-      : cleanQuestion;
+    : isComparisonReq
+      ? recentContext
+        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer in separate paragraphs (one dedicated 2-3 sentence paragraph per concept, separated by a blank line) with each concept name bolded naturally in its opening sentence. Zero intro or summary lines.`
+        : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer in separate paragraphs (one dedicated 2-3 sentence paragraph per concept, separated by a blank line) with each concept name bolded naturally in its opening sentence. Zero intro or summary lines.`
+      : recentContext
+        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language.`
+        : cleanQuestion;
 
   const groqKey = readCleanKey("GROQ_API_KEY");
   const openaiKey = readCleanKey("OPENAI_API_KEY");
@@ -319,7 +326,7 @@ export default async function handler(
         topP: 0.9,
         frequencyPenalty: 0.4,
         presencePenalty: 0.25,
-        maxTokens: isCodeReq || useDsaFollowUp ? 1400 : 240,
+        maxTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 340 : 240,
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
         },
@@ -389,7 +396,7 @@ export default async function handler(
           systemInstruction: systemPrompt,
           temperature: 0.65,
           topP: 0.9,
-          maxOutputTokens: isCodeReq || useDsaFollowUp ? 1400 : 240,
+          maxOutputTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 340 : 240,
           thinkingConfig: { thinkingBudget: 0 },
         },
       });

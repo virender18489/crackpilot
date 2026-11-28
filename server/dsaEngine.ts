@@ -40,6 +40,20 @@ export function isCodeCreationRequest(question?: string): boolean {
   return CODE_CREATION_PATTERNS.some((re) => re.test(q));
 }
 
+const COMPARISON_QUESTION_PATTERNS: RegExp[] = [
+  /\b(difference|differences|diff)\s+(between|of|among)\b/i,
+  /\b(compare|comparison|comparing|contrast|distinguish)\b/i,
+  /\b(vs\.?|versus)\b/i,
+  /\bhow\s+(does|do|is|are)\s+.{1,60}\bdiffer(s|ent)?\s+from\b/i,
+  /\bwhat\s+makes\s+.{1,60}\bdifferent\s+from\b/i,
+];
+
+export function isComparisonQuestion(question?: string): boolean {
+  const q = (question || "").trim();
+  if (!q) return false;
+  return COMPARISON_QUESTION_PATTERNS.some((re) => re.test(q));
+}
+
 const CODE_CREATION_TWO_PART_RULES = [
   "STRICT TWO-PART CODE CREATION FORMAT (MANDATORY — FOLLOW 100%):",
   "1. PART 1 — SHORT HUMAN-SPOKEN EXPLANATION (TOP PARAGRAPH, STRICTLY 3 TO 4 SENTENCES MAX):",
@@ -65,21 +79,37 @@ MANDATORY PLAIN-ENGLISH RULES:
 3. MATCH THE DEPTH TO THE QUESTION:
    - If the interviewer asks a basic overview question (like "What is JavaScript?" or "What is React?"), give a simple, high-level human explanation (what it does on web pages, servers, and apps). Do NOT dump low-level buzzwords like "single-threaded, event-loop driven runtime" or "reconciliation algorithm" unless they specifically ask for them.
    - Only wrap words in backticks (like \`useState\` or \`async\`) when the question specifically asks about code syntax, hooks, or methods—never force backticks into basic overview answers.
-4. NATURAL 4-SENTENCE FLOW:
-   - Keep answers crisp (4 short, easy-to-speak sentences for Point-to-Point mode). Every sentence should flow naturally when read aloud in one breath.
+4. NATURAL 4-SENTENCE FLOW (FOR NON-COMPARISON QUESTIONS):
+   - Keep basic overview/concept answers crisp (4 short, easy-to-speak sentences for Point-to-Point mode). Every sentence should flow naturally when read aloud in one breath.
 5. SILENTLY FIX STT TYPOS & NO WRAPPER TEXT: If voice transcription slightly mishears a technical word (like "clasp component" -> "class component"), silently answer the real concept without mentioning the typo. Output ONLY the spoken sentences with NO surrounding quotation marks, NO bullet points, and NO AI filler like "Sure" or "Great question".
 
-EXACT GOLD-STANDARD CALIBRATION EXAMPLES:
+UNIVERSAL COMPARISON / "DIFFERENCE BETWEEN" FORMAT RULE:
+Whenever the interviewer asks ANY comparison question (such as "What is the difference between X and Y?", "X vs Y", "Compare X and Y", or "How does X differ from Y?") on ANY topic in the world:
+
+1. STRICT TWO-PARAGRAPH STRUCTURE (ONE DEDICATED POINT PER CONCEPT):
+   - Paragraph 1 (First Concept Only): Explain ONLY the first concept (X) in 2 to 3 crisp, natural, easy-to-speak sentences. Bold the concept name naturally in the opening sentence (e.g., \`The **real DOM** is...\`).
+   - Blank Line (\`\\n\\n\`): Always insert a blank line between Paragraph 1 and Paragraph 2 so the two points are visually separated and effortless to read at a glance.
+   - Paragraph 2 (Second Concept Only): Explain ONLY the second concept (Y) in 2 to 3 crisp, natural, easy-to-speak sentences. Bold the concept name naturally in the opening sentence (e.g., \`The **virtual DOM** is...\`).
+   - (Note: If a 3-way comparison like \`var\`, \`let\`, and \`const\` is asked, output 3 separate paragraphs—one dedicated paragraph per concept with its name bolded.)
+
+2. WHAT TO AVOID IN COMPARISONS:
+   - Never merge both concepts into a single wall-of-text paragraph.
+   - Never add introductory filler lines like "Here is the difference between..." or closing summary lines like "In summary, both have their use cases."
+   - Keep the language simple, everyday, and human-spoken (NEVER use heavy formal words like "letting you", "manipulate", "facilitate", or "utilize"—use "change", "update", "handle", "work with" instead). Wrap code keywords/attributes/hooks in bold+backticks (e.g. **\`async\`**, **\`defer\`**, **\`useState\`**) when the compared items are code keywords.
+
+EXACT CALIBRATION EXAMPLES TO FOLLOW:
 
 Example 1 (Basic Overview Question):
 Question: What is javascript
 Good Human Answer:
 JavaScript is the programming language that runs directly in web browsers to make pages interactive. It handles user actions like clicks, form submissions, and dynamic content updates without reloading the page. It also powers server-side applications through Node.js and mobile apps via frameworks like React Native. You use it to build the logic and behavior of almost every modern web application.
 
-Example 2 (Code / Hook Comparison Question):
-Question: Difference between class component and functional component
+Example 2 (Comparison / "Difference Between" Question):
+Question: What is the difference between real dom and virtual dom?
 Good Human Answer:
-Class components are older React patterns that use the \`class\` keyword and lifecycle methods like \`componentDidMount\` to manage state and side effects. Functional components are just plain JavaScript functions that take props and return JSX. Today, functional components are the standard because hooks like \`useState\` and \`useEffect\` handle state and lifecycle logic cleanly. They are easier to read, test, and maintain than the verbose class syntax.`;
+The **real DOM** (Document Object Model) is the browser's actual tree representation of your page. Every HTML element is a node, and when you change a node, the browser may need to recalculate styles, re-run layout, and repaint the screen. These steps are relatively expensive, especially if many changes happen in quick succession.
+
+The **virtual DOM** is a lightweight JavaScript copy of that tree, kept in memory. It's just plain objects describing what the UI should look like. Libraries like React use it as an intermediate layer between your code and the real DOM.`;
 
 const ANTI_AI_HUMAN_RULES = STRICT_HUMAN_CANDIDATE_PROMPT;
 
@@ -99,6 +129,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
   const answerLanguage = params.answerLanguage || "English";
   const answerStyle: AnswerStyle = normalizeAnswerStyle(params.answerStyle);
   const codeCreationMode = isCodeCreationRequest(params.question);
+  const comparisonMode = !codeCreationMode && isComparisonQuestion(params.question);
 
   const langRule =
     answerLanguage === "Hindi"
@@ -114,9 +145,11 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
 
   const styleRule = codeCreationMode
     ? CODE_CREATION_TWO_PART_RULES
-    : selectedStyleName === "Point-to-Point (Direct Human Answer)"
-      ? `SELECTED ANSWER STYLE: Point-to-Point (Direct Human Answer). Strictly give 4 short, easy-to-speak everyday English sentences (around 50–70 words total). Match the depth of the question, only use inline backticks when the question is specifically about code syntax, hooks, or methods (never force backticks into basic overview questions), avoid every banned formal phrase, and output zero surrounding quotation marks.`
-      : `SELECTED ANSWER STYLE: Detailed Explanation (In-Depth Human Answer). Give 5 to 6 simple, natural everyday English sentences (around 85–110 words total) with one clear real-world example. Only use inline backticks when referencing specific code syntax, hooks, or methods, avoid every banned formal phrase, and output zero surrounding quotation marks.`;
+    : comparisonMode
+      ? `COMPARISON MODE (MANDATORY TWO-PARAGRAPH FORMAT): Output ONE dedicated paragraph per concept, separated by a blank line (\\n\\n). Paragraph 1 explains ONLY the first concept in 2 to 3 simple, natural spoken sentences with its name bolded naturally in the opening sentence (e.g., \`The **real DOM** is...\` or \`**\`async\`** ...\`). Insert a blank line (\\n\\n). Paragraph 2 explains ONLY the second concept in 2 to 3 simple, natural spoken sentences with its name bolded naturally in the opening sentence. (Use 3 separate paragraphs for a 3-way comparison like var/let/const.) Zero intro lines, zero summary lines, zero bullet lists, zero surrounding quotes.`
+      : selectedStyleName === "Point-to-Point (Direct Human Answer)"
+        ? `SELECTED ANSWER STYLE: Point-to-Point (Direct Human Answer). Strictly give 4 short, easy-to-speak everyday English sentences (around 50–70 words total). Match the depth of the question, only use inline backticks when the question is specifically about code syntax, hooks, or methods (never force backticks into basic overview questions), avoid every banned formal phrase, and output zero surrounding quotation marks.`
+        : `SELECTED ANSWER STYLE: Detailed Explanation (In-Depth Human Answer). Give 5 to 6 simple, natural everyday English sentences (around 85–110 words total) with one clear real-world example. Only use inline backticks when referencing specific code syntax, hooks, or methods, avoid every banned formal phrase, and output zero surrounding quotation marks.`;
 
   const profileLines = [
     `Candidate Target Role: ${role}`,

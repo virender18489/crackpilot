@@ -905,14 +905,18 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 3. Minimum Complete-Thought Requirement (4+ meaningful words, OR complete 3-word technical command)
+  // 3. Minimum Complete-Thought Requirement (4+ meaningful words, complete 3-word tech command, or "X vs Y" comparison)
   if (wordCount < 4) {
     const isCompleteShortTechCommand =
       wordCount === 3 &&
       SHORT_COMMAND_STARTERS.test(cleanedText) &&
       containsTechnicalOrProfileTerm(meaningfulWords, profile);
 
-    if (isCompleteShortTechCommand) {
+    const isCompleteShortComparison =
+      wordCount >= 3 &&
+      /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText);
+
+    if (isCompleteShortTechCommand || isCompleteShortComparison) {
       return {
         action: "allow",
         reason: "valid_short_technical_command",

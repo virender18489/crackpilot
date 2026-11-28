@@ -19,6 +19,7 @@ import {
   buildHumanInterviewSystemPrompt,
   generateContentStreamResilient,
   isCodeCreationRequest,
+  isComparisonQuestion,
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
@@ -1988,6 +1989,8 @@ async function startServer() {
             .join("\n\n")
         : "";
 
+    const isComparisonReq = !isDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
+
     const userPrompt = isDsaFollowUp
       ? recentContext
         ? `Recent coding discussion:\n${recentContext}\n\nInterviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
@@ -1996,9 +1999,13 @@ async function startServer() {
         ? recentContext
           ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
           : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
-        : recentContext
-          ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`
-          : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`;
+        : isComparisonReq
+          ? recentContext
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer in separate paragraphs (one dedicated 2-3 sentence paragraph per concept, separated by a blank line) with each concept name bolded naturally in its opening sentence. Zero intro or summary lines.`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer in separate paragraphs (one dedicated 2-3 sentence paragraph per concept, separated by a blank line) with each concept name bolded naturally in its opening sentence. Zero intro or summary lines.`
+          : recentContext
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`;
 
     let streamedAnyChunk = false;
     const groqKey = (process.env.GROQ_API_KEY || "")
@@ -2020,7 +2027,7 @@ async function startServer() {
           topP: 0.9,
           frequencyPenalty: 0.4,
           presencePenalty: 0.25,
-          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : 240,
+          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 340 : 240,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
           },
@@ -2147,7 +2154,7 @@ async function startServer() {
           systemInstruction: systemPrompt,
           temperature: 0.65,
           topP: 0.9,
-          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : 240,
+          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 340 : 240,
           thinkingConfig: { thinkingBudget: 0 },
         },
       });

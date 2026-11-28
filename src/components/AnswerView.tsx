@@ -86,13 +86,33 @@ function parseSimpleMarkdown(input: string): ParsedBlock[] {
   return blocks;
 }
 
+function renderCodePills(text: string, bold = false) {
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return (
+        <code
+          key={idx}
+          className={`inline rounded-md border border-cyan-500/25 bg-[#11192b] px-1.5 py-[1px] font-mono text-[0.88em] text-cyan-300 align-baseline whitespace-nowrap ${
+            bold ? "font-semibold" : "font-medium"
+          }`}
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
 function renderInlineFormatting(text: string) {
   const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return tokens.map((token, idx) => {
     if (token.startsWith("**") && token.endsWith("**")) {
+      const inner = token.slice(2, -2);
       return (
         <strong key={idx} className="font-semibold text-white">
-          {token.slice(2, -2)}
+          {renderCodePills(inner, true)}
         </strong>
       );
     }

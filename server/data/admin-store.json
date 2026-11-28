@@ -2,6 +2,25 @@
   "adminCredential": null,
   "accounts": [
     {
+      "id": "acc-d27c4542",
+      "token": "CP-24296E-531EE5-3C85",
+      "label": "Candidate Session",
+      "email": "",
+      "accountType": "REGULAR",
+      "planType": "Starter",
+      "paymentStatus": "Pending",
+      "status": "Active",
+      "remainingSeconds": 14400,
+      "totalMinutesGranted": 240,
+      "capturesUsed": 0,
+      "captureLimit": 80,
+      "promptsUsed": 0,
+      "promptLimit": 80,
+      "createdAt": "2026-11-28T17:30:26.800Z",
+      "expiresAt": "2026-11-30T17:30:26.800Z",
+      "lastActiveAt": null
+    },
+    {
       "id": "acc-517c0161",
       "token": "CP-E6CFB9-79F3FC-7D89",
       "label": "Candidate Session",
