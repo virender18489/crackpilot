@@ -4,9 +4,11 @@ import {
   Check,
   Code2,
   Copy,
+  CreditCard,
   Download,
   ExternalLink,
   FileText,
+  History,
   KeyRound,
   Laptop,
   LayoutDashboard,
@@ -47,8 +49,10 @@ import {
   saveTargetProfile,
   startLiveSession,
 } from "../lib/clientStore";
+import { BillingPaymentsPanel } from "./BillingPaymentsPanel";
 import { KnowledgeEnginePanel } from "./KnowledgeEnginePanel";
 import { SearchableSelect } from "./SearchableSelect";
+import { SessionHistoryPanel } from "./SessionHistoryPanel";
 import type {
   AnswerLanguage,
   AnswerStyle,
@@ -350,6 +354,8 @@ export function Dashboard({
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "profile", label: "Target Profile", icon: UserCheck },
     { id: "knowledge", label: "Knowledge Engine", icon: BookOpen },
+    { id: "history", label: "Session History", icon: History },
+    { id: "billing", label: "Billing & Payments", icon: CreditCard },
   ];
 
   const skillTags = profile.skills
@@ -360,7 +366,7 @@ export function Dashboard({
 
   return (
     <div className="min-h-screen bg-[#050709] text-white flex flex-col lg:flex-row">
-      {/* Left Sidebar (Overview, Target Profile, Knowledge Engine) */}
+      {/* Left Sidebar (Overview, Target Profile, Knowledge Engine, Session History, Billing & Payments) */}
       <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-white/[0.08] bg-[#080b0f] flex flex-col justify-between">
         <div className="p-5 space-y-6">
           <div className="flex items-center justify-between">
@@ -1328,6 +1334,21 @@ export function Dashboard({
           {/* KNOWLEDGE ENGINE TAB */}
           {activeTab === "knowledge" && (
             <KnowledgeEnginePanel tokenKey={tokenState?.token} />
+          )}
+
+          {/* SESSION HISTORY TAB */}
+          {activeTab === "history" && <SessionHistoryPanel />}
+
+          {/* BILLING & PAYMENTS TAB */}
+          {activeTab === "billing" && (
+            <BillingPaymentsPanel
+              user={user}
+              tokenState={tokenState}
+              pendingCheckoutPlan={pendingCheckoutPlan}
+              onTokenChange={onTokenChange}
+              onClearPendingCheckoutPlan={onClearPendingCheckoutPlan}
+              onGoOverview={() => onTabChange("overview")}
+            />
           )}
         </div>
       </main>

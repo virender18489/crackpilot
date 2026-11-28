@@ -74,6 +74,8 @@ function getViewFromLocation(): RootView {
       pathname === "/dashboard" ||
       pathname === "/dashboard/knowledge" ||
       pathname === "/dashboard/profile" ||
+      pathname === "/dashboard/history" ||
+      pathname === "/dashboard/billing" ||
       mode === "dashboard"
     )
       return "dashboard";
@@ -92,7 +94,24 @@ function getInitialDashboardTab(): DashboardTab {
     .toLowerCase();
   if (pathname === "/dashboard/knowledge") return "knowledge";
   if (pathname === "/dashboard/profile") return "profile";
+  if (pathname === "/dashboard/history") return "history";
+  if (pathname === "/dashboard/billing") return "billing";
   return "overview";
+}
+
+function getDashboardTabPath(tab: DashboardTab): string {
+  switch (tab) {
+    case "profile":
+      return "/dashboard/profile";
+    case "knowledge":
+      return "/dashboard/knowledge";
+    case "history":
+      return "/dashboard/history";
+    case "billing":
+      return "/dashboard/billing";
+    default:
+      return "/dashboard";
+  }
 }
 
 export default function App() {
@@ -226,6 +245,16 @@ export default function App() {
     setView(nextView);
   };
 
+  const handleDashboardTabChange = (nextTab: DashboardTab) => {
+    setDashboardTab(nextTab);
+    if (typeof window !== "undefined" && !isDesktopApp()) {
+      const targetPath = getDashboardTabPath(nextTab);
+      if (window.location.pathname !== targetPath) {
+        window.history.replaceState({}, "", targetPath);
+      }
+    }
+  };
+
   const handleLogout = async () => {
     await logoutAccount();
     setUser(null);
@@ -281,7 +310,7 @@ export default function App() {
       <Dashboard
         user={user}
         activeTab={dashboardTab}
-        onTabChange={setDashboardTab}
+        onTabChange={handleDashboardTabChange}
         tokenState={tokenState}
         profile={profile}
         pendingCheckoutPlan={pendingCheckoutPlan}
@@ -304,19 +333,19 @@ export default function App() {
       onGoLogin={() => setView("login")}
       onGoDashboard={() => {
         setDashboardTab("overview");
-        navigateClean("dashboard", "/");
+        navigateClean("dashboard", "/dashboard");
       }}
       onOpenTestingLab={() => {
         setDashboardTab("knowledge");
-        navigateClean("dashboard", "/");
+        navigateClean("dashboard", "/dashboard/knowledge");
       }}
       onOpenSoftware={() => setView("software")}
       onCheckoutPlan={(plan) => {
         savePendingCheckoutPlan(plan);
         setPendingCheckoutPlan(plan);
         if (user) {
-          setDashboardTab("overview");
-          navigateClean("dashboard", "/");
+          setDashboardTab("billing");
+          navigateClean("dashboard", "/dashboard/billing");
         } else {
           setView("login");
         }

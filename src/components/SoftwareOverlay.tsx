@@ -57,6 +57,7 @@ import {
   loadKnowledgeEntries,
   probeBackendHealth,
   resetBackendHealthCache,
+  saveSessionRecord,
   saveTargetProfile,
   startLiveSession,
   stopLiveSession,
@@ -84,10 +85,12 @@ import type {
   AnswerLanguage,
   AnswerStyle,
   DsaTeleprompterData,
+  InterviewSessionRecord,
   KnowledgeEntry,
   ProgrammingLanguage,
   QAItem,
   SessionTokenState,
+  SessionTranscriptTurn,
   TargetProfile,
 } from "../types";
 
@@ -311,6 +314,45 @@ export function SoftwareOverlay({
   const recognitionWorkingRef = useRef<boolean>(false);
   const lastAskedRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const unsyncedSecondsRef = useRef<number>(0);
+  const activeSessionRecordRef = useRef<InterviewSessionRecord | null>(null);
+  const lastTurnAnsweredAtRef = useRef<number>(0);
+
+  const ensureActiveSessionRecord = useCallback((): InterviewSessionRecord => {
+    if (activeSessionRecordRef.current) {
+      return activeSessionRecordRef.current;
+    }
+    const nowIso = new Date().toISOString();
+    const record: InterviewSessionRecord = {
+      id: `sess-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      startedAt: nowIso,
+      endedAt: nowIso,
+      durationSeconds: 0,
+      role: profileRef.current.role || "Technical Interview",
+      experience: profileRef.current.experience || "",
+      tokenKey: tokenStateRef.current?.token || "",
+      turns: [],
+    };
+    activeSessionRecordRef.current = record;
+    return record;
+  }, []);
+
+  const persistActiveSessionRecord = useCallback(() => {
+    const rec = activeSessionRecordRef.current;
+    if (!rec || rec.turns.length === 0) return;
+    const nowMs = Date.now();
+    const startedMs = Date.parse(rec.startedAt) || nowMs;
+    const updated: InterviewSessionRecord = {
+      ...rec,
+      role: profileRef.current.role || rec.role || "Technical Interview",
+      experience: profileRef.current.experience || rec.experience || "",
+      tokenKey: tokenStateRef.current?.token || rec.tokenKey || "",
+      endedAt: new Date(nowMs).toISOString(),
+      durationSeconds: Math.max(1, Math.round((nowMs - startedMs) / 1000)),
+      turns: [...rec.turns],
+    };
+    activeSessionRecordRef.current = updated;
+    void saveSessionRecord(updated);
+  }, []);
 
   profileRef.current = profile;
   qaListRef.current = qaList;
@@ -904,6 +946,12 @@ export function SoftwareOverlay({
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let streamedAnswerText = "";
+        let resolvedEngine = "AI";
+        let resolvedQuestion =
+          typeof body.question === "string" && body.question.trim()
+            ? body.question.trim()
+            : "Screen / Audio Question";
 
         while (true) {
           const { done, value } = await reader.read();
@@ -934,6 +982,7 @@ export function SoftwareOverlay({
                       : payload.meta.engine === "openai"
                         ? "OpenAI"
                         : "AI";
+                resolvedEngine = eng;
                 setLiveApiError(null);
                 setQaList((prev) =>
                   prev.map((q) => (q.id === qaId ? { ...q, engine: eng } : q))
@@ -941,6 +990,7 @@ export function SoftwareOverlay({
               }
               if (payload.dsaData) {
                 const dsaPayload = payload.dsaData;
+                resolvedQuestion = `${dsaPayload.problemContext.title} (${dsaPayload.problemContext.preferredLanguage})`;
                 let measuredLatency: number | undefined;
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true;
@@ -956,7 +1006,7 @@ export function SoftwareOverlay({
                     q.id === qaId
                       ? {
                           ...q,
-                          question: `${dsaPayload.problemContext.title} (${dsaPayload.problemContext.preferredLanguage})`,
+                          question: resolvedQuestion,
                           dsaData: dsaPayload,
                           ...(measuredLatency !== undefined
                             ? { latencyMs: measuredLatency }
@@ -967,6 +1017,7 @@ export function SoftwareOverlay({
                 );
               }
               if (payload.chunk) {
+                streamedAnswerText += payload.chunk;
                 let measuredLatency: number | undefined;
                 if (!firstTokenRecorded) {
                   firstTokenRecorded = true;
@@ -1025,6 +1076,12 @@ export function SoftwareOverlay({
           }
         }
 
+        const cleanedFinalAnswer = streamedAnswerText
+          .trim()
+          .replace(/^["“]+/, "")
+          .replace(/["”]+$/, "")
+          .trim();
+
         setQaList((prev) =>
           prev.map((q) =>
             q.id === qaId
@@ -1040,6 +1097,31 @@ export function SoftwareOverlay({
               : q
           )
         );
+
+        // Automatically persist completed live Q&A turn to Session History (for JSON export)
+        if (cleanedFinalAnswer) {
+          const rec = ensureActiveSessionRecord();
+          const newTurn: SessionTranscriptTurn = {
+            id: qaId,
+            timestamp: new Date().toISOString(),
+            interviewer_question: resolvedQuestion,
+            software_answer: cleanedFinalAnswer,
+            candidate_response: "",
+            engine: resolvedEngine,
+          };
+          const existingIdx = rec.turns.findIndex((t) => t.id === qaId);
+          if (existingIdx >= 0) {
+            rec.turns[existingIdx] = {
+              ...rec.turns[existingIdx],
+              ...newTurn,
+              candidate_response: rec.turns[existingIdx].candidate_response || "",
+            };
+          } else {
+            rec.turns.push(newTurn);
+          }
+          lastTurnAnsweredAtRef.current = Date.now();
+          persistActiveSessionRecord();
+        }
       } catch (err) {
         if ((err as Error).name === "AbortError") {
           setQaList((prev) =>
@@ -1055,7 +1137,7 @@ export function SoftwareOverlay({
         );
       }
     },
-    []
+    [ensureActiveSessionRecord, persistActiveSessionRecord]
   );
 
 
@@ -1081,19 +1163,17 @@ export function SoftwareOverlay({
         return;
       }
 
-      // Strict Question & Intent Gate for auto-captured voice transcripts:
+      // Strict Question & Intent Gate for both spoken and typed inputs:
       // NEVER create a Q&A card or deduct prompt quota for casual chatter or unfinished fragments.
-      if (!allowWhenPaused) {
-        const gateCheck = evaluateQuestionGate(cleaned, {
-          profile: profileRef.current,
-          isFinalAfterWait: true,
-        });
-        if (gateCheck.action !== "allow") {
-          if (existingCardId) {
-            setQaList((prev) => prev.filter((q) => q.id !== existingCardId));
-          }
-          return;
+      const gateCheck = evaluateQuestionGate(cleaned, {
+        profile: profileRef.current,
+        isFinalAfterWait: true,
+      });
+      if (gateCheck.action !== "allow") {
+        if (existingCardId) {
+          setQaList((prev) => prev.filter((q) => q.id !== existingCardId));
         }
+        return;
       }
 
       // Prevent duplicate triggers from overlapping speech recognition / VAD chunks
@@ -1525,6 +1605,23 @@ export function SoftwareOverlay({
     speechActiveRef.current = false;
 
     if (gate.action === "ignore") {
+      // If the candidate just spoke a declarative answer via Mic/Call+Mic right after an AI answer,
+      // attach it as `candidate_response` on the latest Session History turn (0 new cards, 0 prompts deducted).
+      if (
+        gate.reason === "no_interview_intent" &&
+        gate.cleanedText.split(/\s+/).filter(Boolean).length >= 4 &&
+        selectedAudioInputRef.current !== "system" &&
+        activeSessionRecordRef.current &&
+        activeSessionRecordRef.current.turns.length > 0 &&
+        Date.now() - lastTurnAnsweredAtRef.current < 60_000
+      ) {
+        const turns = activeSessionRecordRef.current.turns;
+        const latest = turns[turns.length - 1];
+        latest.candidate_response = latest.candidate_response
+          ? `${latest.candidate_response} ${gate.cleanedText}`.trim()
+          : gate.cleanedText;
+        persistActiveSessionRecord();
+      }
       // Silently discard casual room chatter / abandoned fragments (0 cards, 0 prompts deducted)
       if (targetCardId) {
         setQaList((prev) => prev.filter((q) => q.id !== targetCardId));
@@ -1534,7 +1631,7 @@ export function SoftwareOverlay({
 
     // Valid complete interview question: create ONE clean Q&A card and stream AI answer immediately
     void askQuestion(gate.cleanedText, pending.fastMode, false, targetCardId);
-  }, [askQuestion]);
+  }, [askQuestion, persistActiveSessionRecord]);
 
   const transcribeWavBlob = useCallback(
     async (
@@ -2910,6 +3007,7 @@ export function SoftwareOverlay({
       isEngineRunningRef.current = false;
       setIsEngineRunning(false);
       flushElapsedSeconds();
+      persistActiveSessionRecord();
 
       if (glitchTimerRef.current !== null) {
         window.clearInterval(glitchTimerRef.current);
@@ -2952,7 +3050,7 @@ export function SoftwareOverlay({
         })
       );
     },
-    [flushElapsedSeconds, stopAudioListening]
+    [flushElapsedSeconds, persistActiveSessionRecord, stopAudioListening]
   );
 
   pauseSessionAndTimerRef.current = pauseEngineSession;
@@ -2969,6 +3067,7 @@ export function SoftwareOverlay({
     }
 
     // Start session & countdown timer immediately
+    ensureActiveSessionRecord();
     isEngineRunningRef.current = true;
     setIsEngineRunning(true);
     setIsConnected(true);
@@ -2996,11 +3095,19 @@ export function SoftwareOverlay({
     if (isEngineRunningRef.current && !isListeningRef.current) {
       await startSelectedAudioSource(selectedAudioInputRef.current);
     }
-  }, [connectEventStream, pauseEngineSession, startSelectedAudioSource]);
+  }, [
+    connectEventStream,
+    ensureActiveSessionRecord,
+    pauseEngineSession,
+    startSelectedAudioSource,
+  ]);
 
   // Disconnect (Disconnect button, Cross × icon, or Alt+D) — strictly reset auth state & return to Authenticate Crackpilot screen
   const handleDisconnect = useCallback(() => {
     pauseEngineSession("Session Disconnected.");
+    persistActiveSessionRecord();
+    activeSessionRecordRef.current = null;
+    lastTurnAnsweredAtRef.current = 0;
     stopScreenStream();
     if (sseRef.current) {
       sseRef.current.close();
@@ -3019,7 +3126,13 @@ export function SoftwareOverlay({
     setShowContextPanel(false);
     onTokenChange(null);
     void stopLiveSession();
-  }, [flushElapsedSeconds, onTokenChange, pauseEngineSession, stopScreenStream]);
+  }, [
+    flushElapsedSeconds,
+    onTokenChange,
+    pauseEngineSession,
+    persistActiveSessionRecord,
+    stopScreenStream,
+  ]);
 
   disconnectSessionRef.current = handleDisconnect;
 
