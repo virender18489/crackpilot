@@ -31,9 +31,12 @@ import {
 import { sanitizePhoneticQuestion } from "./server/phoneticSanitizer.ts";
 import {
   buildDeepgramLiveWsUrl,
+  buildDynamicWhisperPrompt,
+  extractDynamicTechKeyterms,
   requestDeepgramShortLivedToken,
   transcribeWithDeepgramEnglish,
   transcribeWithGroqWhisperEnglish,
+  type SttProfileContext,
 } from "./server/sttConfig.ts";
 import type {
   ActiveProblemContext,
@@ -236,11 +239,8 @@ function buildInterviewSystemPrompt(params: {
   });
 }
 
-interface TranscribeProfileContext {
-  role?: string;
+interface TranscribeProfileContext extends SttProfileContext {
   experience?: string;
-  skills?: string;
-  jdText?: string;
 }
 
 async function transcribeWithOpenAI(
@@ -266,13 +266,7 @@ async function transcribeWithOpenAI(
   if (language && language !== "auto") {
     formData.append("language", language);
   }
-  const vocabParts = [
-    profileCtx?.role ? `Interview role: ${profileCtx.role}.` : "",
-    profileCtx?.skills ? `Key domain terms: ${profileCtx.skills}.` : "",
-  ].filter(Boolean);
-  if (vocabParts.length > 0) {
-    formData.append("prompt", vocabParts.join(" ").slice(0, 800));
-  }
+  formData.append("prompt", buildDynamicWhisperPrompt(profileCtx).slice(0, 800));
 
   const resp = await fetch("https://api.openai.com/v1/audio/transcriptions", {
     method: "POST",
@@ -1428,6 +1422,7 @@ async function startServer() {
           role: activeProfile.role,
           experience: activeProfile.experience,
           skills: activeProfile.skills,
+          resumeText: activeProfile.resumeText,
           jdText: activeProfile.jdText,
         };
 
@@ -1442,6 +1437,9 @@ async function startServer() {
           if (typeof req.query.role === "string" && req.query.role.trim()) {
             profileCtx.role = req.query.role.trim();
           }
+          if (typeof req.query.skills === "string" && req.query.skills.trim()) {
+            profileCtx.skills = req.query.skills.trim();
+          }
         } else {
           const {
             audioBase64,
@@ -1450,6 +1448,7 @@ async function startServer() {
             role,
             experience,
             skills,
+            resumeText,
             jdText,
           } = (req.body || {}) as {
             audioBase64?: string;
@@ -1458,6 +1457,7 @@ async function startServer() {
             role?: string;
             experience?: string;
             skills?: string;
+            resumeText?: string;
             jdText?: string;
           };
 
@@ -1473,6 +1473,7 @@ async function startServer() {
             role: role || activeProfile.role,
             experience: experience || activeProfile.experience,
             skills: skills || activeProfile.skills,
+            resumeText: resumeText || activeProfile.resumeText,
             jdText: jdText || activeProfile.jdText,
           };
         }
@@ -1497,11 +1498,16 @@ async function startServer() {
         const geminiKey = cleanEnv("GEMINI_API_KEY");
         const errors: string[] = [];
 
-        // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + technical keyterms)
+        // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + dynamic role/skills/resume/JD keyterms)
         if (dgKey) {
           try {
             const { text, language: matchedLang } =
-              await transcribeWithDeepgramEnglish(audioBuffer, cleanMime, dgKey);
+              await transcribeWithDeepgramEnglish(
+                audioBuffer,
+                cleanMime,
+                dgKey,
+                profileCtx
+              );
             res.json({
               text,
               engine: "deepgram",
@@ -1516,13 +1522,14 @@ async function startServer() {
           }
         }
 
-        // Tier 2: Groq Whisper fallback (whisper-large-v3-turbo, locked English + tech prompt)
+        // Tier 2: Groq Whisper fallback (whisper-large-v3-turbo, locked English + dynamic tech prompt)
         if (groqKey) {
           try {
             const text = await transcribeWithGroqWhisperEnglish(
               audioBuffer,
               cleanMime,
-              groqKey
+              groqKey,
+              profileCtx
             );
             res.json({
               text,
@@ -1955,8 +1962,8 @@ async function startServer() {
     });
   });
 
-  // Live Deepgram Nova-3 WebSocket token / proxy discovery (zero 4-second chunking)
-  app.get("/api/deepgram-token", async (_req, res) => {
+  // Live Deepgram Nova-3 WebSocket token / proxy discovery with dynamic role/skills/resume/JD keyterm boosting
+  const handleDeepgramToken: express.RequestHandler = async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const dgKey = (process.env.DEEPGRAM_API_KEY || "")
       .trim()
@@ -1966,6 +1973,34 @@ async function startServer() {
       res.json({ ok: false, mode: "fallback", reason: "DEEPGRAM_API_KEY not configured" });
       return;
     }
+
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+      role?: string;
+      skills?: string;
+      resumeText?: string;
+      jdText?: string;
+    };
+    const profileCtx: SttProfileContext = {
+      role:
+        (typeof body.role === "string" && body.role.trim()) ||
+        (typeof req.query.role === "string" && req.query.role.trim()) ||
+        activeProfile.role,
+      skills:
+        (typeof body.skills === "string" && body.skills.trim()) ||
+        (typeof req.query.skills === "string" && req.query.skills.trim()) ||
+        activeProfile.skills,
+      resumeText:
+        (typeof body.resumeText === "string" && body.resumeText.trim()) ||
+        activeProfile.resumeText,
+      jdText:
+        (typeof body.jdText === "string" && body.jdText.trim()) ||
+        activeProfile.jdText,
+    };
+
+    const keyterms = extractDynamicTechKeyterms(profileCtx);
+    const wsUrl = buildDeepgramLiveWsUrl("en-IN", true, profileCtx);
+    const fallbackWsUrl = buildDeepgramLiveWsUrl("en", true, profileCtx);
+
     const grant = await requestDeepgramShortLivedToken(validDgKey, 60);
     if (grant) {
       res.json({
@@ -1973,8 +2008,10 @@ async function startServer() {
         mode: "bearer",
         token: grant.accessToken,
         expiresIn: grant.expiresIn,
-        wsUrl: buildDeepgramLiveWsUrl("en-IN", true),
-        fallbackWsUrl: buildDeepgramLiveWsUrl("en", true),
+        wsUrl,
+        fallbackWsUrl,
+        keytermCount: keyterms.length,
+        keyterms: keyterms.slice(0, 30),
       });
       return;
     }
@@ -1983,8 +2020,14 @@ async function startServer() {
       ok: true,
       mode: "proxy",
       wsPath: "/ws/deepgram",
+      wsUrl,
+      fallbackWsUrl,
+      keytermCount: keyterms.length,
+      keyterms: keyterms.slice(0, 30),
     });
-  });
+  };
+  app.get("/api/deepgram-token", handleDeepgramToken);
+  app.post("/api/deepgram-token", handleDeepgramToken);
 
   // Screen & Chat Box Capture Solver (supports both standard mode & DSA Coding / OA Teleprompter)
   app.post("/api/analyze-screen", async (req, res) => {

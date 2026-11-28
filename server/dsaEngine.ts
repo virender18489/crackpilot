@@ -80,11 +80,12 @@ Good Human Answer: Sorry, I missed the full question—your audio cut out for a 
 
 const ANTI_AI_HUMAN_RULES = STRICT_HUMAN_CANDIDATE_PROMPT;
 
-const PRONUNCIATION_NORMALIZATION_RULE = [
-  "SMART PHONETIC AUTO-CORRECTION (SILENT):",
-  "- Live speech-to-text transcripts may contain minor phonetic slips (e.g., 'jawascript' -> 'JavaScript', 'virtual dome' -> 'Virtual DOM', 'real dome' or 'lingual dome' -> 'Real DOM', 'use affect' -> 'useEffect', 'use estate' -> 'useState', 'red ducks' -> 'Redux', 'why should hire you' -> 'why should we hire you').",
-  "- ALWAYS silently understand the real intended question and answer it directly in simple everyday spoken words. NEVER mention typos, transcription, or say 'If you meant...' or 'I think you mean...'.",
-].join("\n");
+const PRONUNCIATION_NORMALIZATION_RULE = `CRITICAL SPEECH-TO-TEXT & ROLE CONTEXT RULE:
+1. RECONSTRUCT PHONETIC MISHEARINGS SILENTLY: The incoming question comes from live voice transcription and may contain accent or phonetic errors (for example: "Async Prunus and diphther" = "async and defer", "use affect" = "useEffect", "virtual dumb" = "Virtual DOM", "red ducks" = "Redux", "course error" = "CORS error").
+2. USE CANDIDATE PROFILE AS CONTEXT ANCHOR: Always cross-check phonetic sounds against the candidate's Target Role, Core Skills, Resume, and Job Description to infer the exact technical interview question being asked.
+3. NEVER MENTION TYPOS OR CONFUSION: NEVER say "I'm not familiar with...", "it might be a typo", "if you meant...", or "please clarify the term". Silently resolve the true technical question and immediately give the direct, accurate, human-spoken interview answer for that exact concept.
+4. IGNORE TRAILING NOISE WORDS: Ignore accidental trailing audio fragments at the end of a question (such as "Thanks.", "Okay.", "Right.") and focus strictly on the core question.
+5. KEEP HUMAN SPOKEN TONE: Answer in simple, natural, everyday spoken English as a real candidate—zero textbook jargon or AI filler phrases.`;
 
 export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): string {
   const role = (params.role || "Frontend Development (React, Next.js, Vue, Web)").trim();

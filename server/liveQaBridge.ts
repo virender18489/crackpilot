@@ -31,7 +31,7 @@ import {
   type MatchableKnowledgeEntry,
   matchKnowledgeEntry,
 } from "./knowledgeMatcher.ts";
-import { buildDeepgramLiveWsUrl } from "./sttConfig.ts";
+import { buildDeepgramLiveWsUrl, type SttProfileContext } from "./sttConfig.ts";
 
 export interface LiveQaContextProvider {
   getProfile: () => TargetProfile;
@@ -39,7 +39,6 @@ export interface LiveQaContextProvider {
   getKnowledgeEntries?: () => MatchableKnowledgeEntry[];
 }
 
-const DEEPGRAM_WS_URL = buildDeepgramLiveWsUrl("en-IN");
 const GEMINI_LIVE_MODEL = "gemini-3.8-live";
 
 function readCleanKey(name: string, placeholder?: string): string {
@@ -148,8 +147,8 @@ export function attachLiveQaWebSocketServer(
     }
   });
 
-  // Ultra-low-latency raw 16kHz linear16 PCM WebSocket proxy to Deepgram Nova-3
-  dgProxyWss.on("connection", (clientWs) => {
+  // Ultra-low-latency raw 16kHz linear16 PCM WebSocket proxy to Deepgram Nova-3 with dynamic domain keyterms
+  dgProxyWss.on("connection", (clientWs, req) => {
     const dgKey = readCleanKey("DEEPGRAM_API_KEY");
     if (!dgKey) {
       try {
@@ -163,6 +162,17 @@ export function attachLiveQaWebSocketServer(
       return;
     }
 
+    const baseProfile = contextProvider?.getProfile();
+    const parsedReqUrl = new URL(req?.url || "/ws/deepgram", "http://localhost");
+    const roleParam = parsedReqUrl.searchParams.get("role")?.trim();
+    const skillsParam = parsedReqUrl.searchParams.get("skills")?.trim();
+    const profileCtx: SttProfileContext = {
+      role: roleParam || baseProfile?.role,
+      skills: skillsParam || baseProfile?.skills,
+      resumeText: baseProfile?.resumeText,
+      jdText: baseProfile?.jdText,
+    };
+
     let upstream: WebSocket | null = null;
     let triedFallbackLang = false;
     let closedByClient = false;
@@ -170,7 +180,7 @@ export function attachLiveQaWebSocketServer(
 
     const connectUpstream = (lang: "en-IN" | "en") => {
       if (closedByClient) return;
-      const dgUrl = buildDeepgramLiveWsUrl(lang, true);
+      const dgUrl = buildDeepgramLiveWsUrl(lang, true, profileCtx);
       const ws = new WebSocket(dgUrl, {
         headers: {
           Authorization: `Token ${dgKey}`,
@@ -435,7 +445,14 @@ export function attachLiveQaWebSocketServer(
         });
       };
 
-      const dgWs = new WebSocket(DEEPGRAM_WS_URL, {
+      const liveProfile = contextProvider?.getProfile();
+      const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en-IN", true, {
+        role: liveProfile?.role,
+        skills: liveProfile?.skills,
+        resumeText: liveProfile?.resumeText,
+        jdText: liveProfile?.jdText,
+      });
+      const dgWs = new WebSocket(dynamicDgWsUrl, {
         headers: {
           Authorization: `Token ${dgKey}`,
         },

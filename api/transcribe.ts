@@ -1,17 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import { GoogleGenAI } from "@google/genai";
 import {
-  GROQ_WHISPER_TECH_PROMPT,
+  buildDynamicWhisperPrompt,
   transcribeWithDeepgramEnglish,
   transcribeWithGroqWhisperEnglish,
+  type SttProfileContext,
 } from "../server/sttConfig.ts";
 
-interface TranscribeMeta {
+interface TranscribeMeta extends SttProfileContext {
   language?: string;
-  role?: string;
   experience?: string;
-  skills?: string;
-  jdText?: string;
 }
 
 interface TranscribeJsonBody extends TranscribeMeta {
@@ -68,7 +66,8 @@ function isValidWavHeader(buf: Buffer): boolean {
 async function transcribeWithOpenAIWhisper(
   audioBuffer: Buffer,
   mimeType: string,
-  apiKey: string
+  apiKey: string,
+  meta?: TranscribeMeta
 ): Promise<string> {
   const ext = getFileExtension(mimeType);
   const form = new FormData();
@@ -79,7 +78,7 @@ async function transcribeWithOpenAIWhisper(
   );
   form.append("model", "whisper-1");
   form.append("language", "en");
-  form.append("prompt", GROQ_WHISPER_TECH_PROMPT);
+  form.append("prompt", buildDynamicWhisperPrompt(meta).slice(0, 800));
 
   const whisperRes = await fetch(
     "https://api.openai.com/v1/audio/transcriptions",
@@ -115,14 +114,15 @@ async function transcribeWithGeminiFallback(
   const profileHint = [
     meta.role ? `Target Role: ${meta.role}` : "",
     meta.skills ? `Domain Core Skills & Tech Terms: ${meta.skills}` : "",
-    meta.jdText ? `JD Context: ${meta.jdText.slice(0, 600)}` : "",
+    meta.resumeText ? `Resume Context: ${meta.resumeText.slice(0, 500)}` : "",
+    meta.jdText ? `JD Context: ${meta.jdText.slice(0, 500)}` : "",
   ]
     .filter(Boolean)
     .join("\n");
 
   const promptText = [
     "Transcribe the interviewer's spoken technical question STRICTLY in English (Indian English accent aware). NEVER output Russian or any non-English script.",
-    `KEY TECHNICAL TERMS: ${GROQ_WHISPER_TECH_PROMPT}`,
+    `KEY TECHNICAL TERMS: ${buildDynamicWhisperPrompt(meta)}`,
     profileHint ? `TARGET PROFILE CONTEXT:\n${profileHint}` : "",
     "Output ONLY the clean English spoken question. If silent or noise only, return empty string.",
   ]
@@ -194,6 +194,7 @@ export default async function handler(
       meta = {
         language: parsedUrl.searchParams.get("language") || undefined,
         role: parsedUrl.searchParams.get("role") || undefined,
+        skills: parsedUrl.searchParams.get("skills") || undefined,
       };
     } else {
       // JSON body containing base64 audio payload
@@ -219,6 +220,7 @@ export default async function handler(
         role: body.role,
         experience: body.experience,
         skills: body.skills,
+        resumeText: body.resumeText,
         jdText: body.jdText,
       };
     }
@@ -267,13 +269,14 @@ export default async function handler(
 
   const errors: string[] = [];
 
-  // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + technical keyterms)
+  // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + dynamic role/skills/resume/JD keyterms)
   if (deepgramKey) {
     try {
       const { text, language: matchedLang } = await transcribeWithDeepgramEnglish(
         audioBuffer,
         cleanMime,
-        deepgramKey
+        deepgramKey,
+        meta
       );
       res.statusCode = 200;
       res.end(
@@ -292,13 +295,14 @@ export default async function handler(
     }
   }
 
-  // Tier 2: Automatic fallback to Groq Whisper (whisper-large-v3-turbo, locked English + tech prompt)
+  // Tier 2: Automatic fallback to Groq Whisper (whisper-large-v3-turbo, locked English + dynamic tech prompt)
   if (groqKey) {
     try {
       const text = await transcribeWithGroqWhisperEnglish(
         audioBuffer,
         cleanMime,
-        groqKey
+        groqKey,
+        meta
       );
       res.statusCode = 200;
       res.end(
@@ -317,13 +321,14 @@ export default async function handler(
     }
   }
 
-  // Tier 3: OpenAI Whisper fallback (locked English)
+  // Tier 3: OpenAI Whisper fallback (locked English + dynamic tech prompt)
   if (openaiKey && openaiKey.startsWith("sk-")) {
     try {
       const text = await transcribeWithOpenAIWhisper(
         audioBuffer,
         cleanMime,
-        openaiKey
+        openaiKey,
+        meta
       );
       res.statusCode = 200;
       res.end(

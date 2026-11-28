@@ -1,34 +1,369 @@
 import { sanitizePhoneticQuestion } from "./phoneticSanitizer.ts";
 
+export interface SttProfileContext {
+  role?: string;
+  skills?: string;
+  resumeText?: string;
+  jdText?: string;
+}
+
 export const TECH_KEYTERMS = [
+  "async",
+  "defer",
+  "asynchronous",
+  "synchronous",
   "JavaScript",
+  "TypeScript",
   "React",
   "React.js",
-  "Virtual DOM",
-  "Real DOM",
   "Next.js",
-  "TypeScript",
-  "Redux",
-  "Node.js",
   "HTML",
   "CSS",
-  "Hooks",
-  "useState",
+  "DOM",
+  "Virtual DOM",
+  "Real DOM",
   "useEffect",
+  "useState",
+  "useMemo",
+  "useCallback",
   "useContext",
-  "multiple contexts",
-  "performance",
-  "optimization",
-  "Closure",
-  "Hoisting",
+  "Redux",
+  "webpack",
+  "closure",
+  "hoisting",
   "Promise",
-  "Async",
-  "API",
+  "CORS",
+  "REST API",
+  "GraphQL",
+  "Node.js",
+  "SQL",
+  "JOIN",
+  "indexing",
   "Microservices",
+  "Docker",
+  "Kubernetes",
 ] as const;
 
-export const GROQ_WHISPER_TECH_PROMPT =
-  "Technical software engineering interview in English. Vocabulary: JavaScript, React, React.js, Virtual DOM, Real DOM, Next.js, TypeScript, Redux, Node.js, HTML, CSS, Hooks, useState, useEffect, useContext, multiple contexts, performance, optimization, Closure, Hoisting, Promise, Async, API, Microservices.";
+const ROLE_VOCAB_GROUPS: ReadonlyArray<{
+  match: RegExp;
+  terms: readonly string[];
+}> = [
+  {
+    match: /front[\s-]*end|react|next|vue|angular|ui|web|javascript|typescript/i,
+    terms: [
+      "async",
+      "defer",
+      "asynchronous",
+      "synchronous",
+      "closure",
+      "hoisting",
+      "event loop",
+      "DOM",
+      "Virtual DOM",
+      "Real DOM",
+      "useEffect",
+      "useState",
+      "useMemo",
+      "useCallback",
+      "useContext",
+      "useRef",
+      "Redux",
+      "Zustand",
+      "webpack",
+      "Vite",
+      "CORS",
+      "hydration",
+      "SSR",
+      "CSR",
+      "debounce",
+      "throttle",
+      "memoization",
+      "Tailwind",
+      "Flexbox",
+      "Grid",
+      "localStorage",
+      "sessionStorage",
+    ],
+  },
+  {
+    match: /back[\s-]*end|full[\s-]*stack|node|java|spring|python|django|fastapi|go|api|micro/i,
+    terms: [
+      "REST API",
+      "GraphQL",
+      "WebSocket",
+      "SQL",
+      "JOIN",
+      "indexing",
+      "PostgreSQL",
+      "MongoDB",
+      "Redis",
+      "Kafka",
+      "Microservices",
+      "Docker",
+      "Kubernetes",
+      "JWT",
+      "OAuth",
+      "CORS",
+      "ACID",
+      "sharding",
+      "rate limiting",
+      "caching",
+      "middleware",
+      "Express",
+      "FastAPI",
+      "Spring Boot",
+    ],
+  },
+  {
+    match: /data|ml|ai|analytics|spark|etl|scientist|engineer|python/i,
+    terms: [
+      "PySpark",
+      "Pandas",
+      "NumPy",
+      "SQL",
+      "JOIN",
+      "indexing",
+      "ETL",
+      "Airflow",
+      "Snowflake",
+      "Databricks",
+      "BigQuery",
+      "Kafka",
+      "RAG",
+      "embeddings",
+      "vector database",
+      "fine-tuning",
+      "transformers",
+    ],
+  },
+  {
+    match: /devops|sre|cloud|aws|azure|gcp|infra|kubernetes/i,
+    terms: [
+      "Kubernetes",
+      "Docker",
+      "Terraform",
+      "CI/CD",
+      "AWS",
+      "EC2",
+      "S3",
+      "Lambda",
+      "IAM",
+      "VPC",
+      "Nginx",
+      "Prometheus",
+      "Grafana",
+      "Helm",
+      "Jenkins",
+      "GitHub Actions",
+    ],
+  },
+  {
+    match: /sap|abap|hana|fiori|erp|basis/i,
+    terms: [
+      "ABAP",
+      "IDoc",
+      "BAPI",
+      "S/4HANA",
+      "Fiori",
+      "OData",
+      "CDS Views",
+      "RAP",
+      "ALV",
+      "RFC",
+      "BADI",
+      "SAPUI5",
+    ],
+  },
+];
+
+const KNOWN_TECH_DICTIONARY = new Set([
+  "react", "reactjs", "nextjs", "vue", "angular", "svelte", "javascript", "typescript",
+  "html", "css", "scss", "sass", "tailwind", "bootstrap", "redux", "zustand", "mobx",
+  "webpack", "vite", "babel", "eslint", "jest", "cypress", "playwright", "vitest",
+  "storybook", "graphql", "apollo", "axios", "fetch", "websocket", "websockets",
+  "nodejs", "express", "nestjs", "fastify", "python", "django", "flask", "fastapi",
+  "java", "spring", "springboot", "hibernate", "golang", "rust", "csharp", "dotnet",
+  "sql", "mysql", "postgresql", "postgres", "mongodb", "mongoose", "redis", "prisma",
+  "drizzle", "sequelize", "typeorm", "sqlite", "elasticsearch", "kafka", "rabbitmq",
+  "docker", "kubernetes", "terraform", "ansible", "jenkins", "nginx", "aws", "azure",
+  "gcp", "firebase", "supabase", "vercel", "netlify", "cloudflare", "stripe", "oauth",
+  "jwt", "cors", "csrf", "xss", "microservices", "monorepo", "turborepo", "nx",
+  "async", "defer", "asynchronous", "synchronous", "closure", "closures", "hoisting",
+  "prototype", "promises", "promise", "useeffect", "usestate", "usememo", "usecallback",
+  "usecontext", "useref", "virtualdom", "hydration", "memoization", "debounce", "throttle",
+  "indexing", "sharding", "partitioning", "replication", "caching", "pagination",
+  "pyspark", "pandas", "numpy", "airflow", "snowflake", "databricks", "bigquery",
+  "abap", "idoc", "bapi", "odata", "fiori", "sapui5",
+]);
+
+const ACRONYM_IGNORE = new Set([
+  "THE", "AND", "FOR", "WITH", "FROM", "THAT", "THIS", "YOUR", "HAVE", "WILL",
+  "ARE", "WAS", "WERE", "NOT", "BUT", "ALL", "CAN", "HER", "HIS", "OUR", "OUT",
+  "USE", "NEW", "NOW", "ONE", "TWO", "WHO", "WHY", "HOW", "INC", "LLC", "LTD",
+  "USA", "IND", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP",
+  "OCT", "NOV", "DEC", "PDF", "DOC", "TXT", "GPA", "DOB", "CTC", "LPA",
+]);
+
+function cleanCandidateTerm(raw: string): string {
+  return raw
+    .replace(/^[^a-zA-Z0-9#+]+|[^a-zA-Z0-9#+./-]+$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractTechnicalTermsFromDocument(docText: string, maxExtracted = 28): string[] {
+  const text = (docText || "").slice(0, 6000);
+  if (!text.trim()) return [];
+
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const add = (term: string) => {
+    const cleaned = cleanCandidateTerm(term);
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 28) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(cleaned);
+  };
+
+  // 1. Dotted/slashed/special tech tokens (Next.js, Node.js, CI/CD, S/4HANA, C++, C#, REST API)
+  const specialMatches = text.match(
+    /\b(?:[A-Za-z][A-Za-z0-9]*\.[jJ][sS]|[A-Z]{2,5}\/[A-Z0-9]{2,6}|C\+\+|C#|S\/4HANA|REST\s+API|Virtual\s+DOM|Real\s+DOM|React\s+Native|Spring\s+Boot|Tailwind\s+CSS|GitHub\s+Actions|Google\s+Cloud)\b/g
+  );
+  if (specialMatches) {
+    for (const m of specialMatches) {
+      add(m);
+      if (found.length >= maxExtracted) return found;
+    }
+  }
+
+  // 2. CamelCase / PascalCase identifiers (useEffect, TypeScript, GraphQL, PostgreSQL, FastAPI)
+  const camelMatches = text.match(
+    /\b(?:use[A-Z][a-zA-Z0-9]+|[A-Z][a-z]+[A-Z][a-zA-Z0-9]+|[a-z]+[A-Z][a-zA-Z0-9]+)\b/g
+  );
+  if (camelMatches) {
+    for (const m of camelMatches) {
+      add(m);
+      if (found.length >= maxExtracted) return found;
+    }
+  }
+
+  // 3. Technical acronyms (SQL, JOIN, CORS, DOM, SSR, CSR, JWT, AWS, API, HTML, CSS)
+  const acronymMatches = text.match(/\b[A-Z]{2,6}\b/g);
+  if (acronymMatches) {
+    for (const m of acronymMatches) {
+      if (!ACRONYM_IGNORE.has(m)) {
+        add(m);
+        if (found.length >= maxExtracted) return found;
+      }
+    }
+  }
+
+  // 4. Dictionary tech terms mentioned anywhere in Resume or JD
+  const words = text.split(/[^a-zA-Z0-9.+#/-]+/);
+  for (const rawWord of words) {
+    const cleaned = cleanCandidateTerm(rawWord);
+    if (!cleaned) continue;
+    if (KNOWN_TECH_DICTIONARY.has(cleaned.toLowerCase())) {
+      add(cleaned);
+      if (found.length >= maxExtracted) return found;
+    }
+  }
+
+  return found;
+}
+
+/**
+ * Dynamically builds a prioritized, deduplicated list of technical keyterms from:
+ * 1. Candidate Target Profile (Role + Core Skills)
+ * 2. Role-matched core interview terms (async, defer, closure, hoisting, Virtual DOM, SQL, JOIN, etc.)
+ * 3. Technical nouns, frameworks, acronyms, and project terms from uploaded Resume & JD
+ */
+export function extractDynamicTechKeyterms(
+  profile?: SttProfileContext,
+  maxTerms = 65
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const pushTerm = (raw: string) => {
+    if (result.length >= maxTerms) return;
+    const cleaned = cleanCandidateTerm(raw);
+    if (!cleaned || cleaned.length < 2 || cleaned.length > 32) return;
+    // Deepgram keyterm works best on 1-3 word phrases
+    if (cleaned.split(/\s+/).length > 3) return;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(cleaned);
+  };
+
+  // 1. User's explicit Core Skills (highest priority)
+  if (profile?.skills) {
+    for (const part of profile.skills.split(/[,;/|\n]+/)) {
+      pushTerm(part);
+    }
+  }
+
+  // 2. User's Target Role keywords (e.g., "Frontend Development (React, Next.js, Vue, Web)")
+  if (profile?.role) {
+    const roleFragments = profile.role.split(/[(),/|&+-]+/);
+    for (const frag of roleFragments) {
+      const cleaned = cleanCandidateTerm(frag);
+      if (!cleaned) continue;
+      if (cleaned.split(/\s+/).length <= 3) {
+        pushTerm(cleaned);
+      }
+    }
+  }
+
+  // 3. Resume & JD extracted technical nouns/frameworks/project terms (prioritized alongside user's profile)
+  if (profile?.resumeText) {
+    for (const term of extractTechnicalTermsFromDocument(profile.resumeText, 16)) {
+      pushTerm(term);
+    }
+  }
+  if (profile?.jdText) {
+    for (const term of extractTechnicalTermsFromDocument(profile.jdText, 16)) {
+      pushTerm(term);
+    }
+  }
+
+  // 4. Role-matched interview core terms (async, defer, closure, hoisting, Virtual DOM, useEffect, SQL, JOIN, etc.)
+  const combinedRoleText = `${profile?.role || ""} ${profile?.skills || ""}`.trim();
+  let matchedAnyGroup = false;
+  for (const group of ROLE_VOCAB_GROUPS) {
+    if (combinedRoleText && group.match.test(combinedRoleText)) {
+      matchedAnyGroup = true;
+      for (const term of group.terms) {
+        pushTerm(term);
+      }
+    }
+  }
+
+  // 5. Universal core technical interview baseline (always ensures async/defer/DOM/SQL/etc. are boosted)
+  for (const term of TECH_KEYTERMS) {
+    pushTerm(term);
+  }
+
+  if (!matchedAnyGroup) {
+    for (const term of ROLE_VOCAB_GROUPS[0].terms) {
+      pushTerm(term);
+    }
+  }
+
+  return result;
+}
+
+export function buildDynamicWhisperPrompt(profile?: SttProfileContext): string {
+  const terms = extractDynamicTechKeyterms(profile, 45);
+  const roleLabel = profile?.role?.trim()
+    ? ` for ${profile.role.trim()}`
+    : "";
+  return `Technical software engineering interview${roleLabel} in English. Vocabulary: ${terms.join(", ")}.`;
+}
+
+export const GROQ_WHISPER_TECH_PROMPT = buildDynamicWhisperPrompt();
 
 function getFileExtension(mimeType: string): string {
   if (mimeType.includes("wav")) return "wav";
@@ -40,7 +375,8 @@ function getFileExtension(mimeType: string): string {
 
 export function buildDeepgramListenUrl(
   langCode: "en-IN" | "en" = "en-IN",
-  includeKeyterms = true
+  includeKeyterms = true,
+  profile?: SttProfileContext
 ): string {
   const params = new URLSearchParams();
   params.set("model", "nova-3");
@@ -48,7 +384,8 @@ export function buildDeepgramListenUrl(
   params.set("smart_format", "true");
   params.set("punctuate", "true");
   if (includeKeyterms) {
-    for (const term of TECH_KEYTERMS) {
+    const terms = extractDynamicTechKeyterms(profile, 75);
+    for (const term of terms) {
       params.append("keyterm", term);
     }
   }
@@ -57,7 +394,8 @@ export function buildDeepgramListenUrl(
 
 export function buildDeepgramLiveWsUrl(
   langCode: "en-IN" | "en" = "en-IN",
-  includeKeyterms = true
+  includeKeyterms = true,
+  profile?: SttProfileContext
 ): string {
   const params = new URLSearchParams();
   params.set("model", "nova-3");
@@ -71,7 +409,8 @@ export function buildDeepgramLiveWsUrl(
   params.set("endpointing", "500");
   params.set("utterance_end_ms", "1000");
   if (includeKeyterms) {
-    for (const term of TECH_KEYTERMS) {
+    const terms = extractDynamicTechKeyterms(profile, 75);
+    for (const term of terms) {
       params.append("keyterm", term);
     }
   }
@@ -116,13 +455,14 @@ export async function requestDeepgramShortLivedToken(
 }
 
 /**
- * Strictly English-locked Deepgram Nova-3 transcription with technical keyterm boosting.
+ * Strictly English-locked Deepgram Nova-3 transcription with dynamic profile keyterm boosting.
  * Tries en-IN + keyterms first, automatically falling back to en + keyterms (never auto-detect).
  */
 export async function transcribeWithDeepgramEnglish(
   audioBuffer: Buffer,
   mimeType: string,
-  apiKey: string
+  apiKey: string,
+  profile?: SttProfileContext
 ): Promise<{ text: string; language: string }> {
   const attempts: Array<{ lang: "en-IN" | "en"; keyterms: boolean }> = [
     { lang: "en-IN", keyterms: true },
@@ -133,7 +473,7 @@ export async function transcribeWithDeepgramEnglish(
   let lastErr: Error = new Error("Deepgram Nova-3 transcription failed.");
 
   for (const attempt of attempts) {
-    const dgUrl = buildDeepgramListenUrl(attempt.lang, attempt.keyterms);
+    const dgUrl = buildDeepgramListenUrl(attempt.lang, attempt.keyterms, profile);
     const dgRes = await fetch(dgUrl, {
       method: "POST",
       headers: {
@@ -165,7 +505,6 @@ export async function transcribeWithDeepgramEnglish(
       `Deepgram Nova-3 error (${dgRes.status}): ${errBody.slice(0, 180)}`
     );
 
-    // Retry with fallback language=en if en-IN or keyterms triggered a 400 parameter rejection
     if (dgRes.status !== 400) {
       throw lastErr;
     }
@@ -175,12 +514,13 @@ export async function transcribeWithDeepgramEnglish(
 }
 
 /**
- * Strictly English-locked Groq Whisper transcription with technical vocabulary prompt.
+ * Strictly English-locked Groq Whisper transcription with dynamic profile technical vocabulary prompt.
  */
 export async function transcribeWithGroqWhisperEnglish(
   audioBuffer: Buffer,
   mimeType: string,
-  apiKey: string
+  apiKey: string,
+  profile?: SttProfileContext
 ): Promise<string> {
   const ext = getFileExtension(mimeType);
   const form = new FormData();
@@ -191,7 +531,7 @@ export async function transcribeWithGroqWhisperEnglish(
   );
   form.append("model", "whisper-large-v3-turbo");
   form.append("language", "en");
-  form.append("prompt", GROQ_WHISPER_TECH_PROMPT);
+  form.append("prompt", buildDynamicWhisperPrompt(profile));
   form.append("response_format", "json");
   form.append("temperature", "0");
 

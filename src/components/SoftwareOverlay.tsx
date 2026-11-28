@@ -1594,6 +1594,7 @@ export function SoftwareOverlay({
       const qs = new URLSearchParams({
         language: "en-IN",
         role: curProfile.role || "",
+        skills: (curProfile.skills || "").slice(0, 300),
       }).toString();
       const transcribeUrl = `${apiUrl("/api/transcribe")}?${qs}`;
 
@@ -1732,13 +1733,24 @@ export function SoftwareOverlay({
         speechPcmRef.current = [];
 
         // Open continuous Deepgram Nova-3 WebSocket (direct short-lived JWT or Express /ws/deepgram proxy)
+        // Dynamically passes Target Profile, Core Skills, Resume, and JD for domain keyterm boosting
         const openDeepgramLiveSocket = async (attempt = 0) => {
           if (!isListeningRef.current || !isEngineRunningRef.current) return;
           if (!hasConfiguredBackend()) return;
           try {
+            const cur = profileRef.current;
             const tokenRes = await fetch(apiUrl("/api/deepgram-token"), {
-              method: "GET",
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+              },
               cache: "no-store",
+              body: JSON.stringify({
+                role: cur.role || "",
+                skills: cur.skills || "",
+                resumeText: (cur.resumeText || "").slice(0, 6000),
+                jdText: (cur.jdText || "").slice(0, 6000),
+              }),
             });
             if (!tokenRes.ok) return;
             const cfg = (await tokenRes.json()) as {
@@ -1762,7 +1774,11 @@ export function SoftwareOverlay({
               const absHttp = /^https?:\/\//i.test(httpBase)
                 ? httpBase
                 : `${window.location.origin}${httpBase.startsWith("/") ? httpBase : `/${httpBase}`}`;
-              const proxyWsUrl = absHttp.replace(/^http/i, "ws");
+              const proxyQs = new URLSearchParams();
+              if (cur.role) proxyQs.set("role", cur.role);
+              if (cur.skills) proxyQs.set("skills", cur.skills.slice(0, 300));
+              const qsStr = proxyQs.toString();
+              const proxyWsUrl = `${absHttp.replace(/^http/i, "ws")}${qsStr ? `?${qsStr}` : ""}`;
               ws = new WebSocket(proxyWsUrl);
             }
 
