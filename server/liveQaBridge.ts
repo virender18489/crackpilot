@@ -38,6 +38,7 @@ import {
   type MatchableKnowledgeEntry,
   matchKnowledgeEntry,
 } from "./knowledgeMatcher.ts";
+import { sanitizePhoneticQuestion } from "./phoneticSanitizer.ts";
 import { buildDeepgramLiveWsUrl, type SttProfileContext } from "./sttConfig.ts";
 
 export interface LiveQaContextProvider {
@@ -312,7 +313,8 @@ export function attachLiveQaWebSocketServer(
       const conversationHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
       const streamGroqAnswer = async (questionText: string, speechEndedAt: number) => {
-        const trimmed = questionText.trim();
+        const activeProfile = contextProvider?.getProfile();
+        const trimmed = sanitizePhoneticQuestion(questionText.trim(), activeProfile);
         if (!trimmed || closed) return;
 
         if (currentGroqAbort) {
@@ -378,7 +380,7 @@ export function attachLiveQaWebSocketServer(
               topP: 0.9,
               frequencyPenalty: 0.45,
               presencePenalty: 0.3,
-              maxTokens: comparisonMode ? 360 : 280,
+              maxTokens: comparisonMode ? 420 : 280,
               messages: [
                 { role: "system", content: systemPrompt },
                 ...conversationHistory.slice(-4),
@@ -415,7 +417,7 @@ export function attachLiveQaWebSocketServer(
                 systemInstruction: systemPrompt,
                 temperature: 0.72,
                 topP: 0.9,
-                maxOutputTokens: comparisonMode ? 360 : 280,
+                maxOutputTokens: comparisonMode ? 420 : 280,
                 thinkingConfig: { thinkingBudget: 0 },
               },
             });
@@ -485,7 +487,11 @@ export function attachLiveQaWebSocketServer(
 
       const finalizeLiveQuestion = () => {
         clearSilenceTimer();
-        const completeQuestion = transcriptAcc.flushAndReset();
+        const rawQuestion = transcriptAcc.flushAndReset();
+        const completeQuestion = sanitizePhoneticQuestion(
+          rawQuestion,
+          contextProvider?.getProfile()
+        );
         if (!completeQuestion) return;
         sendJson(clientWs, {
           type: "transcript",

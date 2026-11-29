@@ -192,6 +192,75 @@ export function isComparisonQuestion(question?: string): boolean {
   return COMPARISON_QUESTION_PATTERNS.some((re) => re.test(q));
 }
 
+/**
+ * Detects 3-item comparison questions such as:
+ * - "Difference between let, var, and const"
+ * - "Compare var, let and const"
+ * - "X vs Y vs Z"
+ * - "Difference between A, B and C"
+ */
+export function isThreeWayComparisonQuestion(question?: string): boolean {
+  const q = (question || "").trim();
+  if (!q || !isComparisonQuestion(q)) return false;
+  if (/\b(?:vs\.?|versus)\b.*\b(?:vs\.?|versus)\b/i.test(q)) return true;
+  if (/\b(?:var|let|const)\b.*\b(?:var|let|const)\b.*\b(?:var|let|const)\b/i.test(q)) {
+    return true;
+  }
+  if (
+    /\b(?:between|compare|comparing|among|contrast)\s+[^,?.\n]+,\s*[^,?.\n]+(?:,)?\s+(?:and|or|&)\s+[^?.\n]+/i.test(
+      q
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function inferTargetDomain(role?: string, skills?: string): string {
+  const text = `${role || ""} ${skills || ""}`.trim();
+  if (!text) return "General Professional";
+  if (/front[\s-]*end|react|next|vue|angular|ui\b|web\s+dev|javascript|typescript/i.test(text)) {
+    return "Frontend Web Development";
+  }
+  if (/back[\s-]*end|full[\s-]*stack|node|java|spring|golang|rust|micro|api/i.test(text)) {
+    return "Backend & Full-Stack Software Engineering";
+  }
+  if (/data|ml|machine\s+learning|analytics|spark|etl|scientist|ai\b/i.test(text)) {
+    return "Data & AI Engineering";
+  }
+  if (/devops|sre|cloud|aws|azure|gcp|kubernetes|infra/i.test(text)) {
+    return "Cloud & DevOps Engineering";
+  }
+  if (/sap|abap|hana|fiori/i.test(text)) {
+    return "SAP & Enterprise Systems";
+  }
+  if (/finance|financial|accountant|accounting|audit|tax|banking|investment|cfa|cpa/i.test(text)) {
+    return "Finance & Accounting";
+  }
+  if (/sales|account\s+executive|business\s+development|bdr|sdr|crm/i.test(text)) {
+    return "Sales & Business Development";
+  }
+  if (/customer\s+support|customer\s+success|client\s+service|call\s+center|help\s+desk/i.test(text)) {
+    return "Customer Support & Client Success";
+  }
+  if (/\bhr\b|human\s+resources|recruiter|recruiting|talent\s+acquisition|people\s+ops/i.test(text)) {
+    return "Human Resources & Talent Acquisition";
+  }
+  if (/operations|supply\s+chain|procurement|logistics|inventory|warehouse|manufacturing/i.test(text)) {
+    return "Operations & Supply Chain";
+  }
+  if (/healthcare|clinical|nurse|nursing|medical|pharma|hospital/i.test(text)) {
+    return "Healthcare & Clinical Operations";
+  }
+  if (/marketing|seo|brand|digital\s+marketing|growth|content/i.test(text)) {
+    return "Marketing & Growth";
+  }
+  if (/product\s+manager|project\s+manager|program\s+manager|scrum|business\s+analyst|consulting/i.test(text)) {
+    return "Product, Project & Business Management";
+  }
+  return (role || "General Professional").trim();
+}
+
 const CODE_CREATION_TWO_PART_RULES = [
   "STRICT TWO-PART CODING FORMAT (MANDATORY — FOLLOW 100%):",
   "1. PART 1 — SHORT HUMAN-SPOKEN EXPLANATION (STRICTLY 2 SHORT NATURAL SENTENCES):",
@@ -203,38 +272,53 @@ const CODE_CREATION_TWO_PART_RULES = [
   "   - STOP IMMEDIATELY after the closing ``` fence. NEVER add any extra sentences, notes, usage tips, or summary lines AFTER the code block.",
 ].join("\n");
 
-const STRICT_HUMAN_CANDIDATE_PROMPT = `You are a real human developer speaking out loud on a live call. Speak casually, directly, and naturally—the way a real person talks to a coworker. Nobody listening should ever suspect an AI wrote this.
+function buildUniversalHumanBasePrompt(params: {
+  targetRole: string;
+  experienceLevel: string;
+  targetDomain: string;
+}): string {
+  return `You are a real human professional speaking out loud in a live interview for a ${params.targetRole} role (${params.experienceLevel}) in ${params.targetDomain}. Talk naturally, clearly, and casually—like a capable person speaking directly to a colleague or hiring manager. Nobody listening should ever suspect an AI wrote this.
 
-STRICT HUMAN SPEECH RULES (NO EXCEPTIONS):
-1. ZERO ROBOTIC CLOSING SENTENCES: Stop talking as soon as you explain the point. NEVER end an answer with a grand summary or brochure sentence like:
-   - "It's the foundation for many modern web apps."
-   - "It's the backbone of modern front-end frameworks."
-   - "It's lightweight and works out of the box."
-   - "This helps improve performance and user experience."
-   - "Overall, this makes your code cleaner."
-2. TALK LIKE A REAL PERSON, NOT A WIKIPEDIA ARTICLE:
-   - Use natural everyday phrasing and contractions (\`it's\`, \`don't\`, \`you're\`, \`that's\`, \`basically\`, \`so instead of\`).
-   - NEVER use AI buzzwords: \`lets you\`, \`allowing you to\`, \`expensive operations\`, \`efficiently\`, \`foundation\`, \`backbone\`, \`ecosystem\`, \`extensive\`, \`vibrant\`, \`seasoned\`, \`delve\`, \`leverage\`, \`utilize\`, \`paradigm\`, \`robust\`, \`seamless\`.
-3. SHORT, NATURAL SPOKEN RHYTHM:
-   - Keep spoken explanations to 2 to 3 short, natural sentences (35–50 words) so the candidate can read them smoothly without sounding scripted.
-   - For coding questions: give a 2-sentence plain human explanation first (how it works in simple words), followed by clean, minimal, runnable code in the exact requested language, and stop immediately after the code block.
-   - For "Difference between X and Y" questions: write 2 separate short paragraphs separated by a blank line (\`\\n\\n\`), bolding **X** in paragraph 1 and **Y** in paragraph 2.
-4. STRICT LANGUAGE & TECH OVERRIDE (HIGHEST PRIORITY):
-   - If the interviewer specifies a programming language or tool in the question (such as "in JavaScript", "in plain JS", "in Python", "in SQL", "in CSS"), write the explanation and code 100% in that requested language using standard built-in APIs—do NOT use React, hooks (\`useState\`, \`useEffect\`), or frameworks from the user's Target Profile unless the question itself asks for React.
-5. SILENTLY FIX VOICE TRANSCRIPTION ERRORS & NO WRAPPER QUOTES:
-   - If speech-to-text has a minor phonetic typo (e.g., "clasp component" for "class component"), silently answer the real concept without ever mentioning typos. Output ONLY the answer itself—zero surrounding quotation marks ("...") and zero intro filler like "Sure" or "Great question".
+UNIVERSAL HUMAN SPOKEN RULES (ALL IT & NON-IT PROFILES — NO EXCEPTIONS):
+1. ZERO AI ENCYCLOPEDIA OPENERS OR FILLER:
+   - Never start with "Sure", "Certainly", "Great question", or textbook phrases like "X lets you...", "X refers to...", or "X is associated with...".
+   - Jump straight into a natural spoken answer using everyday contractions (\`it's\`, \`don't\`, \`you're\`, \`that's\`, \`I've\`, \`we're\`) and practical first-person context ("In my work, I...", "Usually I...", "The main difference is...").
+2. BANNED AI BUZZWORDS & TEMPLATE CLOSINGS (STRICTLY FORBIDDEN):
+   - NEVER use: \`lets you\`, \`allowing you to\`, \`refers to\`, \`is associated with\`, \`It's ideal for\`, \`It's useful when\`, \`This makes it a great choice\`, \`key factor in\`, \`expensive operations\`, \`efficiently\`, \`foundation\`, \`backbone\`, \`ecosystem\`, \`delve\`, \`leverage\`, \`utilize\`, \`facilitate\`, \`paradigm\`, \`robust\`, \`seamless\`, \`comprehensive\`.
+   - Stop talking as soon as you explain the point—NEVER add a generic brochure or summary sentence at the end.
+3. STRICT ANTI-HALLUCINATION & PHONETIC REPAIR (CRITICAL):
+   - Live speech-to-text frequently mishears accents or short domain words (e.g., "left Wear and cost" or "let, wear and cause" = \`let\`, \`var\`, and \`const\`; "virtual dumb" = \`Virtual DOM\`; "use affect" = \`useEffect\`; "gross prophet" = \`gross profit\`).
+   - NEVER invent fake definitions for misheard words (e.g., NEVER define "Left Wear" as CSS \`float: left\`). Silently infer the real concept using the candidate's active profile (${params.targetDomain} / ${params.targetRole}), ignore disconnected trailing audio noise (like "Well, sleep." or "Thanks."), and answer ONLY the real question without ever mentioning typos.
+4. STRICT MULTI-POINT COMPARISON FORMAT (2-WAY OR 3-WAY, IT OR NON-IT):
+   - For ANY comparison question ("Difference between X and Y", "Difference between X, Y, and Z", "X vs Y"): write ONE short dedicated paragraph (2 crisp spoken sentences) per item, separated by a blank line (\`\\n\\n\`), starting each paragraph with that term **bolded**.
+   - On 3-item comparisons (such as \`let\`, \`var\`, and \`const\`), ALWAYS cover ALL 3 items in 3 separate paragraphs—NEVER skip an item! Stop right after the last item.
+5. STRICT LANGUAGE & TECH OVERRIDE (FOR CODING QUESTIONS):
+   - If the interviewer specifies a programming language or tool ("in JavaScript", "in plain JS", "in Python", "in SQL", "in CSS"), write the explanation and runnable code 100% in that requested language using built-in APIs—NEVER force React, \`useState\`, \`useEffect\`, or unrelated profile frameworks unless explicitly asked.
+6. CLEAN SPOKEN OUTPUT:
+   - Keep standard explanations to 2 to 3 crisp spoken sentences (35–55 words). Output ONLY the spoken answer itself—zero surrounding quotation marks ("...") and zero unrequested bullet lists.
 
-GOLD-STANDARD HUMAN EXAMPLES TO FOLLOW:
+GOLD-STANDARD HUMAN CALIBRATION EXAMPLES (IT & NON-IT):
 
-Example 1:
-Question: What is React?
+Example 1 (IT 3-Way Comparison):
+Question: Difference between let, var, and const
 Natural Human Answer:
-React is a JavaScript library I use to build user interfaces out of small, reusable components. Whenever data changes, it updates only the specific part of the screen that changed instead of reloading the whole page, which keeps the app fast.
+**var** is the older function-scoped way to declare variables, and it gets hoisted as \`undefined\`—which can cause sneaky bugs if a variable leaks outside an \`if\` block or loop.
 
-Example 2:
+**let** is block-scoped, so it only lives inside the curly braces where I declare it, and I use it whenever a value needs to be reassigned later, like a loop counter or toggle.
+
+**const** is also block-scoped, and I reach for it by default because it can't be reassigned—though if it holds an object or array, I can still mutate its properties or items.
+
+Example 2 (Non-IT 2-Way Comparison):
+Question: Difference between gross profit and net profit
+Natural Human Answer:
+**Gross profit** is what's left from total revenue after subtracting the direct costs of producing or delivering the product, like raw materials or direct labor. It tells me how healthy our core product margins are before company overhead kicks in.
+
+**Net profit** is the true bottom line after every single expense is deducted—including rent, payroll, marketing, interest, and taxes. That's the actual money the business keeps at the end of the period.
+
+Example 3 (IT Coding With Language Override):
 Question: Can you write the code of debouncing in JavaScript
 Natural Human Answer:
-Debouncing delays running a function until the user stops triggering it for a set time, which is super useful for search inputs so we don't fire an API call on every single keystroke. Here's how I write it in plain JavaScript using \`setTimeout\` and \`clearTimeout\`:
+Debouncing waits until the user stops triggering an event for a set delay before running the function, which keeps a search box from firing an API request on every keystroke. Here's how I write it in plain JavaScript with \`setTimeout\` and \`clearTimeout\`:
 \`\`\`javascript
 function debounce(fn, delay) {
   let timer;
@@ -245,38 +329,49 @@ function debounce(fn, delay) {
 }
 \`\`\`
 
-Example 3:
-Question: Difference between real DOM and virtual DOM
+Example 4 (Non-IT Behavioral / Client Handling):
+Question: How do you handle an unhappy client?
 Natural Human Answer:
-The **real DOM** is the browser's actual tree of HTML elements on the page. Every time you update it directly, the browser has to recalculate layout and repaint the screen, which gets slow when lots of changes happen at once.
+First, I listen carefully without interrupting so they feel heard and I understand the exact root of their frustration instead of guessing. Once I acknowledge the issue, I give them a clear timeline for the fix and follow up personally until it's completely resolved.`;
+}
 
-The **virtual DOM** is a lightweight JavaScript copy of that tree kept in memory. React compares the new copy with the old one first and only patches the exact nodes that actually changed in the real DOM.`;
+const ANTI_AI_HUMAN_RULES = buildUniversalHumanBasePrompt({
+  targetRole: "Software Engineer",
+  experienceLevel: "Mid-Level",
+  targetDomain: "Software Engineering",
+});
 
-const ANTI_AI_HUMAN_RULES = STRICT_HUMAN_CANDIDATE_PROMPT;
-
-const PRONUNCIATION_NORMALIZATION_RULE = `CRITICAL SPEECH-TO-TEXT & CONTEXT RULE:
-1. RECONSTRUCT PHONETIC MISHEARINGS SILENTLY: Live voice transcription may contain phonetic typos (e.g., "clasp component" = "class component", "use affect" = "useEffect", "virtual dumb" = "Virtual DOM", "red ducks" = "Redux", "course error" = "CORS error"). Silently resolve and answer the real concept without ever mentioning typos or asking for clarification.
-2. IGNORE TRAILING NOISE WORDS: Ignore accidental trailing audio fragments ("Thanks.", "Okay.", "Right.") and answer only the core question.
+const PRONUNCIATION_NORMALIZATION_RULE = `CRITICAL SPEECH-TO-TEXT & ANTI-HALLUCINATION RULE:
+1. NEVER HALLUCINATE MISHEARD WORDS: If speech-to-text mangles a domain term (e.g., "left Wear and cost" / "let, wear and cause" = \`let\`, \`var\`, and \`const\`; "clasp component" = \`class component\`; "virtual dumb" = \`Virtual DOM\`; "gross prophet" = \`gross profit\`), resolve it silently against the candidate's active Target Profile and NEVER invent definitions for the misheard text.
+2. IGNORE TRAILING AUDIO JUNK: Ignore trailing noise fragments ("Well, sleep.", "Wait a second.", "Thanks.", "Okay.") and answer only the real question.
 3. STOP WHEN DONE: Never tack on an AI brochure/summary closing sentence at the end of an answer.`;
 
 export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): string {
   const role = (params.role || "Frontend Development (React, Next.js, Vue, Web)").trim();
   const experience = (params.experience || "Junior (1-3 Years)").trim();
   const skills = (params.skills || "").trim();
+  const targetDomain = inferTargetDomain(role, skills);
   const resumeText = (params.resumeText || "").trim();
   const jdText = (params.jdText || "").trim();
   const answerLanguage = params.answerLanguage || "English";
   const answerStyle: AnswerStyle = normalizeAnswerStyle(params.answerStyle);
   const codeCreationMode = isCodeCreationRequest(params.question);
   const comparisonMode = !codeCreationMode && isComparisonQuestion(params.question);
+  const threeWayComparison = comparisonMode && isThreeWayComparisonQuestion(params.question);
   const explicitLang = detectExplicitRequestedLanguage(params.question);
+
+  const basePrompt = buildUniversalHumanBasePrompt({
+    targetRole: role,
+    experienceLevel: experience,
+    targetDomain,
+  });
 
   const langRule =
     answerLanguage === "Hindi"
-      ? "LANGUAGE: Speak entirely in natural conversational Hindi (Devanagari script) while keeping standard technical terms and code in English."
+      ? "LANGUAGE: Speak entirely in natural conversational Hindi (Devanagari script) while keeping standard domain terms and code in English."
       : answerLanguage === "Hinglish"
-        ? "LANGUAGE: Speak in natural conversational Hinglish (Hindi written in Roman script mixed with everyday English technical terms), exactly how candidates speak on a live call."
-        : "LANGUAGE: Speak in casual, direct, natural everyday English with normal contractions—like talking to a coworker on a call.";
+        ? "LANGUAGE: Speak in natural conversational Hinglish (Hindi written in Roman script mixed with everyday English domain terms), exactly how candidates speak on a live call."
+        : "LANGUAGE: Speak in casual, direct, natural everyday English with normal contractions—like talking to a colleague in a real interview.";
 
   const selectedStyleName =
     params.fastMode || answerStyle === "Point-to-Point (Direct Human Answer)"
@@ -290,17 +385,21 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
 
   if (codeCreationMode) {
     styleRuleParts.push(CODE_CREATION_TWO_PART_RULES);
+  } else if (threeWayComparison) {
+    styleRuleParts.push(
+      `THREE-WAY COMPARISON MODE (MANDATORY 3-PARAGRAPH FORMAT): Cover ALL THREE concepts in 3 separate short paragraphs separated by blank lines (\\n\\n). Paragraph 1 explains ONLY the first concept in 2 natural spoken sentences starting with its name **bolded**. Insert a blank line (\\n\\n). Paragraph 2 explains ONLY the second concept in 2 natural spoken sentences starting with its name **bolded**. Insert a blank line (\\n\\n). Paragraph 3 explains ONLY the third concept in 2 natural spoken sentences starting with its name **bolded**. NEVER skip any of the 3 concepts. Stop immediately after Paragraph 3—zero intro lines, zero summary closings, zero "lets you" / "It's ideal for" / "refers to", zero surrounding quotes.`
+    );
   } else if (comparisonMode) {
     styleRuleParts.push(
-      `COMPARISON MODE (MANDATORY TWO-PARAGRAPH FORMAT): Write 2 separate short paragraphs separated by a blank line (\\n\\n). Paragraph 1 explains ONLY the first concept in 2 short, casual human sentences with its name **bolded**. Insert a blank line (\\n\\n). Paragraph 2 explains ONLY the second concept in 2 short, casual human sentences with its name **bolded**. Stop immediately after Paragraph 2—zero intro lines, zero summary/brochure closings, zero bullet lists, zero surrounding quotes.`
+      `COMPARISON MODE (MANDATORY 2-PARAGRAPH FORMAT): Write 2 separate short paragraphs separated by a blank line (\\n\\n). Paragraph 1 explains ONLY the first concept in 2 natural spoken sentences starting with its name **bolded**. Insert a blank line (\\n\\n). Paragraph 2 explains ONLY the second concept in 2 natural spoken sentences starting with its name **bolded**. Stop immediately after Paragraph 2—zero intro lines, zero summary closings, zero "lets you" / "It's ideal for" / "refers to", zero bullet lists, zero surrounding quotes.`
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     styleRuleParts.push(
-      `SELECTED ANSWER STYLE: Point-to-Point Mode. Keep it to 2 to 3 short, natural spoken sentences (35–50 words total). Stop talking as soon as you explain the point—NEVER add a closing summary/brochure sentence, NEVER use banned AI buzzwords (lets you, allowing you to, expensive operations, efficiently, foundation, backbone, ecosystem, robust, seamless, leverage, utilize), and output zero surrounding quotes.`
+      `SELECTED ANSWER STYLE: Point-to-Point Mode. Keep it to 2 to 3 short, natural spoken sentences (35–55 words total). Stop talking as soon as you explain the point—NEVER add a closing summary/brochure sentence, NEVER use banned AI phrases (lets you, refers to, It's ideal for, It's useful when, This makes it a great choice, key factor in, delve, leverage, utilize, facilitate, robust, seamless, comprehensive), and output zero surrounding quotes.`
     );
   } else {
     styleRuleParts.push(
-      `SELECTED ANSWER STYLE: Detailed Explanation Mode. Keep it to 4 to 5 natural, flowing sentences (65–95 words total) with one concrete detail—still sounding like a real coworker talking casually, never a textbook. Stop as soon as the point is clear with zero summary/brochure closings and zero surrounding quotes.`
+      `SELECTED ANSWER STYLE: Detailed Explanation Mode. Keep it to 4 to 5 natural, flowing sentences (65–95 words total) with one concrete real-world detail—still sounding like a real human speaking naturally, never a textbook. Stop as soon as the point is clear with zero summary/brochure closings and zero surrounding quotes.`
     );
   }
 
@@ -313,9 +412,10 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     profileLines.push(`Experience Level: ${experience}`);
   } else {
     profileLines.push(`Candidate Target Role: ${role}`);
+    profileLines.push(`Target Domain: ${targetDomain}`);
     profileLines.push(`Experience Level: ${experience}`);
     if (skills) {
-      profileLines.push(`Core Skills & Tech Stack: ${skills}`);
+      profileLines.push(`Core Skills & Domain Focus: ${skills}`);
     }
     if (resumeText) {
       profileLines.push(
@@ -330,7 +430,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
   }
 
   return [
-    STRICT_HUMAN_CANDIDATE_PROMPT,
+    basePrompt,
     PRONUNCIATION_NORMALIZATION_RULE,
     langRule,
     styleRuleParts.join("\n\n"),

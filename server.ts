@@ -21,6 +21,7 @@ import {
   generateContentStreamResilient,
   isCodeCreationRequest,
   isComparisonQuestion,
+  isThreeWayComparisonQuestion,
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
@@ -1801,7 +1802,10 @@ async function startServer() {
       question?: string;
     };
     if (bodyObj.broadcastOnly && bodyObj.question?.trim()) {
-      const cleanedBroadcast = sanitizePhoneticQuestion(bodyObj.question.trim());
+      const cleanedBroadcast = sanitizePhoneticQuestion(
+        bodyObj.question.trim(),
+        activeProfile
+      );
       const broadcastGate = shouldBackendIgnoreTranscript(
         cleanedBroadcast,
         activeProfile
@@ -1864,17 +1868,24 @@ async function startServer() {
       return;
     }
 
-    const cleanQuestion = sanitizePhoneticQuestion(question.trim());
-
-    // Fast Second-Layer Question & Intent Gate:
-    // Silently ignore casual room chatter, non-questions, and incomplete fragments
-    // BEFORE deducting any prompt credit or invoking any LLM.
-    const backendGate = shouldBackendIgnoreTranscript(cleanQuestion, {
+    const effectiveProfileCtx = {
       role: role || activeProfile.role,
       skills: skills ?? activeProfile.skills,
       resumeText: resumeText ?? activeProfile.resumeText,
       jdText: jdText ?? activeProfile.jdText,
-    });
+    };
+    const cleanQuestion = sanitizePhoneticQuestion(
+      question.trim(),
+      effectiveProfileCtx
+    );
+
+    // Fast Second-Layer Question & Intent Gate:
+    // Silently ignore casual room chatter, non-questions, and incomplete fragments
+    // BEFORE deducting any prompt credit or invoking any LLM.
+    const backendGate = shouldBackendIgnoreTranscript(
+      cleanQuestion,
+      effectiveProfileCtx
+    );
     if (backendGate.ignored) {
       res.status(200).json({
         ok: true,
@@ -1996,10 +2007,16 @@ async function startServer() {
         : "";
 
     const isComparisonReq = !isDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
+    const isThreeWayComparisonReq =
+      isComparisonReq && isThreeWayComparisonQuestion(cleanQuestion);
     const explicitLang = !isDsaFollowUp ? detectExplicitRequestedLanguage(cleanQuestion) : null;
     const langConstraintHint = explicitLang
       ? ` ${explicitLang.directive} Use \`\`\`${explicitLang.fenceTag} for the code block.`
       : "";
+
+    const comparisonFormatInstruction = isThreeWayComparisonReq
+      ? `Output EXACTLY three separate short paragraphs separated by blank lines (two newlines)—one per concept, NEVER skipping any of the three. Paragraph 1 covers ONLY the first concept starting with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept starting with its name **bolded**. Insert a blank line. Paragraph 3 covers ONLY the third concept starting with its name **bolded**. Stop immediately after Paragraph 3—zero intro, zero "lets you" / "It's ideal for" / "refers to", zero summary closing.`
+      : `Output EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept starting with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept starting with its name **bolded**. Stop immediately after Paragraph 2—zero intro, zero "lets you" / "It's ideal for" / "refers to", zero summary closing.`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -2011,8 +2028,8 @@ async function startServer() {
           : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
         : isComparisonReq
           ? recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Stop immediately after Paragraph 2—zero intro or summary closing.`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Stop immediately after Paragraph 2—zero intro or summary closing.`
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
           : recentContext
             ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`
             : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`;
@@ -2037,7 +2054,7 @@ async function startServer() {
           topP: 0.9,
           frequencyPenalty: 0.45,
           presencePenalty: 0.3,
-          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 360 : 280,
+          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
           },
@@ -2165,7 +2182,7 @@ async function startServer() {
           systemInstruction: systemPrompt,
           temperature: 0.72,
           topP: 0.9,
-          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 360 : 280,
+          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
           thinkingConfig: { thinkingBudget: 0 },
         },
       });

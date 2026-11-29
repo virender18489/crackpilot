@@ -50,6 +50,7 @@ import {
   isDesktopApp,
   setApiBaseUrl,
 } from "../lib/api";
+import { sanitizePhoneticQuestion } from "../lib/phoneticCleaner";
 import {
   clearActiveProblemContextClient,
   clearOverlayAuthStorage,
@@ -1197,7 +1198,10 @@ export function SoftwareOverlay({
       allowWhenPaused = false,
       existingCardId?: string | null
     ) => {
-      const cleaned = questionText.trim();
+      const cleaned = sanitizePhoneticQuestion(
+        questionText.trim(),
+        profileRef.current
+      );
       if (!cleaned) return;
       if (quotaBlockedReasonRef.current) {
         return;
@@ -1615,9 +1619,13 @@ export function SoftwareOverlay({
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
-    const candidateText = (accPreview || fallbackPreview)
+    const rawCandidateText = (accPreview || fallbackPreview)
       .replace(/\s+/g, " ")
       .trim();
+    const candidateText = sanitizePhoneticQuestion(
+      rawCandidateText,
+      profileRef.current
+    );
 
     const gate = evaluateQuestionGate(candidateText, {
       profile: profileRef.current,

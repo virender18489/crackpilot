@@ -8,6 +8,9 @@ export interface SttProfileContext {
 }
 
 export const TECH_KEYTERMS = [
+  "var",
+  "let",
+  "const",
   "async",
   "defer",
   "asynchronous",
@@ -33,10 +36,12 @@ export const TECH_KEYTERMS = [
   "hoisting",
   "Promise",
   "CORS",
+  "API",
   "REST API",
   "GraphQL",
   "Node.js",
   "SQL",
+  "NoSQL",
   "JOIN",
   "indexing",
   "Microservices",
@@ -46,11 +51,18 @@ export const TECH_KEYTERMS = [
 
 const ROLE_VOCAB_GROUPS: ReadonlyArray<{
   match: RegExp;
+  isNonIt?: boolean;
   terms: readonly string[];
 }> = [
   {
     match: /front[\s-]*end|react|next|vue|angular|ui|web|javascript|typescript/i,
     terms: [
+      "var",
+      "let",
+      "const",
+      "JavaScript",
+      "TypeScript",
+      "React",
       "async",
       "defer",
       "asynchronous",
@@ -88,10 +100,15 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
   {
     match: /back[\s-]*end|full[\s-]*stack|node|java|spring|python|django|fastapi|go|api|micro/i,
     terms: [
+      "var",
+      "let",
+      "const",
+      "API",
       "REST API",
       "GraphQL",
       "WebSocket",
       "SQL",
+      "NoSQL",
       "JOIN",
       "indexing",
       "PostgreSQL",
@@ -121,6 +138,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
       "Pandas",
       "NumPy",
       "SQL",
+      "NoSQL",
       "JOIN",
       "indexing",
       "ETL",
@@ -158,7 +176,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    match: /sap|abap|hana|fiori|erp|basis/i,
+    match: /sap|abap|hana|fiori|basis/i,
     terms: [
       "ABAP",
       "IDoc",
@@ -172,6 +190,177 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
       "RFC",
       "BADI",
       "SAPUI5",
+    ],
+  },
+  // Non-IT Domain Vocab Groups
+  {
+    match: /finance|financial|accountant|accounting|audit|tax|banking|investment|cfa|cpa|bookkeep|treasury|fp&a|business\s+analyst/i,
+    isNonIt: true,
+    terms: [
+      "EBITDA",
+      "gross profit",
+      "net profit",
+      "operating margin",
+      "P&L",
+      "balance sheet",
+      "cash flow",
+      "KYC",
+      "AML",
+      "ledger",
+      "reconciliation",
+      "accrual",
+      "ROI",
+      "COGS",
+      "amortization",
+      "depreciation",
+      "working capital",
+      "accounts payable",
+      "accounts receivable",
+      "GAAP",
+      "IFRS",
+      "audit",
+      "variance analysis",
+      "compliance",
+    ],
+  },
+  {
+    match: /sales|account\s+executive|business\s+development|bdr|sdr|crm|revenue|inside\s+sales|enterprise\s+sales/i,
+    isNonIt: true,
+    terms: [
+      "CRM",
+      "Salesforce",
+      "HubSpot",
+      "SaaS",
+      "ARR",
+      "MRR",
+      "CAC",
+      "LTV",
+      "churn",
+      "cold calling",
+      "pipeline",
+      "quota",
+      "B2B",
+      "B2C",
+      "discovery call",
+      "upselling",
+      "cross-selling",
+      "objection handling",
+      "MEDDIC",
+      "conversion rate",
+      "renewal",
+      "lead qualification",
+    ],
+  },
+  {
+    match: /customer\s+support|customer\s+success|client\s+service|call\s+center|help\s+desk|account\s+manager|service\s+desk/i,
+    isNonIt: true,
+    terms: [
+      "SLA",
+      "CSAT",
+      "NPS",
+      "escalation",
+      "retention",
+      "onboarding",
+      "renewal",
+      "churn",
+      "CRM",
+      "Zendesk",
+      "Freshdesk",
+      "ticket triage",
+      "first response time",
+      "root cause",
+      "de-escalation",
+      "customer advocacy",
+      "QBR",
+    ],
+  },
+  {
+    match: /\bhr\b|human\s+resources|recruiter|recruiting|talent\s+acquisition|people\s+ops|hrbp|payroll/i,
+    isNonIt: true,
+    terms: [
+      "KPI",
+      "OKR",
+      "ATS",
+      "onboarding",
+      "attrition",
+      "retention",
+      "compensation",
+      "benefits",
+      "DEI",
+      "PIP",
+      "employee relations",
+      "performance review",
+      "talent pipeline",
+      "employer branding",
+      "compliance",
+      "succession planning",
+    ],
+  },
+  {
+    match: /operations|supply\s+chain|procurement|logistics|inventory|warehouse|manufacturing|project\s+manager|program\s+manager|product\s+manager|\berp\b/i,
+    isNonIt: true,
+    terms: [
+      "supply chain",
+      "procurement",
+      "inventory",
+      "logistics",
+      "ERP",
+      "KPI",
+      "OKR",
+      "SLA",
+      "SOP",
+      "SKU",
+      "Six Sigma",
+      "Lean",
+      "Kanban",
+      "Agile",
+      "Scrum",
+      "forecasting",
+      "lead time",
+      "vendor management",
+      "bottleneck",
+      "roadmap",
+      "stakeholder",
+    ],
+  },
+  {
+    match: /healthcare|clinical|nurse|nursing|medical|pharma|hospital|patient/i,
+    isNonIt: true,
+    terms: [
+      "HIPAA",
+      "EHR",
+      "EMR",
+      "FDA",
+      "clinical trial",
+      "triage",
+      "ICD-10",
+      "patient care",
+      "compliance",
+      "pharmacovigilance",
+      "protocol",
+      "care coordination",
+    ],
+  },
+  {
+    match: /marketing|seo|brand|digital\s+marketing|growth|content|demand\s+gen|performance\s+marketing/i,
+    isNonIt: true,
+    terms: [
+      "SEO",
+      "SEM",
+      "CTR",
+      "CPC",
+      "CPM",
+      "ROAS",
+      "ROI",
+      "CAC",
+      "LTV",
+      "conversion rate",
+      "attribution",
+      "funnel",
+      "A/B testing",
+      "brand positioning",
+      "CRM",
+      "retention",
     ],
   },
 ];
@@ -329,26 +518,36 @@ export function extractDynamicTechKeyterms(
     }
   }
 
-  // 4. Role-matched interview core terms (async, defer, closure, hoisting, Virtual DOM, useEffect, SQL, JOIN, etc.)
+  // 4. Role-matched interview core terms (IT & Non-IT domain-aware)
   const combinedRoleText = `${profile?.role || ""} ${profile?.skills || ""}`.trim();
   let matchedAnyGroup = false;
+  let matchedItGroup = false;
+  let matchedNonItGroup = false;
   for (const group of ROLE_VOCAB_GROUPS) {
     if (combinedRoleText && group.match.test(combinedRoleText)) {
       matchedAnyGroup = true;
+      if (group.isNonIt) {
+        matchedNonItGroup = true;
+      } else {
+        matchedItGroup = true;
+      }
       for (const term of group.terms) {
         pushTerm(term);
       }
     }
   }
 
-  // 5. Universal core technical interview baseline (always ensures async/defer/DOM/SQL/etc. are boosted)
-  for (const term of TECH_KEYTERMS) {
-    pushTerm(term);
-  }
-
-  if (!matchedAnyGroup) {
-    for (const term of ROLE_VOCAB_GROUPS[0].terms) {
+  // 5. Append IT baseline keyterms ONLY when the profile is IT or unmatched (never flood Non-IT profiles with React/Docker)
+  const isPureNonItProfile = matchedNonItGroup && !matchedItGroup;
+  if (!isPureNonItProfile) {
+    for (const term of TECH_KEYTERMS) {
       pushTerm(term);
+    }
+
+    if (!matchedAnyGroup) {
+      for (const term of ROLE_VOCAB_GROUPS[0].terms) {
+        pushTerm(term);
+      }
     }
   }
 
@@ -360,7 +559,7 @@ export function buildDynamicWhisperPrompt(profile?: SttProfileContext): string {
   const roleLabel = profile?.role?.trim()
     ? ` for ${profile.role.trim()}`
     : "";
-  return `Technical software engineering interview${roleLabel} in English. Vocabulary: ${terms.join(", ")}.`;
+  return `Live job interview${roleLabel} in English. Key vocabulary: ${terms.join(", ")}.`;
 }
 
 export const GROQ_WHISPER_TECH_PROMPT = buildDynamicWhisperPrompt();
@@ -495,7 +694,7 @@ export async function transcribeWithDeepgramEnglish(
         dgJson.results?.channels?.[0]?.alternatives?.[0]?.transcript || ""
       ).trim();
       return {
-        text: sanitizePhoneticQuestion(rawText),
+        text: sanitizePhoneticQuestion(rawText, profile),
         language: attempt.lang,
       };
     }
@@ -554,5 +753,5 @@ export async function transcribeWithGroqWhisperEnglish(
   }
 
   const groqJson = (await groqRes.json()) as { text?: string };
-  return sanitizePhoneticQuestion(groqJson.text || "");
+  return sanitizePhoneticQuestion(groqJson.text || "", profile);
 }
