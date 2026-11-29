@@ -12,6 +12,7 @@ import type {
   SessionTokenState,
   TargetProfile,
   UserAccount,
+  UserReferralSummary,
 } from "../types";
 import {
   normalizeAnswerStyle,
@@ -41,7 +42,61 @@ const STORAGE_KEYS = {
   pendingCheckout: "crackpilot_pending_checkout_v1",
   sessions: "crackpilot_session_history_v1",
   invoices: "crackpilot_billing_invoices_v1",
+  deviceId: "crackpilot_device_fingerprint_v1",
 } as const;
+
+// Strictly in-memory session tokens (never persisted in localStorage)
+let inMemoryAgentToken: string | null = null;
+let inMemoryPortalToken: string | null = null;
+let inMemoryPortalRole: "employee" | "admin" | null = null;
+
+export function getAgentBearerToken(): string | null {
+  return inMemoryAgentToken;
+}
+
+export function setAgentBearerToken(token: string | null): void {
+  inMemoryAgentToken = token ? token.trim() : null;
+}
+
+export function getPortalBearerToken(): string | null {
+  return inMemoryPortalToken;
+}
+
+export function getPortalSessionRole(): "employee" | "admin" | null {
+  return inMemoryPortalRole;
+}
+
+export function setPortalSessionAuth(
+  token: string | null,
+  role: "employee" | "admin" | null
+): void {
+  inMemoryPortalToken = token ? token.trim() : null;
+  inMemoryPortalRole = token ? role : null;
+}
+
+export function getOrCreateClientDeviceId(): string {
+  if (typeof window === "undefined") return "server-device";
+  try {
+    const existing = window.localStorage.getItem(STORAGE_KEYS.deviceId);
+    if (existing && existing.trim().length >= 8) return existing.trim();
+    const generated = `DEV-${randomHex(8)}-${randomHex(8)}`;
+    window.localStorage.setItem(STORAGE_KEYS.deviceId, generated);
+    return generated;
+  } catch {
+    return `DEV-${randomHex(8)}-${randomHex(8)}`;
+  }
+}
+
+export function isSessionTokenValid48h(tok: SessionTokenState | null | undefined): boolean {
+  if (!tok || !tok.token || !tok.token.trim()) return false;
+  const expMs = tok.expiresAt
+    ? Date.parse(tok.expiresAt)
+    : Date.parse(tok.createdAt) + 48 * 60 * 60 * 1000;
+  if (Number.isFinite(expMs) && Date.now() >= expMs) {
+    return false;
+  }
+  return true;
+}
 
 const SYNC_CHANNEL_NAME = "crackpilot_live_sync_v1";
 
@@ -306,9 +361,17 @@ export async function hydrateWorkspaceState(
   profile: TargetProfile;
 }> {
   const skipAuthToken = Boolean(options?.skipAuthToken);
-  const savedLocalToken = skipAuthToken
+  const rawSavedLocalToken = skipAuthToken
     ? null
     : readStorage<SessionTokenState>(STORAGE_KEYS.token);
+  const savedLocalToken =
+    rawSavedLocalToken && isSessionTokenValid48h(rawSavedLocalToken)
+      ? rawSavedLocalToken
+      : null;
+  if (rawSavedLocalToken && !savedLocalToken) {
+    writeStorage(STORAGE_KEYS.token, null);
+  }
+
   const res = await tryApiJson<{
     user?: UserAccount | null;
     token?: SessionTokenState | null;
@@ -317,9 +380,11 @@ export async function hydrateWorkspaceState(
 
   if (res.reachable && res.ok) {
     const user = res.data.user ?? readStorage<UserAccount>(STORAGE_KEYS.user);
-    const rawToken = skipAuthToken
-      ? null
-      : res.data.token ?? savedLocalToken ?? null;
+    const serverToken =
+      res.data.token && isSessionTokenValid48h(res.data.token)
+        ? res.data.token
+        : null;
+    const rawToken = skipAuthToken ? null : serverToken ?? savedLocalToken ?? null;
     // Never auto-authenticate the software overlay from stale storage/boot snapshots
     const token = rawToken
       ? { ...rawToken, authenticated: false, sessionActive: false }
@@ -352,6 +417,7 @@ export async function hydrateWorkspaceState(
 export async function loginAccount(params: {
   email: string;
   name?: string;
+  password?: string;
 }): Promise<UserAccount> {
   const cleanEmail = params.email.trim();
   const cleanName = (params.name?.trim() || cleanEmail.split("@")[0] || "Candidate").trim();
@@ -360,12 +426,17 @@ export async function loginAccount(params: {
   const res = await tryApiJson<{
     ok?: boolean;
     user?: UserAccount;
+    agentToken?: string;
     token?: SessionTokenState | null;
     error?: string;
   }>("/api/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: cleanEmail, name: params.name?.trim() }),
+    body: JSON.stringify({
+      email: cleanEmail,
+      name: params.name?.trim(),
+      password: params.password,
+    }),
   });
 
   if (res.reachable) {
@@ -374,8 +445,13 @@ export async function loginAccount(params: {
       console.error("[Crackpilot Auth] /api/auth/login rejected:", res.status, msg);
       throw new Error(msg);
     }
+    if (res.data.agentToken) {
+      setAgentBearerToken(res.data.agentToken);
+    } else {
+      setAgentBearerToken(null);
+    }
     writeStorage(STORAGE_KEYS.user, res.data.user);
-    if (res.data.token) {
+    if (res.data.token && isSessionTokenValid48h(res.data.token)) {
       writeStorage(STORAGE_KEYS.token, res.data.token);
       broadcastLocalSync({ type: "token_generated", token: res.data.token });
     }
@@ -387,6 +463,7 @@ export async function loginAccount(params: {
     id: `usr-${randomHex(8).toLowerCase()}`,
     name: formattedName,
     email: cleanEmail,
+    role: "user",
   };
   writeStorage(STORAGE_KEYS.user, localUser);
   console.info("[Crackpilot Auth] Created local session for:", cleanEmail);
@@ -394,7 +471,12 @@ export async function loginAccount(params: {
 }
 
 export async function logoutAccount(): Promise<void> {
-  await tryApiJson("/api/auth/logout", { method: "POST" });
+  const agentToken = getAgentBearerToken();
+  await tryApiJson("/api/auth/logout", {
+    method: "POST",
+    headers: agentToken ? { Authorization: `Bearer ${agentToken}` } : undefined,
+  });
+  setAgentBearerToken(null);
   writeStorage(STORAGE_KEYS.user, null);
 }
 
@@ -451,7 +533,10 @@ export async function verifySessionToken(submittedToken: string): Promise<{
   }>("/api/token/verify", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: submitted }),
+    body: JSON.stringify({
+      token: submitted,
+      deviceId: getOrCreateClientDeviceId(),
+    }),
   });
 
   if (res.reachable) {
@@ -1242,6 +1327,9 @@ export interface CreateRazorpayOrderResponse {
   orderId: string;
   mode: "live" | "test";
   amount: number;
+  baseAmount?: number;
+  discountAmount?: number;
+  couponCode?: string | null;
   amountSubunits: number;
   currency: "INR" | "USD";
   planLabel: string;
@@ -1256,8 +1344,28 @@ export interface VerifyRazorpayPaymentResponse {
   verified?: boolean;
   token?: SessionTokenState;
   quota?: AccountQuotaSnapshot;
+  pendingCredits?: {
+    minutes: number;
+    captures: number;
+    planType: string;
+    paymentStatus: string;
+  } | null;
   invoice?: BillingInvoiceRecord;
   invoices?: BillingInvoiceRecord[];
+  error?: string;
+}
+
+export interface CouponValidationResponse {
+  ok: boolean;
+  valid: boolean;
+  kind?: "agent_coupon" | "friend_referral" | "friend_reward";
+  code?: string;
+  discountPercent?: number;
+  commissionPercent?: number;
+  baseAmount?: number;
+  discountAmount?: number;
+  payableAmount?: number;
+  label?: string;
   error?: string;
 }
 
@@ -1293,11 +1401,53 @@ export async function loadBillingInvoices(): Promise<{
   };
 }
 
+export async function loadUserReferralSummary(
+  email?: string
+): Promise<UserReferralSummary> {
+  const query = email ? `?email=${encodeURIComponent(email)}` : "";
+  const res = await tryApiJson<{ ok?: boolean; summary?: UserReferralSummary }>(
+    `/api/user/referrals${query}`,
+    { cache: "no-store" }
+  );
+  if (res.reachable && res.ok && res.data.summary) {
+    return res.data.summary;
+  }
+  const clean = (email || "USER").split("@")[0].replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 4).padEnd(4, "X");
+  return {
+    referralCode: `REF-${clean}6832`,
+    referredCount: 0,
+    availableCoupons: 0,
+    rewardCoupons: [],
+  };
+}
+
+export async function validateCheckoutCoupon(params: {
+  code: string;
+  stepIndex: number;
+  currency: "INR" | "USD";
+  email?: string;
+}): Promise<CouponValidationResponse> {
+  const res = await tryApiJson<CouponValidationResponse>("/api/coupons/validate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.reachable) {
+    return {
+      ok: false,
+      valid: false,
+      error: "Could not reach coupon validation server.",
+    };
+  }
+  return res.data;
+}
+
 export async function createRazorpayOrder(params: {
   stepIndex: number;
   currency: "INR" | "USD";
   token?: string;
   email?: string;
+  couponCode?: string;
 }): Promise<CreateRazorpayOrderResponse> {
   const res = await tryApiJson<CreateRazorpayOrderResponse>(
     "/api/razorpay/create-order",
@@ -1336,11 +1486,14 @@ export async function verifyRazorpayPayment(params: {
   if (!res.reachable) {
     throw new Error("Could not reach payment verification server.");
   }
-  if (!res.ok || !res.data.ok || !res.data.token) {
+  if (!res.ok || !res.data.ok) {
     throw new Error(res.data.error || "Payment verification failed.");
   }
 
-  writeStorage(STORAGE_KEYS.token, res.data.token);
+  if (res.data.token) {
+    writeStorage(STORAGE_KEYS.token, res.data.token);
+    broadcastLocalSync({ type: "quota_updated", token: res.data.token });
+  }
   if (Array.isArray(res.data.invoices)) {
     writeStorage(STORAGE_KEYS.invoices, res.data.invoices);
   } else if (res.data.invoice) {
@@ -1351,7 +1504,6 @@ export async function verifyRazorpayPayment(params: {
     writeStorage(STORAGE_KEYS.invoices, merged);
   }
   savePendingCheckoutPlan(null);
-  broadcastLocalSync({ type: "quota_updated", token: res.data.token });
   return res.data;
 }
 

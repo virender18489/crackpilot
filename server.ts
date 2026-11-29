@@ -97,6 +97,50 @@ import {
   verifyAdminCredentials,
   verifyAdminSessionToken,
 } from "./server/adminStore.ts";
+import {
+  authenticateAgentCredentials,
+  authenticateDemoKey,
+  buildDemoQuotaSnapshot,
+  consumeDemoCapture,
+  consumeDemoQuestion,
+  createAgentAccount,
+  createMissingSaleReport,
+  createSupportTicket,
+  findAgentByEmail,
+  findAgentDemoKey,
+  generateAgentCoupon,
+  generateAgentDemoKey,
+  getAgentConsolePayload,
+  getOrCreateUserReferralProfile,
+  listAllAgentsForAdmin,
+  listSupportTicketsForUser,
+  redeemCouponOnPayment,
+  revokeAgentSessionToken,
+  updateAgentPassword,
+  updateAgentStatus,
+  updateCouponPayoutStatus,
+  validateCouponForCheckout,
+  verifyAgentSessionToken,
+} from "./server/agentStore.ts";
+import {
+  adminResetEmployeePassword,
+  adminUpdateEmployeeStatus,
+  assignReferralToEmployee,
+  changeEmployeePassword,
+  createPortalEmployee,
+  getAdminPortalDashboard,
+  getEmployeePortalDashboard,
+  issuePortalAdminSession,
+  loginPortalEmployee,
+  processRepeatRechargeRenewal,
+  processWithdrawalDecision,
+  registerEligibleCrackpilotCustomer,
+  requestEmployeeWithdrawal,
+  revokePortalSession,
+  updateEmployeeBankDetails,
+  verifyPortalSession,
+} from "./server/referralPortalStore.ts";
+import { getPlanPricing } from "./src/utils/pricing.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -122,6 +166,7 @@ interface StoredProfile {
 interface StoredToken {
   token: string;
   createdAt: string;
+  expiresAt?: string | null;
   authenticated: boolean;
   sessionActive: boolean;
 }
@@ -130,11 +175,17 @@ interface StoredUser {
   id: string;
   name: string;
   email: string;
+  role?: "user" | "admin" | "agent" | "employee";
 }
 
 let currentUser: StoredUser | null = null;
 
+// Strictly null until user explicitly clicks "Generate 48h Token"
 let activeToken: StoredToken | null = null;
+const userPendingCredits = new Map<
+  string,
+  { minutes: number; captures: number; planType: PlanType; paymentStatus: PaymentStatus }
+>();
 
 let activeProblemContext: ActiveProblemContext | null = null;
 
@@ -478,14 +529,77 @@ async function startServer() {
     res.json(getLiveQaServerStatus());
   });
 
+  const extractBearerToken = (req: express.Request): string => {
+    const authHeader = String(req.headers.authorization || "");
+    if (authHeader.toLowerCase().startsWith("bearer ")) {
+      return authHeader.slice(7).trim();
+    }
+    return "";
+  };
+
+  const getClientIp = (req: express.Request): string => {
+    const fwd = String(req.headers["x-forwarded-for"] || "").split(",")[0]?.trim();
+    return fwd || req.socket.remoteAddress || "127.0.0.1";
+  };
+
+  const isTokenExpired48h = (tok: StoredToken | null): boolean => {
+    if (!tok) return true;
+    const expMs = tok.expiresAt
+      ? Date.parse(tok.expiresAt)
+      : Date.parse(tok.createdAt) + 48 * 60 * 60 * 1000;
+    return Number.isFinite(expMs) && Date.now() >= expMs;
+  };
+
   // Auth routes
   app.get("/api/auth/me", (_req, res) => {
-    res.json({ user: currentUser, token: activeToken, profile: activeProfile });
+    if (activeToken && isTokenExpired48h(activeToken)) {
+      activeToken = null;
+    }
+    const emailKey = (currentUser?.email || "").trim().toLowerCase();
+    const pendingCredits = emailKey ? userPendingCredits.get(emailKey) ?? null : null;
+    const acc = activeToken ? findAccountByToken(activeToken.token) : null;
+    res.json({
+      user: currentUser,
+      token: activeToken
+        ? { ...activeToken, quota: acc ? buildQuotaSnapshot(acc) : undefined }
+        : null,
+      pendingCredits,
+      profile: activeProfile,
+    });
   });
 
   app.post("/api/auth/login", (req, res) => {
-    const { email, name } = req.body as { email?: string; name?: string };
+    const { email, name, password } = req.body as {
+      email?: string;
+      name?: string;
+      password?: string;
+    };
     const cleanEmail = (email || "candidate@crackpilot.app").trim();
+
+    // Check if this email belongs to an Agent Partner account
+    const existingAgent = findAgentByEmail(cleanEmail);
+    if (existingAgent) {
+      const auth = authenticateAgentCredentials(cleanEmail, password || "");
+      if (!auth.ok) {
+        res.status(auth.status).json({ ok: false, error: auth.error });
+        return;
+      }
+      currentUser = {
+        id: auth.agent.id,
+        name: auth.agent.name,
+        email: auth.agent.email,
+        role: "agent",
+      };
+      // Never auto-generate a CP auth token on login
+      res.json({
+        ok: true,
+        user: currentUser,
+        agentToken: auth.agentToken,
+        token: null,
+      });
+      return;
+    }
+
     const managed = findAccountByEmail(cleanEmail);
     const cleanName = (
       name ||
@@ -497,31 +611,45 @@ async function startServer() {
       id: managed?.id || "usr-" + crypto.randomBytes(4).toString("hex"),
       name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
       email: cleanEmail,
+      role: "user",
     };
 
-    let linkedTokenPayload: (StoredToken & { quota?: ReturnType<typeof buildQuotaSnapshot> }) | null = null;
-    if (managed) {
-      const quota = buildQuotaSnapshot(managed);
-      activeToken = {
-        token: managed.token,
-        createdAt: managed.createdAt,
-        authenticated: false,
-        sessionActive: false,
-      };
-      linkedTokenPayload = { ...activeToken, quota };
+    // IMPORTANT: Never auto-generate or auto-populate an auth token on login.
+    // Only return activeToken if the user explicitly generated one and it is still valid (<48h).
+    if (activeToken && isTokenExpired48h(activeToken)) {
+      activeToken = null;
     }
+    const validExistingToken =
+      activeToken &&
+      (!managed || activeToken.token === managed.token)
+        ? {
+            ...activeToken,
+            quota: findAccountByToken(activeToken.token)
+              ? buildQuotaSnapshot(findAccountByToken(activeToken.token)!)
+              : undefined,
+          }
+        : null;
 
-    res.json({ ok: true, user: currentUser, token: linkedTokenPayload });
+    res.json({
+      ok: true,
+      user: currentUser,
+      token: validExistingToken,
+    });
   });
 
-  app.post("/api/auth/logout", (_req, res) => {
+  app.post("/api/auth/logout", (req, res) => {
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      revokeAgentSessionToken(bearer);
+    }
     currentUser = null;
     res.json({ ok: true });
   });
 
-  // Token Generation & Software Authentication Flow (integrated with AdminStore quotas)
+  // Token Generation & Software Authentication Flow (strictly on-demand, integrated with AdminStore & Agent Demo Keys)
   app.get("/api/token/current", (_req, res) => {
-    if (!activeToken) {
+    if (!activeToken || isTokenExpired48h(activeToken)) {
+      activeToken = null;
       res.json({ token: null });
       return;
     }
@@ -536,18 +664,26 @@ async function startServer() {
 
   app.post("/api/token/generate", (_req, res) => {
     const raw = `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+    const emailKey = (currentUser?.email || "").trim().toLowerCase();
+    const pending = emailKey ? userPendingCredits.get(emailKey) : undefined;
     const acc = registerRegularToken({
       token: raw,
       label: currentUser?.name || "Candidate Session",
       email: currentUser?.email || "",
-      minutes: 240,
-      captureLimit: 80,
-      promptLimit: 80,
+      minutes: pending ? pending.minutes : 240,
+      captureLimit: pending ? pending.captures : 80,
+      promptLimit: pending ? pending.captures : 80,
+      planType: pending ? pending.planType : "Starter",
+      paymentStatus: pending ? pending.paymentStatus : "Pending",
     });
+    if (pending && emailKey) {
+      userPendingCredits.delete(emailKey);
+    }
     const quota = buildQuotaSnapshot(acc);
     activeToken = {
       token: raw,
       createdAt: acc.createdAt,
+      expiresAt: acc.expiresAt,
       authenticated: false,
       sessionActive: false,
     };
@@ -557,10 +693,38 @@ async function startServer() {
   });
 
   app.post("/api/token/verify", (req, res) => {
-    const { token } = req.body as { token?: string };
+    const { token, deviceId } = req.body as { token?: string; deviceId?: string };
     const submitted = (token || "").trim();
     if (!submitted) {
       res.status(400).json({ error: "Please paste your generated token or Demo ID." });
+      return;
+    }
+
+    // 1. Check Agent Partner Controlled 15-Minute Demo Key (DEMO-XXXX-XXXX)
+    if (submitted.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(submitted)) {
+      const effectiveDeviceId =
+        (deviceId || "").trim() ||
+        `ip-${crypto.createHash("sha256").update(getClientIp(req)).digest("hex").slice(0, 16)}`;
+      const authDemo = authenticateDemoKey(submitted, effectiveDeviceId);
+      if (!authDemo.ok) {
+        res.status(authDemo.status).json({ error: authDemo.error });
+        return;
+      }
+      activeToken = {
+        token: authDemo.demoKey.token,
+        createdAt: authDemo.demoKey.createdAt,
+        expiresAt: authDemo.quota.expiresAt,
+        authenticated: true,
+        sessionActive: true,
+      };
+      const tokenPayload = { ...activeToken, quota: authDemo.quota };
+      broadcastEvent({ type: "token_authenticated", token: tokenPayload });
+      res.json({
+        ok: true,
+        token: tokenPayload,
+        profile: activeProfile,
+        quota: authDemo.quota,
+      });
       return;
     }
 
@@ -591,6 +755,7 @@ async function startServer() {
     activeToken = {
       token: account.token,
       createdAt: account.createdAt,
+      expiresAt: account.expiresAt,
       authenticated: true,
       // Demo IDs created by Admin activate straight into live overlay ready state
       sessionActive: account.accountType === "DEMO" ? true : Boolean(activeToken?.sessionActive),
@@ -606,6 +771,14 @@ async function startServer() {
     if (!requestedToken) {
       res.status(404).json({ error: "No active token provided." });
       return;
+    }
+    if (requestedToken.toUpperCase().startsWith("DEMO-")) {
+      const demoKey = findAgentDemoKey(requestedToken);
+      if (demoKey) {
+        const quota = buildDemoQuotaSnapshot(demoKey);
+        res.json({ ok: true, quota });
+        return;
+      }
     }
     const acc = findAccountByToken(requestedToken);
     if (!acc) {
@@ -959,6 +1132,573 @@ async function startServer() {
     }
     broadcastEvent({ type: "account_revoked", tokenValue: targetToken });
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // Admin → Manage Agent Partners Routes (/api/admin/agents*)
+  // =========================================================================
+  app.get("/api/admin/agents", requireAdminAuth, (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...listAllAgentsForAdmin() });
+  });
+
+  app.post("/api/admin/agents", requireAdminAuth, (req, res) => {
+    if (!verifyAdminCsrf(req, res)) return;
+    const { name, email, password, status } = (req.body || {}) as {
+      name?: string;
+      email?: string;
+      password?: string;
+      status?: "Active" | "Suspended";
+    };
+    const result = createAgentAccount({
+      name: String(name || ""),
+      email: String(email || ""),
+      password: String(password || ""),
+      status: status === "Suspended" ? "Suspended" : "Active",
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, agent: result.agent });
+  });
+
+  app.patch("/api/admin/agents/:id/status", requireAdminAuth, (req, res) => {
+    if (!verifyAdminCsrf(req, res)) return;
+    const { status } = (req.body || {}) as { status?: "Active" | "Suspended" };
+    if (status !== "Active" && status !== "Suspended") {
+      res.status(400).json({ ok: false, error: "Invalid agent status." });
+      return;
+    }
+    const updated = updateAgentStatus(req.params.id, status);
+    if (!updated) {
+      res.status(404).json({ ok: false, error: "Agent not found." });
+      return;
+    }
+    res.json({ ok: true, agent: updated });
+  });
+
+  app.patch("/api/admin/coupons/:code/payout", requireAdminAuth, (req, res) => {
+    if (!verifyAdminCsrf(req, res)) return;
+    const { payoutStatus } = (req.body || {}) as {
+      payoutStatus?: "NONE" | "PENDING" | "PAID";
+    };
+    if (
+      payoutStatus !== "NONE" &&
+      payoutStatus !== "PENDING" &&
+      payoutStatus !== "PAID"
+    ) {
+      res.status(400).json({ ok: false, error: "Invalid payout status." });
+      return;
+    }
+    const updated = updateCouponPayoutStatus(req.params.code, payoutStatus);
+    if (!updated) {
+      res.status(404).json({ ok: false, error: "Coupon not found." });
+      return;
+    }
+    res.json({ ok: true, coupon: updated });
+  });
+
+  // =========================================================================
+  // Agent Partner Console Authenticated Routes (/api/agent/*)
+  // =========================================================================
+  const requireAgentAuth = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const token = extractBearerToken(req);
+    const agent = verifyAgentSessionToken(token);
+    if (!agent) {
+      res.status(401).json({
+        ok: false,
+        error: "Agent partner authentication required. Please log in again.",
+      });
+      return;
+    }
+    (req as express.Request & { agent?: typeof agent }).agent = agent;
+    next();
+  };
+
+  app.post("/api/agent/login", (req, res) => {
+    const { email, password } = (req.body || {}) as {
+      email?: string;
+      password?: string;
+    };
+    const auth = authenticateAgentCredentials(
+      String(email || ""),
+      String(password || "")
+    );
+    if (!auth.ok) {
+      res.status(auth.status).json({ ok: false, error: auth.error });
+      return;
+    }
+    currentUser = {
+      id: auth.agent.id,
+      name: auth.agent.name,
+      email: auth.agent.email,
+      role: "agent",
+    };
+    res.json({
+      ok: true,
+      user: currentUser,
+      agentToken: auth.agentToken,
+    });
+  });
+
+  app.get("/api/agent/console", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    const payload = getAgentConsolePayload(agent.id);
+    if (!payload) {
+      res.status(404).json({ ok: false, error: "Agent console data not found." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...payload });
+  });
+
+  app.post("/api/agent/demo-key", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    const result = generateAgentDemoKey(agent.id);
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        error: result.error,
+        activeDemoKey: result.activeDemoKey,
+      });
+      return;
+    }
+    res.json({ ok: true, demoKey: result.demoKey });
+  });
+
+  app.post("/api/agent/coupons", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    const { discountPercent } = (req.body || {}) as { discountPercent?: number };
+    const result = generateAgentCoupon({
+      agentId: agent.id,
+      discountPercent: Number(discountPercent),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, coupon: result.coupon });
+  });
+
+  app.post("/api/agent/missing-sale", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    const { customerEmail, orderAmount, paymentRef, notes } = (req.body || {}) as {
+      customerEmail?: string;
+      orderAmount?: number;
+      paymentRef?: string;
+      notes?: string;
+    };
+    const result = createMissingSaleReport({
+      agentId: agent.id,
+      agentEmail: agent.email,
+      customerEmail: String(customerEmail || ""),
+      orderAmount: Number(orderAmount || 0),
+      paymentRef: String(paymentRef || ""),
+      notes: String(notes || ""),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, report: result.report });
+  });
+
+  app.post("/api/agent/password", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    const { currentPassword, newPassword } = (req.body || {}) as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    const result = updateAgentPassword({
+      agentId: agent.id,
+      currentPassword: String(currentPassword || ""),
+      newPassword: String(newPassword || ""),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get("/api/agent/support", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    res.json({ ok: true, tickets: listSupportTicketsForUser(agent.email) });
+  });
+
+  app.post("/api/agent/support", requireAgentAuth, (req, res) => {
+    const agent = (req as express.Request & { agent: NonNullable<ReturnType<typeof verifyAgentSessionToken>> }).agent;
+    const { subject, message } = (req.body || {}) as {
+      subject?: string;
+      message?: string;
+    };
+    const result = createSupportTicket({
+      userId: agent.id,
+      userEmail: agent.email,
+      userRole: "agent",
+      subject: String(subject || ""),
+      message: String(message || ""),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, ticket: result.ticket });
+  });
+
+  // User referrals, password update & support tickets
+  app.get("/api/user/referrals", (req, res) => {
+    const email = String(req.query.email || currentUser?.email || "").trim();
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, summary: getOrCreateUserReferralProfile(email) });
+  });
+
+  app.get("/api/user/support", (req, res) => {
+    const email = String(req.query.email || currentUser?.email || "").trim();
+    res.json({ ok: true, tickets: listSupportTicketsForUser(email) });
+  });
+
+  app.post("/api/user/support", (req, res) => {
+    const { subject, message, email } = (req.body || {}) as {
+      subject?: string;
+      message?: string;
+      email?: string;
+    };
+    const resolvedEmail = String(email || currentUser?.email || "user@crackpilot.app");
+    const result = createSupportTicket({
+      userId: currentUser?.id || "user",
+      userEmail: resolvedEmail,
+      userRole: currentUser?.role || "user",
+      subject: String(subject || ""),
+      message: String(message || ""),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, ticket: result.ticket });
+  });
+
+  app.post("/api/user/password", (req, res) => {
+    const { newPassword } = (req.body || {}) as { newPassword?: string };
+    if (!newPassword || newPassword.length < 6) {
+      res.status(400).json({ ok: false, error: "New password must be at least 6 characters." });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // Referral & Commission Management Portal API (/api/portal/*)
+  // =========================================================================
+  const requirePortalEmployee = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const session = verifyPortalSession(extractBearerToken(req));
+    if (!session || session.role !== "employee") {
+      res.status(401).json({ ok: false, error: "Employee portal authentication required." });
+      return;
+    }
+    (req as express.Request & { portalSession?: typeof session }).portalSession = session;
+    next();
+  };
+
+  const requirePortalAdmin = (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ) => {
+    const session = verifyPortalSession(extractBearerToken(req));
+    if (session && session.role === "admin") {
+      (req as express.Request & { portalSession?: typeof session }).portalSession = session;
+      next();
+      return;
+    }
+    const adminCookie = getAuthenticatedAdmin(req);
+    if (adminCookie) {
+      (req as express.Request & { portalSession?: { actorId: string; email: string; role: "admin" } }).portalSession = {
+        actorId: "admin",
+        email: adminCookie.subject,
+        role: "admin",
+      };
+      next();
+      return;
+    }
+    res.status(401).json({ ok: false, error: "Administrator portal authentication required." });
+  };
+
+  app.post("/api/portal/login", (req, res) => {
+    const { role, email, password } = (req.body || {}) as {
+      role?: "employee" | "admin";
+      email?: string;
+      password?: string;
+    };
+    const ipAddress = getClientIp(req);
+    if (role === "admin") {
+      const check = verifyAdminCredentials(String(email || ""), String(password || ""));
+      if (!check.valid) {
+        res.status(401).json({ ok: false, error: "Invalid Administrator Gmail or password." });
+        return;
+      }
+      const portalToken = issuePortalAdminSession({
+        email: check.subject,
+        ipAddress,
+      });
+      res.json({
+        ok: true,
+        role: "admin",
+        portalToken,
+        user: { id: "admin", name: "Administrator", email: check.subject, role: "admin" },
+      });
+      return;
+    }
+
+    const result = loginPortalEmployee({
+      email: String(email || ""),
+      password: String(password || ""),
+      ipAddress,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      role: "employee",
+      portalToken: result.token,
+      employee: result.employee,
+      user: {
+        id: result.employee.id,
+        name: result.employee.name,
+        email: result.employee.email,
+        role: "employee",
+      },
+    });
+  });
+
+  app.post("/api/portal/logout", (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) revokePortalSession(token);
+    res.json({ ok: true });
+  });
+
+  app.get("/api/portal/employee/dashboard", requirePortalEmployee, (req, res) => {
+    const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
+    const data = getEmployeePortalDashboard(sess.actorId);
+    if (!data) {
+      res.status(404).json({ ok: false, error: "Employee account not found." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...data });
+  });
+
+  app.post("/api/portal/employee/referrals", requirePortalEmployee, (req, res) => {
+    const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
+    const { email } = (req.body || {}) as { email?: string };
+    const result = assignReferralToEmployee({
+      employeeId: sess.actorId,
+      customerEmail: String(email || ""),
+      ipAddress: getClientIp(req),
+      externalCustomerLookup: (cleanEmail) => {
+        const invoices = listBillingInvoices().filter(
+          (inv) => (inv.email || "").trim().toLowerCase() === cleanEmail
+        );
+        const managedAcc = findAccountByEmail(cleanEmail);
+        if (invoices.length > 0) {
+          const latest = invoices[0];
+          return {
+            exists: true,
+            hasApprovedPurchase: true,
+            userName: managedAcc?.label,
+            planLabel: latest.planLabel,
+            durationMinutes: latest.durationMinutes,
+          };
+        }
+        if (managedAcc) {
+          return {
+            exists: true,
+            hasApprovedPurchase: managedAcc.paymentStatus === "Paid",
+            userName: managedAcc.label,
+            durationMinutes: managedAcc.totalMinutesGranted,
+          };
+        }
+        return { exists: false, hasApprovedPurchase: false };
+      },
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      referral: result.referral,
+      commissionInr: result.commissionInr,
+      ledgerEntry: result.ledgerEntry,
+      employee: result.employee,
+    });
+  });
+
+  app.post("/api/portal/employee/bank-details", requirePortalEmployee, (req, res) => {
+    const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
+    const body = (req.body || {}) as {
+      accountHolderName?: string;
+      accountNumber?: string;
+      ifscCode?: string;
+      bankName?: string;
+      upiId?: string;
+    };
+    const result = updateEmployeeBankDetails({
+      employeeId: sess.actorId,
+      bankDetails: {
+        accountHolderName: String(body.accountHolderName || ""),
+        accountNumber: String(body.accountNumber || ""),
+        ifscCode: String(body.ifscCode || ""),
+        bankName: String(body.bankName || ""),
+        upiId: String(body.upiId || ""),
+      },
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, employee: result.employee });
+  });
+
+  app.post("/api/portal/employee/withdrawals", requirePortalEmployee, (req, res) => {
+    const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
+    const { upiId, amount } = (req.body || {}) as { upiId?: string; amount?: number };
+    const result = requestEmployeeWithdrawal({
+      employeeId: sess.actorId,
+      upiId: String(upiId || ""),
+      amount: Number(amount || 0),
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      withdrawal: result.withdrawal,
+      ledgerEntry: result.ledgerEntry,
+      employee: result.employee,
+    });
+  });
+
+  app.post("/api/portal/employee/password", requirePortalEmployee, (req, res) => {
+    const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
+    const { currentPassword, newPassword } = (req.body || {}) as {
+      currentPassword?: string;
+      newPassword?: string;
+    };
+    const result = changeEmployeePassword({
+      employeeId: sess.actorId,
+      currentPassword: String(currentPassword || ""),
+      newPassword: String(newPassword || ""),
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get("/api/portal/admin/dashboard", requirePortalAdmin, (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...getAdminPortalDashboard() });
+  });
+
+  app.post("/api/portal/admin/employees", requirePortalAdmin, (req, res) => {
+    const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
+    const { name, email, password, status } = (req.body || {}) as {
+      name?: string;
+      email?: string;
+      password?: string;
+      status?: "Active" | "Suspended";
+    };
+    const result = createPortalEmployee({
+      name: String(name || ""),
+      email: String(email || ""),
+      password: String(password || ""),
+      status: status === "Suspended" ? "Suspended" : "Active",
+      adminEmail: sess.email,
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, employee: result.employee });
+  });
+
+  app.patch("/api/portal/admin/employees/:id/status", requirePortalAdmin, (req, res) => {
+    const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
+    const { status } = (req.body || {}) as { status?: "Active" | "Suspended" };
+    if (status !== "Active" && status !== "Suspended") {
+      res.status(400).json({ ok: false, error: "Invalid employee status." });
+      return;
+    }
+    const updated = adminUpdateEmployeeStatus({
+      employeeId: req.params.id,
+      status,
+      adminEmail: sess.email,
+      ipAddress: getClientIp(req),
+    });
+    if (!updated) {
+      res.status(404).json({ ok: false, error: "Employee not found." });
+      return;
+    }
+    res.json({ ok: true, employee: updated });
+  });
+
+  app.post("/api/portal/admin/employees/:id/reset-password", requirePortalAdmin, (req, res) => {
+    const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
+    const { newPassword } = (req.body || {}) as { newPassword?: string };
+    const result = adminResetEmployeePassword({
+      employeeId: req.params.id,
+      newPassword: String(newPassword || ""),
+      adminEmail: sess.email,
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, employee: result.employee });
+  });
+
+  app.post("/api/portal/admin/withdrawals/:id/decision", requirePortalAdmin, (req, res) => {
+    const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
+    const { decision, remarks } = (req.body || {}) as {
+      decision?: "APPROVED" | "REJECTED";
+      remarks?: string;
+    };
+    if (decision !== "APPROVED" && decision !== "REJECTED") {
+      res.status(400).json({ ok: false, error: "Decision must be APPROVED or REJECTED." });
+      return;
+    }
+    const result = processWithdrawalDecision({
+      withdrawalId: Number(req.params.id),
+      decision,
+      remarks: String(remarks || ""),
+      adminEmail: sess.email,
+      ipAddress: getClientIp(req),
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, withdrawal: result.withdrawal, employee: result.employee });
   });
 
   // Target Profile, Resume & JD Routes
@@ -1316,8 +2056,32 @@ async function startServer() {
   });
 
   // =========================================================================
-  // Billing & Payments Routes (Razorpay Checkout + Automatic Credit Allocation)
+  // Coupon Validation + Razorpay Checkout + Automatic Credit & Commission Sync
   // =========================================================================
+  app.post("/api/coupons/validate", (req, res) => {
+    const body = (req.body || {}) as {
+      code?: string;
+      stepIndex?: number;
+      currency?: "INR" | "USD";
+      email?: string;
+    };
+    const stepIndex = Number.isFinite(Number(body.stepIndex))
+      ? Math.max(0, Math.min(40, Number(body.stepIndex)))
+      : 1;
+    const currency = body.currency === "USD" ? "USD" : "INR";
+    const plan = getPlanPricing(stepIndex, currency);
+    const check = validateCouponForCheckout({
+      code: String(body.code || ""),
+      baseAmount: plan.totalPrice,
+      customerEmail: body.email || currentUser?.email || "",
+    });
+    if (!check.valid) {
+      res.status(400).json({ ok: false, valid: false, error: check.error });
+      return;
+    }
+    res.json({ ok: true, ...check });
+  });
+
   app.get("/api/billing/invoices", (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({
@@ -1334,6 +2098,7 @@ async function startServer() {
         currency?: "INR" | "USD";
         token?: string;
         email?: string;
+        couponCode?: string;
       };
       const stepIndex = Number(body.stepIndex);
       if (!Number.isFinite(stepIndex) || stepIndex < 0 || stepIndex > 40) {
@@ -1341,11 +2106,35 @@ async function startServer() {
         return;
       }
 
+      const currency = body.currency === "USD" ? "USD" : "INR";
+      const plan = getPlanPricing(stepIndex, currency);
+      let overridePayableAmount: number | undefined;
+      let discountAmount = 0;
+      let validatedCouponCode: string | null = null;
+
+      if (body.couponCode && body.couponCode.trim()) {
+        const couponCheck = validateCouponForCheckout({
+          code: body.couponCode.trim(),
+          baseAmount: plan.totalPrice,
+          customerEmail: body.email || currentUser?.email || "",
+        });
+        if (!couponCheck.valid) {
+          res.status(400).json({ ok: false, error: couponCheck.error });
+          return;
+        }
+        overridePayableAmount = couponCheck.payableAmount;
+        discountAmount = couponCheck.discountAmount;
+        validatedCouponCode = couponCheck.code;
+      }
+
       const created = await createServerRazorpayOrder({
         stepIndex,
-        currency: body.currency === "USD" ? "USD" : "INR",
+        currency,
         token: (body.token || activeToken?.token || "").trim() || undefined,
         email: (body.email || currentUser?.email || "").trim() || undefined,
+        couponCode: validatedCouponCode,
+        overridePayableAmount,
+        discountAmount,
       });
 
       res.json({
@@ -1355,6 +2144,9 @@ async function startServer() {
         orderId: created.order.orderId,
         mode: created.order.mode,
         amount: created.order.amount,
+        baseAmount: created.order.baseAmount ?? created.order.amount,
+        discountAmount: created.order.discountAmount ?? 0,
+        couponCode: created.order.couponCode ?? null,
         amountSubunits: created.order.amountSubunits,
         currency: created.order.currency,
         planLabel: created.order.planLabel,
@@ -1397,45 +2189,97 @@ async function startServer() {
       }
 
       const { order, invoice } = verification;
-      const targetToken =
-        (body.token || order.token || activeToken?.token || "").trim() ||
-        `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+      const buyerEmail = (
+        body.email ||
+        order.email ||
+        currentUser?.email ||
+        "candidate@crackpilot.app"
+      )
+        .trim()
+        .toLowerCase();
 
-      // 100% Automatic Credit Allocation: immediately add purchased minutes + screen captures
-      const creditedAccount = creditPurchasedPlan({
-        token: targetToken,
-        minutes: order.durationMinutes,
-        captures: order.captureQuota,
-        label: currentUser?.name || "Candidate Session",
-        email: body.email || order.email || currentUser?.email || "",
+      // 1. Redeem Partner Coupon / Friend Referral Code atomically (single-use)
+      let couponRedemption: ReturnType<typeof redeemCouponOnPayment> | null = null;
+      if (order.couponCode) {
+        couponRedemption = redeemCouponOnPayment({
+          code: order.couponCode,
+          customerEmail: buyerEmail,
+          paidAmount: order.amount,
+          razorpayOrderId: order.orderId,
+          razorpayPaymentId: invoice.paymentId,
+        });
+      }
+
+      // 2. Sync customer eligibility & trigger automatic ₹100 repeat-recharge renewal bonus if assigned
+      registerEligibleCrackpilotCustomer({
+        email: buyerEmail,
+        name: currentUser?.name,
+        planLabel: order.planLabel,
+        durationMinutes: order.durationMinutes,
+        hasApprovedPurchase: true,
+      });
+      const renewalResult = processRepeatRechargeRenewal({
+        customerEmail: buyerEmail,
+        planLabel: order.planLabel,
+        durationMinutes: order.durationMinutes,
+        userName: currentUser?.name,
+        ipAddress: getClientIp(req),
       });
 
-      const quota = buildQuotaSnapshot(creditedAccount);
-      activeToken = {
-        token: creditedAccount.token,
-        createdAt: creditedAccount.createdAt,
-        authenticated: Boolean(
-          activeToken?.token === creditedAccount.token && activeToken.authenticated
-        ),
-        sessionActive: Boolean(
-          activeToken?.token === creditedAccount.token && activeToken.sessionActive
-        ),
-      };
-      const tokenPayload = { ...activeToken, quota };
+      // 3. Automatic Credit Sync:
+      //    If the user already generated a token, credit it directly.
+      //    If they have NOT generated a token yet, store credits on their account WITHOUT auto-generating a CP-... token!
+      const existingTokenValue = (body.token || order.token || activeToken?.token || "").trim();
+      let tokenPayload: (StoredToken & { quota?: ReturnType<typeof buildQuotaSnapshot> }) | undefined;
+      let quota: ReturnType<typeof buildQuotaSnapshot> | undefined;
 
-      broadcastEvent({
-        type: "quota_updated",
-        tokenValue: creditedAccount.token,
-        quota,
-      });
+      if (existingTokenValue) {
+        const creditedAccount = creditPurchasedPlan({
+          token: existingTokenValue,
+          minutes: order.durationMinutes,
+          captures: order.captureQuota,
+          label: currentUser?.name || "Candidate Session",
+          email: buyerEmail,
+        });
+        quota = buildQuotaSnapshot(creditedAccount);
+        activeToken = {
+          token: creditedAccount.token,
+          createdAt: creditedAccount.createdAt,
+          expiresAt: creditedAccount.expiresAt,
+          authenticated: Boolean(
+            activeToken?.token === creditedAccount.token && activeToken.authenticated
+          ),
+          sessionActive: Boolean(
+            activeToken?.token === creditedAccount.token && activeToken.sessionActive
+          ),
+        };
+        tokenPayload = { ...activeToken, quota };
+        broadcastEvent({
+          type: "quota_updated",
+          tokenValue: creditedAccount.token,
+          quota,
+        });
+      } else {
+        const prev = userPendingCredits.get(buyerEmail);
+        userPendingCredits.set(buyerEmail, {
+          minutes: (prev?.minutes ?? 0) + order.durationMinutes,
+          captures: (prev?.captures ?? 0) + order.captureQuota,
+          planType: order.durationMinutes <= 30 ? "Starter" : "Pro Plan",
+          paymentStatus: "Paid",
+        });
+      }
 
       res.json({
         ok: true,
         verified: true,
         token: tokenPayload,
         quota,
+        pendingCredits: userPendingCredits.get(buyerEmail) ?? null,
         invoice,
         invoices: listBillingInvoices(),
+        couponRedemption,
+        renewalCredited: renewalResult.credited,
+        renewalCommissionInr: renewalResult.commissionInr,
       });
     } catch (err) {
       const message =
@@ -1900,19 +2744,36 @@ async function startServer() {
     }
 
     const effectiveToken = (token || activeToken?.token || "").trim();
-    const quotaCheck = checkQuotaForAction(effectiveToken, "answer");
-    if (!quotaCheck.allowed) {
-      res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
-      return;
-    }
-    if (effectiveToken && quotaCheck.account) {
-      const updatedQuota = consumeAccountUsage(effectiveToken, { addPrompts: 1 });
-      if (updatedQuota) {
-        broadcastEvent({
-          type: "quota_updated",
-          tokenValue: effectiveToken,
-          quota: updatedQuota,
+    if (effectiveToken.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(effectiveToken)) {
+      const demoCheck = consumeDemoQuestion(effectiveToken);
+      if (!demoCheck.allowed) {
+        res.status(429).json({
+          error: demoCheck.reason,
+          cooldownRemainingSec: demoCheck.cooldownRemainingSec,
+          quota: demoCheck.quota,
         });
+        return;
+      }
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: effectiveToken,
+        quota: demoCheck.quota,
+      });
+    } else {
+      const quotaCheck = checkQuotaForAction(effectiveToken, "answer");
+      if (!quotaCheck.allowed) {
+        res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
+        return;
+      }
+      if (effectiveToken && quotaCheck.account) {
+        const updatedQuota = consumeAccountUsage(effectiveToken, { addPrompts: 1 });
+        if (updatedQuota) {
+          broadcastEvent({
+            type: "quota_updated",
+            tokenValue: effectiveToken,
+            quota: updatedQuota,
+          });
+        }
       }
     }
 
@@ -2336,22 +3197,35 @@ async function startServer() {
     }
 
     const effectiveToken = (token || activeToken?.token || "").trim();
-    const quotaCheck = checkQuotaForAction(effectiveToken, "capture");
-    if (!quotaCheck.allowed) {
-      res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
-      return;
-    }
-    if (effectiveToken && quotaCheck.account) {
-      const updatedQuota = consumeAccountUsage(effectiveToken, {
-        addCaptures: 1,
-        addPrompts: 1,
+    if (effectiveToken.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(effectiveToken)) {
+      const demoCap = consumeDemoCapture(effectiveToken);
+      if (!demoCap.allowed) {
+        res.status(403).json({ error: demoCap.reason, quota: demoCap.quota });
+        return;
+      }
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: effectiveToken,
+        quota: demoCap.quota,
       });
-      if (updatedQuota) {
-        broadcastEvent({
-          type: "quota_updated",
-          tokenValue: effectiveToken,
-          quota: updatedQuota,
+    } else {
+      const quotaCheck = checkQuotaForAction(effectiveToken, "capture");
+      if (!quotaCheck.allowed) {
+        res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
+        return;
+      }
+      if (effectiveToken && quotaCheck.account) {
+        const updatedQuota = consumeAccountUsage(effectiveToken, {
+          addCaptures: 1,
+          addPrompts: 1,
         });
+        if (updatedQuota) {
+          broadcastEvent({
+            type: "quota_updated",
+            tokenValue: effectiveToken,
+            quota: updatedQuota,
+          });
+        }
       }
     }
 
@@ -2539,22 +3413,35 @@ async function startServer() {
     }
 
     const effectiveToken = (token || activeToken?.token || "").trim();
-    const quotaCheck = checkQuotaForAction(effectiveToken, "capture");
-    if (!quotaCheck.allowed) {
-      res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
-      return;
-    }
-    if (effectiveToken && quotaCheck.account) {
-      const updatedQuota = consumeAccountUsage(effectiveToken, {
-        addCaptures: 1,
-        addPrompts: 1,
+    if (effectiveToken.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(effectiveToken)) {
+      const demoCap = consumeDemoCapture(effectiveToken);
+      if (!demoCap.allowed) {
+        res.status(403).json({ error: demoCap.reason, quota: demoCap.quota });
+        return;
+      }
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: effectiveToken,
+        quota: demoCap.quota,
       });
-      if (updatedQuota) {
-        broadcastEvent({
-          type: "quota_updated",
-          tokenValue: effectiveToken,
-          quota: updatedQuota,
+    } else {
+      const quotaCheck = checkQuotaForAction(effectiveToken, "capture");
+      if (!quotaCheck.allowed) {
+        res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
+        return;
+      }
+      if (effectiveToken && quotaCheck.account) {
+        const updatedQuota = consumeAccountUsage(effectiveToken, {
+          addCaptures: 1,
+          addPrompts: 1,
         });
+        if (updatedQuota) {
+          broadcastEvent({
+            type: "quota_updated",
+            tokenValue: effectiveToken,
+            quota: updatedQuota,
+          });
+        }
       }
     }
 

@@ -35,6 +35,9 @@ export interface PendingRazorpayOrder {
   captureQuota: number;
   currency: "INR" | "USD";
   amount: number;
+  baseAmount?: number;
+  discountAmount?: number;
+  couponCode?: string | null;
   amountSubunits: number;
   token?: string;
   email?: string;
@@ -293,6 +296,9 @@ export async function createServerRazorpayOrder(params: {
   currency?: "INR" | "USD";
   token?: string;
   email?: string;
+  couponCode?: string | null;
+  overridePayableAmount?: number;
+  discountAmount?: number;
 }): Promise<{
   ok: true;
   order: PendingRazorpayOrder;
@@ -303,7 +309,19 @@ export async function createServerRazorpayOrder(params: {
   const currency: "INR" | "USD" = params.currency === "USD" ? "USD" : "INR";
   const step = getPricingStepByIndex(params.stepIndex);
   const price = computePricingForStep(step, currency);
-  const amountSubunits = Math.round(price.total * 100); // paise for INR, cents for USD
+  const baseAmount = price.total;
+  const finalAmount =
+    typeof params.overridePayableAmount === "number" &&
+    Number.isFinite(params.overridePayableAmount) &&
+    params.overridePayableAmount > 0 &&
+    params.overridePayableAmount <= baseAmount
+      ? Math.round(params.overridePayableAmount)
+      : baseAmount;
+  const discountAmount =
+    typeof params.discountAmount === "number" && Number.isFinite(params.discountAmount)
+      ? Math.max(0, Math.round(params.discountAmount))
+      : Math.max(0, baseAmount - finalAmount);
+  const amountSubunits = Math.round(finalAmount * 100); // paise for INR, cents for USD
 
   const keyId = readCleanEnv("RAZORPAY_KEY_ID");
   const keySecret = readCleanEnv("RAZORPAY_KEY_SECRET");
@@ -358,7 +376,10 @@ export async function createServerRazorpayOrder(params: {
     durationMinutes: step.durationMinutes,
     captureQuota: step.captureQuota,
     currency,
-    amount: price.total,
+    amount: finalAmount,
+    baseAmount,
+    discountAmount,
+    couponCode: params.couponCode ? params.couponCode.trim().toUpperCase() : null,
     amountSubunits,
     token: params.token?.trim() || undefined,
     email: params.email?.trim() || undefined,
@@ -468,6 +489,9 @@ export function verifyServerRazorpayPayment(params: {
     captureQuota: order.captureQuota,
     currency: order.currency,
     amount: order.amount,
+    baseAmount: order.baseAmount ?? order.amount,
+    discountAmount: order.discountAmount ?? 0,
+    couponCode: order.couponCode ?? null,
     status: "Paid",
     mode: order.mode,
     createdAt: new Date().toISOString(),

@@ -1,11 +1,22 @@
-export type RootView = "landing" | "login" | "dashboard" | "software" | "admin";
+export type RootView =
+  | "landing"
+  | "login"
+  | "dashboard"
+  | "software"
+  | "admin"
+  | "portal";
 
 export type DashboardTab =
   | "overview"
   | "profile"
   | "knowledge"
   | "history"
-  | "billing";
+  | "billing"
+  | "agent"
+  | "password"
+  | "support";
+
+export type UserRole = "user" | "admin" | "agent" | "employee";
 
 export type KnowledgeCategory =
   | "Technical"
@@ -145,6 +156,11 @@ export interface AccountQuotaSnapshot {
   promptLimit: number;
   expiresAt: string | null;
   blockedReason: string | null;
+  // Agent Partner 15-min demo key specific fields
+  isAgentDemo?: boolean;
+  lockedDeviceId?: string | null;
+  questionRefillRemainingSeconds?: number;
+  questionWindowResetAt?: number | null;
 }
 
 export interface AdminAccountRecord {
@@ -179,11 +195,14 @@ export interface UserAccount {
   id: string;
   name: string;
   email: string;
+  role?: UserRole;
+  phone?: string;
 }
 
 export interface SessionTokenState {
   token: string;
   createdAt: string;
+  expiresAt?: string | null;
   authenticated: boolean;
   sessionActive: boolean;
   quota?: AccountQuotaSnapshot;
@@ -245,10 +264,222 @@ export interface BillingInvoiceRecord {
   captureQuota: number;
   currency: "INR" | "USD";
   amount: number;
+  baseAmount?: number;
+  discountAmount?: number;
+  couponCode?: string | null;
   status: "Paid";
   mode: "live" | "test";
   createdAt: string;
   token?: string;
   email?: string;
 }
+
+// =========================================================================
+// Agent Partner Console Types
+// =========================================================================
+
+export type AgentCouponStatus = "ACTIVE" | "PASS" | "FAIL";
+export type AgentPayoutStatus = "NONE" | "PENDING" | "PAID";
+
+export interface AgentDemoKeySnapshot {
+  token: string;
+  agentId: string;
+  createdAt: string;
+  firstLoginAt: number | null;
+  expiresAt: number | null;
+  remainingSeconds: number;
+  lockedDeviceId: string | null;
+  questionsUsed: number;
+  maxQuestions: number;
+  questionWindowResetAt: number | null;
+  questionRefillRemainingSeconds: number;
+  capturesUsed: number;
+  maxCaptures: number;
+  status: "Active" | "Expired" | "Revoked";
+}
+
+export interface AgentCouponRecord {
+  code: string;
+  agentId: string;
+  agentEmail?: string;
+  discountPercent: number;
+  commissionPercent: number;
+  status: AgentCouponStatus;
+  customerEmail: string | null;
+  orderValue: number | null;
+  commissionEarned: number;
+  payoutStatus: AgentPayoutStatus;
+  razorpayOrderId: string | null;
+  razorpayPaymentId: string | null;
+  createdAt: string;
+  redeemedAt: string | null;
+}
+
+export interface MissingSaleReportRecord {
+  id: string;
+  agentId: string;
+  agentEmail: string;
+  customerEmail: string;
+  orderAmount: number;
+  paymentRef: string;
+  notes: string;
+  status: "Pending" | "Approved" | "Rejected";
+  createdAt: string;
+}
+
+export interface AgentSupportTicketRecord {
+  id: string;
+  userId: string;
+  userEmail: string;
+  userRole: UserRole;
+  subject: string;
+  message: string;
+  status: "Open" | "Resolved";
+  createdAt: string;
+}
+
+export interface AgentAccountSummary {
+  id: string;
+  name: string;
+  email: string;
+  status: "Active" | "Suspended";
+  createdAt: string;
+  demosCreated: number;
+  convertedSales: number;
+  totalCommissionEarned: number;
+  pendingPayout: number;
+  paidPayout: number;
+}
+
+export interface AgentConsolePayload {
+  agent: {
+    id: string;
+    name: string;
+    email: string;
+    status: "Active" | "Suspended";
+  };
+  kpis: {
+    demosCreated: number;
+    convertedSales: number;
+    totalCommissionEarned: number;
+    pendingPayout: number;
+    paidPayout: number;
+  };
+  activeDemoKey: AgentDemoKeySnapshot | null;
+  coupons: AgentCouponRecord[];
+  missingSaleReports: MissingSaleReportRecord[];
+  supportTickets: AgentSupportTicketRecord[];
+}
+
+export interface UserReferralSummary {
+  referralCode: string;
+  referredCount: number;
+  availableCoupons: number;
+  rewardCoupons: Array<{
+    code: string;
+    discountPercent: number;
+    status: "ACTIVE" | "USED";
+    createdAt: string;
+  }>;
+}
+
+// =========================================================================
+// Referral & Commission Management Portal (Employee & Admin) Types
+// =========================================================================
+
+export interface EmployeeBankDetails {
+  accountHolderName: string;
+  accountNumber: string;
+  ifscCode: string;
+  bankName: string;
+  upiId: string;
+}
+
+export interface ReferralPortalEmployee {
+  id: string;
+  name: string;
+  email: string;
+  status: "Active" | "Suspended";
+  walletBalance: number;
+  withdrawableBalance: number;
+  totalCommissionEarned: number;
+  firstPurchaseCommission: number;
+  renewalCommission: number;
+  pendingWithdrawal: number;
+  approvedPayouts: number;
+  totalUsers: number;
+  todayUsers: number;
+  todayEarnings: number;
+  monthEarnings: number;
+  planBreakdown: {
+    halfHour: number;
+    standardHourly: number;
+    hours30: number;
+    hours40: number;
+  };
+  totalRenewals: number;
+  bankDetails: EmployeeBankDetails;
+  createdAt: string;
+  /** Visible only to authenticated Administrator */
+  adminVisiblePassword?: string;
+}
+
+export interface AssignedReferralRecord {
+  id: string;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail: string;
+  userName: string;
+  userEmail: string;
+  currentPlanCode: string;
+  currentPlanBadge: string;
+  renewalsCount: number;
+  firstCommission: number;
+  renewalCommissionTotal: number;
+  assignedAt: string;
+  lastRenewalAt: string | null;
+}
+
+export interface WithdrawalRequestRecord {
+  id: number;
+  employeeId: string;
+  employeeName: string;
+  employeeEmail: string;
+  upiId: string;
+  bankDetails: EmployeeBankDetails;
+  amount: number;
+  status: "PENDING" | "APPROVED" | "REJECTED";
+  remarks: string;
+  createdAt: string;
+  processedAt: string | null;
+}
+
+export interface LedgerTransactionRecord {
+  id: string;
+  employeeId: string;
+  type: "CREDIT" | "DEBIT";
+  reference: string;
+  beforeBalance: number;
+  amount: number;
+  afterBalance: number;
+  timestamp: string;
+}
+
+export interface PortalActivityLogRecord {
+  id: string;
+  actorId: string;
+  actorEmail: string;
+  actorRole: "employee" | "admin";
+  action: string;
+  details: string;
+  ipAddress: string;
+  timestamp: string;
+}
+
+export interface MonthlyMetricPoint {
+  month: string;
+  earnings: number;
+  registrations: number;
+}
+
 
