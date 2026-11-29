@@ -50,6 +50,7 @@ import {
   isDesktopApp,
   setApiBaseUrl,
 } from "../lib/api";
+import { cleanHumanResponse } from "../lib/humanStyle";
 import { sanitizePhoneticQuestion } from "../lib/phoneticCleaner";
 import {
   clearActiveProblemContextClient,
@@ -3445,9 +3446,9 @@ export function SoftwareOverlay({
           return null;
         }
         window.speechSynthesis.cancel();
-        const plain = item.answer
+        const plain = cleanHumanResponse(item.answer)
           .replace(/```[\s\S]*?```/g, "")
-          .replace(/[#*`]/g, "")
+          .replace(/[`]/g, "")
           .trim();
         const utter = new SpeechSynthesisUtterance(plain);
         utter.lang =

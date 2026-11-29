@@ -37,6 +37,10 @@ import {
 } from "./server/knowledgeMatcher.ts";
 import { sanitizePhoneticQuestion } from "./server/phoneticSanitizer.ts";
 import {
+  HUMAN_STYLE_TEMPERATURE,
+  createHumanResponseStreamCleaner,
+} from "./src/lib/humanStyle.ts";
+import {
   buildDeepgramLiveWsUrl,
   buildDynamicWhisperPrompt,
   extractDynamicTechKeyterms,
@@ -2015,8 +2019,8 @@ async function startServer() {
       : "";
 
     const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Output EXACTLY three separate short paragraphs separated by blank lines (two newlines)—one per concept, NEVER skipping any of the three. Paragraph 1 covers ONLY the first concept starting with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept starting with its name **bolded**. Insert a blank line. Paragraph 3 covers ONLY the third concept starting with its name **bolded**. Stop immediately after Paragraph 3—zero intro, zero "lets you" / "It's ideal for" / "refers to", zero summary closing.`
-      : `Output EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept starting with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept starting with its name **bolded**. Stop immediately after Paragraph 2—zero intro, zero "lets you" / "It's ideal for" / "refers to", zero summary closing.`;
+      ? `Write 3 short, normal flowing paragraphs separated by blank lines—one paragraph per item so none of the three is skipped. Use short, simple sentences (one idea per sentence). No bold text, no bullet points, no headings, no emojis, no intro filler, and no summary closing.`
+      : `Write 2 short, normal flowing paragraphs separated by a blank line—one paragraph per item. Use short, simple sentences (one idea per sentence). No bold text, no bullet points, no headings, no emojis, no intro filler, and no summary closing.`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -2024,15 +2028,15 @@ async function startServer() {
         : `Interviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
       : isCodeReq
         ? recentContext
-          ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
-          : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+          ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+          : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
         : isComparisonReq
           ? recentContext
             ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
             : `Interviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
           : recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`;
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in a short, normal flowing paragraph using short simple sentences (no bold text, no bullets, no intro filler, no summary closing).${langConstraintHint}`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in a short, normal flowing paragraph using short simple sentences (no bold text, no bullets, no intro filler, no summary closing).${langConstraintHint}`;
 
     let streamedAnyChunk = false;
     const groqKey = (process.env.GROQ_API_KEY || "")
@@ -2050,7 +2054,7 @@ async function startServer() {
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
           ],
-          temperature: 0.72,
+          temperature: HUMAN_STYLE_TEMPERATURE,
           topP: 0.9,
           frequencyPenalty: 0.45,
           presencePenalty: 0.3,
@@ -2095,7 +2099,7 @@ async function startServer() {
             body: JSON.stringify({
               model: "gpt-4o-mini",
               stream: true,
-              temperature: 0.72,
+              temperature: HUMAN_STYLE_TEMPERATURE,
               top_p: 0.9,
               frequency_penalty: 0.45,
               presence_penalty: 0.3,
@@ -2180,7 +2184,7 @@ async function startServer() {
         contents: userPrompt,
         config: {
           systemInstruction: systemPrompt,
-          temperature: 0.72,
+          temperature: HUMAN_STYLE_TEMPERATURE,
           topP: 0.9,
           maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
           thinkingConfig: { thinkingBudget: 0 },
@@ -2481,14 +2485,19 @@ async function startServer() {
         },
         config: {
           systemInstruction: systemPrompt,
+          temperature: HUMAN_STYLE_TEMPERATURE,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
       sendEvent({ meta: { engine: "gemini", model } });
 
+      const screenCleaner = createHumanResponseStreamCleaner((cleanText) => {
+        sendEvent({ chunk: cleanText });
+      });
       for await (const chunk of stream) {
-        if (chunk.text) sendEvent({ chunk: chunk.text });
+        if (chunk.text) screenCleaner.push(chunk.text);
       }
+      screenCleaner.flush();
       sendEvent({ done: true });
       res.end();
     } catch (error) {
@@ -2677,14 +2686,19 @@ async function startServer() {
         },
         config: {
           systemInstruction: systemPrompt,
+          temperature: HUMAN_STYLE_TEMPERATURE,
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
       sendEvent({ meta: { engine: "gemini", model } });
 
+      const videoCleaner = createHumanResponseStreamCleaner((cleanText) => {
+        sendEvent({ chunk: cleanText });
+      });
       for await (const chunk of stream) {
-        if (chunk.text) sendEvent({ chunk: chunk.text });
+        if (chunk.text) videoCleaner.push(chunk.text);
       }
+      videoCleaner.flush();
       sendEvent({ done: true });
       res.end();
     } catch (error) {

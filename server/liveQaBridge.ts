@@ -7,7 +7,11 @@ import {
   type LiveServerMessage,
 } from "@google/genai";
 import {
-  HUMAN_LIVE_QA_SYSTEM_PROMPT,
+  HUMAN_STYLE_PROMPT,
+  HUMAN_STYLE_TEMPERATURE,
+  createHumanResponseStreamCleaner,
+} from "../src/lib/humanStyle.ts";
+import {
   type LiveQaPipeline,
   type LiveQaServerEvent,
   type LiveQaServerStatus,
@@ -111,7 +115,7 @@ export function attachLiveQaWebSocketServer(
   contextProvider?: LiveQaContextProvider
 ): void {
   const buildDynamicLiveSystemPrompt = (question?: string): string => {
-    if (!contextProvider) return HUMAN_LIVE_QA_SYSTEM_PROMPT;
+    if (!contextProvider) return HUMAN_STYLE_PROMPT;
     const profile = contextProvider.getProfile();
     const activeProblem = contextProvider.getActiveProblem();
     if (profile.dsaModeEnabled && activeProblem) {
@@ -376,7 +380,7 @@ export function attachLiveQaWebSocketServer(
             const { emittedChars } = await streamGroqChatCompletion({
               apiKey: groqKey,
               signal: abortController.signal,
-              temperature: 0.72,
+              temperature: HUMAN_STYLE_TEMPERATURE,
               topP: 0.9,
               frequencyPenalty: 0.45,
               presencePenalty: 0.3,
@@ -415,7 +419,7 @@ export function attachLiveQaWebSocketServer(
               contents: geminiPrompt,
               config: {
                 systemInstruction: systemPrompt,
-                temperature: 0.72,
+                temperature: HUMAN_STYLE_TEMPERATURE,
                 topP: 0.9,
                 maxOutputTokens: comparisonMode ? 420 : 280,
                 thinkingConfig: { thinkingBudget: 0 },
@@ -645,6 +649,7 @@ export function attachLiveQaWebSocketServer(
       let firstOutputDeltaSent = false;
       let generationCompleteTimer: ReturnType<typeof setTimeout> | null = null;
       let generationDoneFlag = false;
+      let liveCleaner: ReturnType<typeof createHumanResponseStreamCleaner> | null = null;
 
       const clearGenTimer = () => {
         if (generationCompleteTimer) {
@@ -655,6 +660,10 @@ export function attachLiveQaWebSocketServer(
 
       const finishCurrentTurn = () => {
         clearGenTimer();
+        if (liveCleaner) {
+          liveCleaner.flush();
+          liveCleaner = null;
+        }
         if (currentTurnId) {
           sendJson(clientWs, { type: "answer_done", turnId: currentTurnId });
         }
@@ -681,6 +690,7 @@ export function attachLiveQaWebSocketServer(
             responseModalities: [Modality.AUDIO],
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+            temperature: HUMAN_STYLE_TEMPERATURE,
             systemInstruction: buildDynamicLiveSystemPrompt(),
           },
           callbacks: {
@@ -725,29 +735,33 @@ export function attachLiveQaWebSocketServer(
 
               if (deltaText) {
                 if (!currentTurnId) {
-                  currentTurnId = `gem-${crypto.randomBytes(4).toString("hex")}`;
+                  const turnId = `gem-${crypto.randomBytes(4).toString("hex")}`;
+                  currentTurnId = turnId;
                   firstOutputDeltaSent = false;
                   generationDoneFlag = false;
                   const finalQuestion =
                     currentInputTranscript.trim() || "Live spoken question";
                   sendJson(clientWs, {
                     type: "answer_start",
-                    turnId: currentTurnId,
+                    turnId,
                     transcript: finalQuestion,
                     speechEndedAt: lastInputTranscriptAt,
                   });
+                  liveCleaner = createHumanResponseStreamCleaner((cleanDelta) => {
+                    const serverTtfwMs = !firstOutputDeltaSent
+                      ? Math.max(1, Date.now() - lastInputTranscriptAt)
+                      : undefined;
+                    firstOutputDeltaSent = true;
+                    sendJson(clientWs, {
+                      type: "answer_delta",
+                      turnId,
+                      delta: cleanDelta,
+                      serverTtfwMs,
+                    });
+                  });
                 }
 
-                const serverTtfwMs = !firstOutputDeltaSent
-                  ? Math.max(1, Date.now() - lastInputTranscriptAt)
-                  : undefined;
-                firstOutputDeltaSent = true;
-                sendJson(clientWs, {
-                  type: "answer_delta",
-                  turnId: currentTurnId,
-                  delta: deltaText,
-                  serverTtfwMs,
-                });
+                liveCleaner?.push(deltaText);
 
                 // If generationComplete already arrived, extend debounce window so trailing transcription words never drop
                 if (generationDoneFlag) {
@@ -758,6 +772,7 @@ export function attachLiveQaWebSocketServer(
 
               if (content.interrupted) {
                 clearGenTimer();
+                liveCleaner = null;
                 sendJson(clientWs, { type: "interrupted" });
                 currentTurnId = null;
                 firstOutputDeltaSent = false;

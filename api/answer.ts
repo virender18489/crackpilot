@@ -22,6 +22,7 @@ import {
   normalizeImagePayload,
   streamScreenVisionSSE,
 } from "../server/visionHelper.ts";
+import { HUMAN_STYLE_TEMPERATURE } from "../src/lib/humanStyle.ts";
 import { shouldBackendIgnoreTranscript } from "../src/lib/questionFilter.ts";
 import type { ActiveProblemContext } from "../src/types.ts";
 
@@ -82,7 +83,7 @@ async function streamOpenAICompatible(params: {
     body: JSON.stringify({
       model: params.model,
       stream: true,
-      temperature: 0.72,
+      temperature: HUMAN_STYLE_TEMPERATURE,
       top_p: 0.9,
       frequency_penalty: 0.45,
       presence_penalty: 0.3,
@@ -308,20 +309,20 @@ export default async function handler(
     : "";
 
   const comparisonFormatInstruction = isThreeWayComparisonReq
-    ? `Output EXACTLY three separate short paragraphs separated by blank lines (two newlines)—one per concept, NEVER skipping any of the three. Paragraph 1 covers ONLY the first concept starting with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept starting with its name **bolded**. Insert a blank line. Paragraph 3 covers ONLY the third concept starting with its name **bolded**. Stop immediately after Paragraph 3—zero intro, zero "lets you" / "It's ideal for" / "refers to", zero summary closing.`
-    : `Output EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept starting with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept starting with its name **bolded**. Stop immediately after Paragraph 2—zero intro, zero "lets you" / "It's ideal for" / "refers to", zero summary closing.`;
+    ? `Write 3 short, normal flowing paragraphs separated by blank lines—one paragraph per item so none of the three is skipped. Use short, simple sentences (one idea per sentence). No bold text, no bullet points, no headings, no emojis, no intro filler, and no summary closing.`
+    : `Write 2 short, normal flowing paragraphs separated by a blank line—one paragraph per item. Use short, simple sentences (one idea per sentence). No bold text, no bullet points, no headings, no emojis, no intro filler, and no summary closing.`;
 
   const userPrompt = isCodeReq
     ? recentContext
-      ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
-      : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+      ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+      : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
     : isComparisonReq
       ? recentContext
         ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
         : `Interviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
       : recentContext
-        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`
-        : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`;
+        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in a short, normal flowing paragraph using short simple sentences (no bold text, no bullets, no intro filler, no summary closing).${langConstraintHint}`
+        : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in a short, normal flowing paragraph using short simple sentences (no bold text, no bullets, no intro filler, no summary closing).${langConstraintHint}`;
 
   const groqKey = readCleanKey("GROQ_API_KEY");
   const openaiKey = readCleanKey("OPENAI_API_KEY");
@@ -338,7 +339,7 @@ export default async function handler(
           { role: "system", content: systemPrompt },
           { role: "user", content: userPrompt },
         ],
-        temperature: 0.72,
+        temperature: HUMAN_STYLE_TEMPERATURE,
         topP: 0.9,
         frequencyPenalty: 0.45,
         presencePenalty: 0.3,
@@ -410,7 +411,7 @@ export default async function handler(
         contents: userPrompt,
         config: {
           systemInstruction: systemPrompt,
-          temperature: 0.72,
+          temperature: HUMAN_STYLE_TEMPERATURE,
           topP: 0.9,
           maxOutputTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
           thinkingConfig: { thinkingBudget: 0 },

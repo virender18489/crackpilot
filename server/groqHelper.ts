@@ -1,3 +1,8 @@
+import {
+  HUMAN_STYLE_TEMPERATURE,
+  createHumanResponseStreamCleaner,
+} from "../src/lib/humanStyle.ts";
+
 export const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
 export const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
@@ -166,70 +171,15 @@ const deadModelsUntil = new Map<string, number>();
 const DEAD_MODEL_TTL_MS = 60 * 60 * 1000;
 
 /**
- * Streaming wrapper that cleanly strips any outer wrapping quotation marks ("..." / “...”)
- * without adding latency or stripping internal quotes inside code blocks.
+ * Streaming post-processor that strips markdown symbols (**, ##, *, -), emojis,
+ * opening AI filler lines ("Sure!", "Certainly!", "Great question!", "As an AI"),
+ * and outer wrapping quotation marks while preserving fenced code blocks.
  */
 export function createQuoteStripEmitter(emit: (chunk: string) => void): {
   push: (delta: string) => void;
   flush: () => void;
 } {
-  let started = false;
-  let heldTrailingQuote = "";
-  let endedWithSpace = false;
-  let insideCodeBlock = false;
-  let fenceCarry = "";
-
-  return {
-    push(delta: string) {
-      if (!delta) return;
-      let text = heldTrailingQuote + delta.replace(/\u2011/g, "-");
-      heldTrailingQuote = "";
-
-      if (!started) {
-        const withoutLeadingWs = text.replace(/^\s+/, "");
-        if (!withoutLeadingWs) return;
-        started = true;
-        text = withoutLeadingWs.replace(/^["“]+/, "");
-        if (!text) return;
-      }
-
-      // Track fenced code blocks so code indentation is never touched
-      const combinedFence = fenceCarry + text;
-      const fenceMatches = combinedFence.match(/```/g);
-      if (fenceMatches && fenceMatches.length % 2 === 1) {
-        insideCodeBlock = !insideCodeBlock;
-      }
-      fenceCarry = combinedFence.slice(-2);
-
-      // Hold a trailing quote character briefly in case it is the closing wrapping quote
-      const trailingMatch = text.match(/(["”]+\s*)$/);
-      if (trailingMatch) {
-        heldTrailingQuote = trailingMatch[1];
-        text = text.slice(0, text.length - heldTrailingQuote.length);
-      }
-
-      if (!insideCodeBlock && text) {
-        text = text.replace(/ {2,}/g, " ");
-        if (endedWithSpace && text.startsWith(" ")) {
-          text = text.slice(1);
-        }
-        endedWithSpace = text.endsWith(" ");
-      }
-
-      if (text) {
-        emit(text);
-      }
-    },
-    flush() {
-      if (heldTrailingQuote) {
-        const cleaned = heldTrailingQuote.replace(/["”]+/g, "");
-        heldTrailingQuote = "";
-        if (cleaned.trim()) {
-          emit(cleaned);
-        }
-      }
-    },
-  };
+  return createHumanResponseStreamCleaner(emit);
 }
 
 export async function streamGroqChatCompletion(
@@ -263,7 +213,7 @@ export async function streamGroqChatCompletion(
     const requestPayload: Record<string, unknown> = {
       model,
       stream: true,
-      temperature: params.temperature ?? 0.72,
+      temperature: params.temperature ?? HUMAN_STYLE_TEMPERATURE,
       top_p: params.topP ?? 0.9,
       frequency_penalty: params.frequencyPenalty ?? 0.45,
       presence_penalty: params.presencePenalty ?? 0.3,

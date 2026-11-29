@@ -7,6 +7,10 @@ import {
   generateContentStreamResilient,
   normalizeProgrammingLanguage,
 } from "../server/dsaEngine.ts";
+import {
+  HUMAN_STYLE_TEMPERATURE,
+  createHumanResponseStreamCleaner,
+} from "../src/lib/humanStyle.ts";
 
 interface VideoBody {
   frames?: string[];
@@ -108,13 +112,18 @@ export default async function handler(
       contents: { parts },
       config: {
         systemInstruction: systemPrompt,
+        temperature: HUMAN_STYLE_TEMPERATURE,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       },
     });
     sendEvent({ meta: { engine: "gemini", model } });
+    const cleaner = createHumanResponseStreamCleaner((cleanText) => {
+      sendEvent({ chunk: cleanText, text: cleanText });
+    });
     for await (const chunk of stream) {
-      if (chunk.text) sendEvent({ chunk: chunk.text, text: chunk.text });
+      if (chunk.text) cleaner.push(chunk.text);
     }
+    cleaner.flush();
     sendEvent({ done: true });
     res.end();
   } catch (err) {

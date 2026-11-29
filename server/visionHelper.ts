@@ -1,7 +1,13 @@
 import { GoogleGenAI } from "@google/genai";
+import {
+  HUMAN_STYLE_PROMPT,
+  HUMAN_STYLE_TEMPERATURE,
+  createHumanResponseStreamCleaner,
+} from "../src/lib/humanStyle.ts";
 
-export const SCREEN_VISION_SYSTEM_PROMPT =
-  "You are reading a screenshot of the user's screen (such as a code editor, Notepad, terminal, or coding assessment). Ignore any CrackPilot UI overlay. Read all visible code or questions carefully. If code is shown, state the **Exact Output** first on its own clear line (e.g., `Output: Amit, John`), followed by a brief, clear explanation of how it works or the exact fix if there is a bug. If a multiple-choice or written question is shown, state the exact correct answer first, then a short explanation.";
+export const SCREEN_VISION_SYSTEM_PROMPT = `${HUMAN_STYLE_PROMPT}
+
+Screen task: You are reading a screenshot of the user's screen (such as a code editor, Notepad, terminal, or coding assessment). Ignore any CrackPilot UI overlay. Read all visible code or questions carefully. If code is shown, state the exact output first on its own line (like Output: Amit, John), then explain briefly how it works or how to fix a bug. If a multiple-choice or written question is shown, give the exact answer first, then a short explanation.`;
 
 export const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
 export const GEMINI_VISION_MODEL = "gemini-2.5-flash";
@@ -107,7 +113,7 @@ async function streamGeminiVision(params: {
     },
     config: {
       systemInstruction: params.systemPrompt,
-      temperature: 0.15,
+      temperature: HUMAN_STYLE_TEMPERATURE,
       maxOutputTokens: 700,
       thinkingConfig: { thinkingBudget: 0 },
     },
@@ -115,20 +121,24 @@ async function streamGeminiVision(params: {
 
   let metaSent = false;
   let emittedChars = 0;
+  const cleaner = createHumanResponseStreamCleaner((cleanText) => {
+    if (!metaSent) {
+      metaSent = true;
+      params.sendEvent({
+        meta: { engine: "gemini", model: GEMINI_VISION_MODEL },
+      });
+    }
+    emittedChars += cleanText.length;
+    params.sendEvent({ chunk: cleanText, text: cleanText });
+  });
 
   for await (const chunk of stream) {
     const text = chunk.text;
     if (text) {
-      if (!metaSent) {
-        metaSent = true;
-        params.sendEvent({
-          meta: { engine: "gemini", model: GEMINI_VISION_MODEL },
-        });
-      }
-      emittedChars += text.length;
-      params.sendEvent({ chunk: text, text });
+      cleaner.push(text);
     }
   }
+  cleaner.flush();
 
   return { emittedChars, model: GEMINI_VISION_MODEL };
 }
@@ -158,7 +168,7 @@ async function streamOpenAICompatibleVision(params: {
       body: JSON.stringify({
         model: params.model,
         stream: true,
-        temperature: 0.15,
+        temperature: HUMAN_STYLE_TEMPERATURE,
         max_tokens: 700,
         messages: [
           { role: "system", content: params.systemPrompt },
@@ -191,6 +201,16 @@ async function streamOpenAICompatibleVision(params: {
   let buf = "";
   let metaSent = false;
   let emittedChars = 0;
+  const cleaner = createHumanResponseStreamCleaner((cleanText) => {
+    if (!metaSent) {
+      metaSent = true;
+      params.sendEvent({
+        meta: { engine: params.engine, model: params.model },
+      });
+    }
+    emittedChars += cleanText.length;
+    params.sendEvent({ chunk: cleanText, text: cleanText });
+  });
 
   while (true) {
     const { done, value } = await reader.read();
@@ -210,20 +230,14 @@ async function streamOpenAICompatibleVision(params: {
         };
         const delta = parsed.choices?.[0]?.delta?.content;
         if (delta) {
-          if (!metaSent) {
-            metaSent = true;
-            params.sendEvent({
-              meta: { engine: params.engine, model: params.model },
-            });
-          }
-          emittedChars += delta.length;
-          params.sendEvent({ chunk: delta, text: delta });
+          cleaner.push(delta);
         }
       } catch {
         // Ignore partial JSON frames
       }
     }
   }
+  cleaner.flush();
 
   return { emittedChars, model: params.model };
 }
