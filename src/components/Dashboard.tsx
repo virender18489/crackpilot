@@ -10,6 +10,7 @@ import {
   FileText,
   History,
   KeyRound,
+  Keyboard,
   Laptop,
   LayoutDashboard,
   LogOut,
@@ -28,6 +29,7 @@ import {
   WINDOWS_EXE_FILENAME,
   WINDOWS_EXE_URL,
 } from "../data/crackpilotPackages";
+import { SOFTWARE_SHORTCUTS } from "../constants/shortcuts";
 import {
   ANSWER_STYLES,
   CUSTOM_ROLE_OPTION,
@@ -832,6 +834,116 @@ export function Dashboard({
                       interview stories inside Knowledge Engine.
                     </p>
                   </div>
+                </div>
+              </div>
+
+              {/* Software Keyboard Shortcuts Card */}
+              <div
+                id="workspace-keyboard-shortcuts"
+                className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 space-y-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#b4f416]/25 bg-[#b4f416]/10">
+                      <Keyboard className="h-4.5 w-4.5 text-[#b4f416]" />
+                    </div>
+                    <div className="min-w-0">
+                      <h2 className="text-base font-bold text-white">
+                        Software Keyboard Shortcuts
+                      </h2>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Use these global hotkeys anytime during a live session
+                        to control Crackpilot without touching your mouse.
+                      </p>
+                    </div>
+                  </div>
+                  <span className="inline-flex shrink-0 items-center rounded-md border border-[#b4f416]/30 bg-[#b4f416]/10 px-2.5 py-1 font-mono text-[11px] font-semibold text-[#b4f416]">
+                    Windows &amp; Mac Ready
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+                  {SOFTWARE_SHORTCUTS.map((shortcut) => (
+                    <div
+                      key={shortcut.id}
+                      className="flex items-start justify-between gap-3 rounded-xl border border-white/[0.07] bg-[#0c0e12] px-4 py-3.5 transition-colors hover:border-[#b4f416]/35"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <h3 className="text-xs font-semibold text-white leading-snug">
+                            {shortcut.title}
+                          </h3>
+                          {shortcut.isGlobalOs && (
+                            <span className="rounded bg-[#b4f416]/12 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-[#b4f416]">
+                              Global
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-relaxed text-zinc-400">
+                          {shortcut.description}
+                        </p>
+                      </div>
+
+                      <div className="shrink-0 flex flex-col items-end gap-1.5 pt-0.5">
+                        <div className="inline-flex items-center gap-1">
+                          {shortcut.keys.map((keyLabel, idx) => {
+                            const isPrimary = idx === shortcut.keys.length - 1;
+                            return (
+                              <span
+                                key={`${shortcut.id}-${keyLabel}-${idx}`}
+                                className="inline-flex items-center gap-1"
+                              >
+                                {idx > 0 && (
+                                  <span className="font-mono text-[10px] text-zinc-500">
+                                    +
+                                  </span>
+                                )}
+                                <kbd
+                                  className={
+                                    isPrimary
+                                      ? "inline-flex min-w-[24px] items-center justify-center rounded-md border border-[#b4f416]/45 bg-[#b4f416]/12 px-2 py-0.5 font-mono text-[11px] font-bold text-[#b4f416] shadow-[inset_0_-1px_0_rgba(180,244,22,0.25)]"
+                                      : "inline-flex min-w-[24px] items-center justify-center rounded-md border border-white/15 bg-[#161a22] px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-200 shadow-[inset_0_-1px_0_rgba(255,255,255,0.08)]"
+                                  }
+                                >
+                                  {keyLabel}
+                                </kbd>
+                              </span>
+                            );
+                          })}
+                        </div>
+                        {shortcut.altKeys && (
+                          <div className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-500">
+                            <span>or</span>
+                            {shortcut.altKeys.map((keyLabel, idx) => {
+                              const isPrimary =
+                                idx === shortcut.altKeys!.length - 1;
+                              return (
+                                <span
+                                  key={`${shortcut.id}-alt-${keyLabel}-${idx}`}
+                                  className="inline-flex items-center gap-0.5"
+                                >
+                                  {idx > 0 && (
+                                    <span className="text-[9px] text-zinc-600">
+                                      +
+                                    </span>
+                                  )}
+                                  <kbd
+                                    className={
+                                      isPrimary
+                                        ? "inline-flex items-center justify-center rounded border border-[#b4f416]/30 bg-[#b4f416]/8 px-1.5 py-0.5 text-[10px] font-semibold text-[#b4f416]"
+                                        : "inline-flex items-center justify-center rounded border border-white/10 bg-[#141820] px-1.5 py-0.5 text-[10px] font-medium text-zinc-300"
+                                    }
+                                  >
+                                    {keyLabel}
+                                  </kbd>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             </>

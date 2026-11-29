@@ -34,6 +34,7 @@ import {
   SessionTimerDisplay,
 } from "./HudTelemetryWidgets";
 import { LiveAudioQAEngine } from "./LiveAudioQAEngine";
+import { SOFTWARE_SHORTCUT_MAP } from "../constants/shortcuts";
 import { SAMPLE_INTERVIEW_QUESTIONS } from "../data/crackpilotPackages";
 import {
   ANSWER_STYLES,
@@ -3971,6 +3972,7 @@ export function SoftwareOverlay({
                 <button
                   type="submit"
                   disabled={!questionInput.trim()}
+                  title={SOFTWARE_SHORTCUT_MAP["send-question"].tooltip}
                   className="shrink-0 rounded-lg bg-[#5b74d8] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#4e67cc] transition-colors disabled:opacity-45 cursor-pointer"
                 >
                   Send
@@ -4255,7 +4257,7 @@ export function SoftwareOverlay({
                 <button
                   type="button"
                   onClick={() => handleToggleAutoScroll()}
-                  title="Auto-Scroll ON/OFF (Alt+T / Ctrl+T)"
+                  title={SOFTWARE_SHORTCUT_MAP["auto-scroll"].tooltip}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     autoScroll
                       ? "border-slate-500/40 bg-[#1c2640]/95 text-sky-300"
@@ -4269,22 +4271,24 @@ export function SoftwareOverlay({
                 <button
                   type="button"
                   onClick={() => void handleFastTrigger()}
-                  title="Fast 3-bullet answer (Alt+X)"
+                  title={SOFTWARE_SHORTCUT_MAP["fast-answer"].tooltip}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#2fa877] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#279367] transition-colors cursor-pointer"
                 >
                   <Zap className="h-3.5 w-3.5" />
-                  <span>Fast (Alt+X)</span>
+                  <span>Fast ({SOFTWARE_SHORTCUT_MAP["fast-answer"].comboLabel})</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => void handleCaptureScreen("alt_s")}
-                  title="Capture screen / chat box / DSA problem (Alt+S)"
+                  title={SOFTWARE_SHORTCUT_MAP["screen-capture"].tooltip}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#405fe8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3552d6] transition-colors cursor-pointer"
                 >
                   <Camera className="h-3.5 w-3.5" />
                   <span>
-                    {hasSharedScreen ? "Capture (Alt+S)" : "Capture (Alt+S)"}
+                    {hasSharedScreen
+                      ? `Capture (${SOFTWARE_SHORTCUT_MAP["screen-capture"].comboLabel})`
+                      : `Capture (${SOFTWARE_SHORTCUT_MAP["screen-capture"].comboLabel})`}
                   </span>
                 </button>
 
@@ -4304,7 +4308,7 @@ export function SoftwareOverlay({
                     type="button"
                     onClick={() => void handleVideoPageScan()}
                     disabled={videoScanCountdown > 0}
-                    title="Record timed screen video across page to solve all questions (Alt+V)"
+                    title={SOFTWARE_SHORTCUT_MAP["video-scan"].tooltip}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                       videoScanCountdown > 0
                         ? "bg-sky-600 text-white"
@@ -4335,7 +4339,7 @@ export function SoftwareOverlay({
                 <button
                   type="button"
                   onClick={() => void handleReconnect()}
-                  title="Instant Reconnect (Alt+R)"
+                  title={SOFTWARE_SHORTCUT_MAP.reconnect.tooltip}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-600/50 bg-[#1f293f]/95 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700/70 transition-colors cursor-pointer"
                 >
                   <RefreshCw
@@ -4424,8 +4428,8 @@ export function SoftwareOverlay({
                   aria-pressed={isBehindMode}
                   title={
                     isBehindMode
-                      ? "Click-through active: clicks & typing pass to the window behind Crackpilot. Click this button or press Alt+M to turn OFF."
-                      : "Enable Behind / Write Mode (Alt+M): keep overlay visible on top while clicking & typing directly behind it."
+                      ? `Click-through active: clicks & typing pass to the window behind Crackpilot. Click this button or press ${SOFTWARE_SHORTCUT_MAP["behind-mode"].comboLabel} to turn OFF.`
+                      : SOFTWARE_SHORTCUT_MAP["behind-mode"].tooltip
                   }
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer ${
                     isBehindMode
@@ -4440,8 +4444,8 @@ export function SoftwareOverlay({
                   )}
                   <span>
                     {isBehindMode
-                      ? "Behind: ON (Alt+M)"
-                      : "Behind / Write (Alt+M)"}
+                      ? `Behind: ON (${SOFTWARE_SHORTCUT_MAP["behind-mode"].comboLabel})`
+                      : `Behind / Write (${SOFTWARE_SHORTCUT_MAP["behind-mode"].comboLabel})`}
                   </span>
                 </button>
 
@@ -4449,7 +4453,7 @@ export function SoftwareOverlay({
                 <button
                   type="button"
                   onClick={() => setShowFontPopover((v) => !v)}
-                  title="Adjust Q&A font size (Alt+F)"
+                  title={SOFTWARE_SHORTCUT_MAP["font-size"].tooltip}
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                     showFontPopover
                       ? "border-sky-400/70 bg-sky-600/30 text-white"
@@ -4464,7 +4468,7 @@ export function SoftwareOverlay({
                 <button
                   type="button"
                   onClick={handleDisconnect}
-                  title="Disconnect Session (Alt+D)"
+                  title={SOFTWARE_SHORTCUT_MAP.disconnect.tooltip}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#9e5370] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#8c4460] transition-colors cursor-pointer"
                 >
                   <Power className="h-3.5 w-3.5" />
