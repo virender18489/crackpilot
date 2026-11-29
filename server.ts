@@ -17,6 +17,7 @@ import {
   buildDsaAnalysisSummaryMarkdown,
   buildDsaFollowUpSystemPrompt,
   buildHumanInterviewSystemPrompt,
+  detectExplicitRequestedLanguage,
   generateContentStreamResilient,
   isCodeCreationRequest,
   isComparisonQuestion,
@@ -26,6 +27,7 @@ import {
 import {
   createQuoteStripEmitter,
   streamGroqChatCompletion,
+  warmGroqConnection,
 } from "./server/groqHelper.ts";
 import {
   MAX_KNOWLEDGE_ENTRIES,
@@ -428,16 +430,20 @@ async function startServer() {
     }
   };
 
-  // Health & Config
+  // Health & Config (also non-blocking pre-warms Groq active model cache)
   app.get("/api/health", (_req, res) => {
-    const cleanEnv = (k: string) => {
+    const readCleanEnv = (k: string) => {
       const v = (process.env[k] || "").trim().replace(/^['"]|['"]$/g, "");
-      return Boolean(v && !/your_|placeholder/i.test(v));
+      return v && !/your_|placeholder/i.test(v) ? v : "";
     };
-    const groq = cleanEnv("GROQ_API_KEY");
-    const deepgram = cleanEnv("DEEPGRAM_API_KEY");
+    const groqKey = readCleanEnv("GROQ_API_KEY");
+    const groq = Boolean(groqKey);
+    const deepgram = Boolean(readCleanEnv("DEEPGRAM_API_KEY"));
     const openai = hasOpenAIKey();
-    const gemini = cleanEnv("GEMINI_API_KEY");
+    const gemini = Boolean(readCleanEnv("GEMINI_API_KEY"));
+    if (groqKey) {
+      void warmGroqConnection(groqKey);
+    }
     res.json({
       ok: true,
       sseSupported: true,
@@ -1990,6 +1996,10 @@ async function startServer() {
         : "";
 
     const isComparisonReq = !isDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
+    const explicitLang = !isDsaFollowUp ? detectExplicitRequestedLanguage(cleanQuestion) : null;
+    const langConstraintHint = explicitLang
+      ? ` ${explicitLang.directive} Use \`\`\`${explicitLang.fenceTag} for the code block.`
+      : "";
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -1997,15 +2007,15 @@ async function startServer() {
         : `Interviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
       : isCodeReq
         ? recentContext
-          ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
-          : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
+          ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+          : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
         : isComparisonReq
           ? recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Then insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Zero intro or summary lines.`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Then insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Zero intro or summary lines.`
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Stop immediately after Paragraph 2—zero intro or summary closing.`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Stop immediately after Paragraph 2—zero intro or summary closing.`
           : recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language matching the exact Answer Style rules.`;
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`;
 
     let streamedAnyChunk = false;
     const groqKey = (process.env.GROQ_API_KEY || "")
@@ -2192,12 +2202,19 @@ async function startServer() {
 
   app.post("/api/answer", handleStreamingInterviewAnswer);
   app.post("/api/incoming-question", handleStreamingInterviewAnswer);
-  app.get("/api/incoming-question", (_req, res) => {
+  app.get("/api/incoming-question", async (_req, res) => {
+    const groqKey = (process.env.GROQ_API_KEY || "")
+      .trim()
+      .replace(/^['"]|['"]$/g, "");
+    if (groqKey && !/your_|placeholder/i.test(groqKey)) {
+      await warmGroqConnection(groqKey);
+    }
     res.json({
       ok: true,
       endpoint: "/api/incoming-question",
       streaming: true,
       ready: true,
+      warmed: true,
     });
   });
 
@@ -2744,6 +2761,12 @@ async function startServer() {
 
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Crackpilot server running on http://localhost:${PORT}`);
+    const bootGroqKey = (process.env.GROQ_API_KEY || "")
+      .trim()
+      .replace(/^['"]|['"]$/g, "");
+    if (bootGroqKey && !/your_|placeholder/i.test(bootGroqKey)) {
+      void warmGroqConnection(bootGroqKey);
+    }
   });
 }
 

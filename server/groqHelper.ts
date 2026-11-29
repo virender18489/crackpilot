@@ -84,10 +84,16 @@ export async function getGroqCandidateModels(
         }
 
         const candidates = ordered.slice(0, 4);
+        const nowTs = Date.now();
+        for (const preferred of PREFERRED_GROQ_MODELS) {
+          if (!activeSet.has(preferred)) {
+            deadModelsUntil.set(preferred, nowTs + DEAD_MODEL_TTL_MS);
+          }
+        }
         modelCache = {
           keyFingerprint: keyFp,
           candidates,
-          fetchedAt: Date.now(),
+          fetchedAt: nowTs,
         };
         return candidates;
       }
@@ -103,6 +109,35 @@ export async function getGroqCandidateModels(
     fetchedAt: Date.now() - CACHE_TTL_MS + 30_000, // Short 30s TTL when lookup failed
   };
   return fallbackCandidates;
+}
+
+let warmupInFlight: Promise<void> | null = null;
+
+/**
+ * Non-blocking pre-warm for Groq TLS + active model cache so Question #1
+ * hits the fastest active model immediately with zero 404 probe penalty.
+ */
+export function warmGroqConnection(apiKey: string): Promise<void> {
+  const cleanKey = (apiKey || "").trim();
+  if (!cleanKey) return Promise.resolve();
+  const keyFp = fingerprintKey(cleanKey);
+  if (
+    modelCache &&
+    modelCache.keyFingerprint === keyFp &&
+    Date.now() - modelCache.fetchedAt < CACHE_TTL_MS &&
+    modelCache.candidates.length > 0
+  ) {
+    return Promise.resolve();
+  }
+  if (!warmupInFlight) {
+    warmupInFlight = getGroqCandidateModels(cleanKey)
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        warmupInFlight = null;
+      });
+  }
+  return warmupInFlight;
 }
 
 export async function resolveActiveGroqChatModel(
@@ -201,10 +236,21 @@ export async function streamGroqChatCompletion(
   params: StreamGroqChatParams
 ): Promise<{ model: string; emittedChars: number }> {
   const now = Date.now();
-  // Fast path: try llama-3.3-70b-versatile immediately with ZERO blocking /models pre-flight lookup
-  const fastOrder = PREFERRED_GROQ_MODELS.filter(
-    (m) => (deadModelsUntil.get(m) || 0) <= now
-  );
+  const keyFp = fingerprintKey(params.apiKey);
+  const warmCached =
+    modelCache &&
+    modelCache.keyFingerprint === keyFp &&
+    now - modelCache.fetchedAt < CACHE_TTL_MS &&
+    modelCache.candidates.length > 0
+      ? modelCache.candidates.filter((m) => (deadModelsUntil.get(m) || 0) <= now)
+      : [];
+
+  // Fast path: use pre-warmed active model cache first (0 wasted 404 round-trips on Q1),
+  // otherwise try preferred models immediately with zero blocking /models pre-flight lookup.
+  const fastOrder =
+    warmCached.length > 0
+      ? warmCached
+      : PREFERRED_GROQ_MODELS.filter((m) => (deadModelsUntil.get(m) || 0) <= now);
   const modelsToTry: string[] =
     fastOrder.length > 0 ? [...fastOrder] : await getGroqCandidateModels(params.apiKey);
 

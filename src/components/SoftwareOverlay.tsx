@@ -305,6 +305,18 @@ export function SoftwareOverlay({
   const dgWsActiveRef = useRef<boolean>(false);
   const dgKeepAliveRef = useRef<number | null>(null);
   const dgReconnectTimerRef = useRef<number | null>(null);
+  const dgPendingPcmQueueRef = useRef<ArrayBuffer[]>([]);
+  const prefetchedDgConfigRef = useRef<{
+    fetchedAt: number;
+    cfg: {
+      ok?: boolean;
+      mode?: "bearer" | "proxy" | "fallback";
+      token?: string;
+      wsUrl?: string;
+      fallbackWsUrl?: string;
+      wsPath?: string;
+    };
+  } | null>(null);
   const chunkSeqRef = useRef<number>(0);
   const orderedChunkTextsRef = useRef<Map<number, string>>(new Map());
   const inFlightChunksRef = useRef<number>(0);
@@ -749,6 +761,42 @@ export function SoftwareOverlay({
   useEffect(() => {
     if (!isSessionLive) return;
     void checkServerDiagnostics();
+    if (!hasConfiguredBackend()) return;
+
+    // Non-blocking warmup for /api/incoming-question (Groq model cache + serverless cold start)
+    // and pre-fetch Deepgram short-lived live token so clicking Start connects in 0ms.
+    void fetch(apiUrl("/api/incoming-question"), {
+      method: "GET",
+      cache: "no-store",
+    }).catch(() => {});
+
+    const cur = profileRef.current;
+    void fetch(apiUrl("/api/deepgram-token"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({
+        role: cur.role || "",
+        skills: cur.skills || "",
+        resumeText: (cur.resumeText || "").slice(0, 6000),
+        jdText: (cur.jdText || "").slice(0, 6000),
+      }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const cfg = (await res.json()) as {
+          ok?: boolean;
+          mode?: "bearer" | "proxy" | "fallback";
+          token?: string;
+          wsUrl?: string;
+          fallbackWsUrl?: string;
+          wsPath?: string;
+        };
+        if (cfg.ok && cfg.mode !== "fallback") {
+          prefetchedDgConfigRef.current = { fetchedAt: Date.now(), cfg };
+        }
+      })
+      .catch(() => {});
   }, [isSessionLive, checkServerDiagnostics]);
 
   // Called only when isolated SessionTimerDisplay hits 00:00
@@ -1457,6 +1505,7 @@ export function SoftwareOverlay({
       }
       dgWsRef.current = null;
     }
+    dgPendingPcmQueueRef.current = [];
 
     if (chunkTimerRef.current !== null) {
       window.clearInterval(chunkTimerRef.current);
@@ -1956,24 +2005,7 @@ export function SoftwareOverlay({
           }
           try {
             const cur = profileRef.current;
-            const tokenRes = await fetch(apiUrl("/api/deepgram-token"), {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-              },
-              cache: "no-store",
-              body: JSON.stringify({
-                role: cur.role || "",
-                skills: cur.skills || "",
-                resumeText: (cur.resumeText || "").slice(0, 6000),
-                jdText: (cur.jdText || "").slice(0, 6000),
-              }),
-            });
-            if (!tokenRes.ok) {
-              startWebSpeechBackup();
-              return;
-            }
-            const cfg = (await tokenRes.json()) as {
+            type DgTokenCfg = {
               ok?: boolean;
               mode?: "bearer" | "proxy" | "fallback";
               token?: string;
@@ -1981,8 +2013,33 @@ export function SoftwareOverlay({
               fallbackWsUrl?: string;
               wsPath?: string;
             };
+            let cfg: DgTokenCfg | null = null;
+            const cached = prefetchedDgConfigRef.current;
+            if (attempt === 0 && cached && Date.now() - cached.fetchedAt < 45_000) {
+              cfg = cached.cfg;
+              prefetchedDgConfigRef.current = null;
+            } else {
+              const tokenRes = await fetch(apiUrl("/api/deepgram-token"), {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                },
+                cache: "no-store",
+                body: JSON.stringify({
+                  role: cur.role || "",
+                  skills: cur.skills || "",
+                  resumeText: (cur.resumeText || "").slice(0, 6000),
+                  jdText: (cur.jdText || "").slice(0, 6000),
+                }),
+              });
+              if (!tokenRes.ok) {
+                startWebSpeechBackup();
+                return;
+              }
+              cfg = (await tokenRes.json()) as DgTokenCfg;
+            }
             if (!isListeningRef.current || !isEngineRunningRef.current) return;
-            if (!cfg.ok || cfg.mode === "fallback") {
+            if (!cfg || !cfg.ok || cfg.mode === "fallback") {
               startWebSpeechBackup();
               return;
             }
@@ -2019,6 +2076,15 @@ export function SoftwareOverlay({
               }
               dgWsActiveRef.current = true;
               setLiveApiError(null);
+              // Flush any early 16kHz PCM frames captured while the socket was handshaking
+              const queuedFrames = dgPendingPcmQueueRef.current.splice(0);
+              for (const buf of queuedFrames) {
+                try {
+                  ws.send(buf);
+                } catch {
+                  break;
+                }
+              }
               // Stop Web Speech backup if running so Deepgram WS is single source of truth
               if (recognitionRef.current) {
                 try {
@@ -2243,6 +2309,25 @@ export function SoftwareOverlay({
 
           // Primary zero-lag path: stream exact 16,000 Hz 16-bit mono Linear16 PCM to Deepgram Nova-3
           const ws = dgWsRef.current;
+          if (ws && ws.readyState === WebSocket.CONNECTING) {
+            const pcm16 = downsampleFloat32ToInt16(
+              monoInput,
+              ctx.sampleRate,
+              16000
+            );
+            if (pcm16.length > 0) {
+              const byteView = (pcm16.buffer as ArrayBuffer).slice(
+                pcm16.byteOffset,
+                pcm16.byteOffset + pcm16.byteLength
+              );
+              const queue = dgPendingPcmQueueRef.current;
+              queue.push(byteView);
+              if (queue.length > 45) {
+                queue.shift();
+              }
+            }
+            return;
+          }
           if (ws && ws.readyState === WebSocket.OPEN) {
             if (enableMicNoiseGate) {
               // Real-time RMS / Decibel Noise Gate via Web Audio AnalyserNode:
@@ -3086,12 +3171,10 @@ export function SoftwareOverlay({
       )
     );
 
-    try {
-      resetBackendHealthCache();
-      await connectEventStream(true);
-    } catch (err) {
+    // Start SSE stream and audio capture IN PARALLEL (never block mic/Deepgram startup on /api/health probe)
+    void connectEventStream(false).catch((err) => {
       console.error("[Crackpilot Overlay] Start stream failed:", err);
-    }
+    });
 
     if (isEngineRunningRef.current && !isListeningRef.current) {
       await startSelectedAudioSource(selectedAudioInputRef.current);

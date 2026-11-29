@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "http";
+import { warmGroqConnection } from "../server/groqHelper.ts";
 import answerHandler from "./answer.ts";
 
 export default async function handler(
@@ -16,6 +17,12 @@ export default async function handler(
   }
 
   if (req.method === "GET") {
+    const groqKey = (process.env.GROQ_API_KEY || "")
+      .trim()
+      .replace(/^['"]|['"]$/g, "");
+    if (groqKey && !/your_|placeholder/i.test(groqKey)) {
+      await warmGroqConnection(groqKey);
+    }
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.end(
@@ -24,6 +31,7 @@ export default async function handler(
         endpoint: "/api/incoming-question",
         streaming: true,
         ready: true,
+        warmed: true,
       })
     );
     return;

@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "http";
 import {
   buildDsaFollowUpSystemPrompt,
   buildHumanInterviewSystemPrompt,
+  detectExplicitRequestedLanguage,
   generateContentStreamResilient,
   isCodeCreationRequest,
   isComparisonQuestion,
@@ -295,18 +296,22 @@ export default async function handler(
       : "";
 
   const isComparisonReq = !useDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
+  const explicitLang = !useDsaFollowUp ? detectExplicitRequestedLanguage(cleanQuestion) : null;
+  const langConstraintHint = explicitLang
+    ? ` ${explicitLang.directive} Use \`\`\`${explicitLang.fenceTag} for the code block.`
+    : "";
 
   const userPrompt = isCodeReq
     ? recentContext
-      ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
-      : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) one crisp 3-4 sentence first-person developer summary paragraph with backticked identifiers and zero AI filler, immediately followed by (2) one complete runnable fenced code block with the exact language tag. Output zero text after the code block.`
+      ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+      : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short casual human sentences explaining how it works (zero AI filler or brochure closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
     : isComparisonReq
       ? recentContext
-        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Then insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Zero intro or summary lines.`
-        : `Interviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Then insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Zero intro or summary lines.`
+        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Stop immediately after Paragraph 2—zero intro or summary closing.`
+        : `Interviewer just asked:\n"${cleanQuestion}"\n\nOutput EXACTLY two separate short paragraphs separated by a blank line (two newlines). Paragraph 1 covers ONLY the first concept with its name **bolded**. Insert a blank line. Paragraph 2 covers ONLY the second concept with its name **bolded**. Stop immediately after Paragraph 2—zero intro or summary closing.`
       : recentContext
-        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in natural human spoken language.`
-        : cleanQuestion;
+        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`
+        : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer casually in 2 to 3 short spoken sentences and stop as soon as you explain the point (zero robotic closing sentence).${langConstraintHint}`;
 
   const groqKey = readCleanKey("GROQ_API_KEY");
   const openaiKey = readCleanKey("OPENAI_API_KEY");

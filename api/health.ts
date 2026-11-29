@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "http";
+import { warmGroqConnection } from "../server/groqHelper.ts";
 
-function hasCleanKey(name: string): boolean {
+function readCleanKey(name: string): string {
   const val = (process.env[name] || "").trim().replace(/^['"]|['"]$/g, "");
-  return Boolean(val && !/your_|placeholder/i.test(val));
+  return val && !/your_|placeholder/i.test(val) ? val : "";
 }
 
 export default function handler(req: IncomingMessage, res: ServerResponse) {
@@ -17,10 +18,15 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     return;
   }
 
-  const groq = hasCleanKey("GROQ_API_KEY");
-  const deepgram = hasCleanKey("DEEPGRAM_API_KEY");
-  const openai = hasCleanKey("OPENAI_API_KEY");
-  const gemini = hasCleanKey("GEMINI_API_KEY");
+  const groqKey = readCleanKey("GROQ_API_KEY");
+  const groq = Boolean(groqKey);
+  const deepgram = Boolean(readCleanKey("DEEPGRAM_API_KEY"));
+  const openai = Boolean(readCleanKey("OPENAI_API_KEY"));
+  const gemini = Boolean(readCleanKey("GEMINI_API_KEY"));
+
+  if (groqKey) {
+    void warmGroqConnection(groqKey);
+  }
 
   res.statusCode = 200;
   res.end(
