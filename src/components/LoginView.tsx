@@ -7,11 +7,16 @@ interface LoginViewProps {
   onBackHome: () => void;
   onLoginSuccess: (user: UserAccount) => void;
   onLaunchSoftware: () => void;
+  onOpenReferralPortal?: () => void;
 }
 
 type AuthMode = "signin" | "signup" | "forgot";
 
-export function LoginView({ onBackHome, onLoginSuccess }: LoginViewProps) {
+export function LoginView({
+  onBackHome,
+  onLoginSuccess,
+  onOpenReferralPortal,
+}: LoginViewProps) {
   const [mode, setMode] = useState<AuthMode>("signin");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -49,6 +54,7 @@ export function LoginView({ onBackHome, onLoginSuccess }: LoginViewProps) {
       const user = await loginAccount({
         email: email.trim(),
         name: mode === "signup" && name.trim() ? name.trim() : undefined,
+        password,
       });
       onLoginSuccess(user);
     } catch (err) {
@@ -259,15 +265,25 @@ export function LoginView({ onBackHome, onLoginSuccess }: LoginViewProps) {
             )}
           </p>
 
-          {/* Bottom Agent Partner Pill matching Crackpilot lime theme */}
-          <div className="border-t border-white/[0.08] pt-5 flex justify-center">
+          {/* Bottom Agent Partner & Management Portal Links */}
+          <div className="border-t border-white/[0.08] pt-5 flex flex-col items-center gap-2.5">
+            {onOpenReferralPortal && (
+              <button
+                type="button"
+                onClick={onOpenReferralPortal}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-white/10 bg-[#11151d] px-4 py-2.5 text-xs font-semibold text-zinc-200 hover:border-[#b4f416]/45 hover:text-[#b4f416] transition-colors cursor-pointer"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#b4f416]" />
+                <span>Employee / Admin Referral Portal →</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={onBackHome}
-              className="inline-flex items-center gap-2 rounded-full border border-[#c6f527]/30 bg-[#141c0d] px-5 py-2.5 text-xs font-medium text-[#c6f527] hover:border-[#c6f527]/60 hover:bg-[#1a2510] transition-colors cursor-pointer"
+              onClick={onOpenReferralPortal || onBackHome}
+              className="inline-flex items-center gap-2 rounded-full border border-[#c6f527]/30 bg-[#141c0d] px-5 py-2 text-xs font-medium text-[#c6f527] hover:border-[#c6f527]/60 hover:bg-[#1a2510] transition-colors cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>Want to become an Agent Partner? Apply Here</span>
+              <span>Agent Partner? Sign in above or open Management Portal</span>
             </button>
           </div>
         </div>

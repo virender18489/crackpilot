@@ -23,6 +23,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { AdminAgentsSection } from "./AdminAgentsSection";
 import { apiUrl } from "../lib/api";
 import { probeBackendHealth } from "../lib/clientStore";
 import type {
@@ -37,6 +38,7 @@ import type {
 interface AdminPanelProps {
   currentUser: UserAccount | null;
   onRedirectDashboard: () => void;
+  onOpenReferralPortal?: () => void;
   onGoHome: () => void;
 }
 
@@ -122,8 +124,12 @@ function writeLocalAdminRecords(records: AdminAccountRecord[]): void {
 export function AdminPanel({
   currentUser,
   onRedirectDashboard,
+  onOpenReferralPortal,
   onGoHome,
 }: AdminPanelProps) {
+  const [adminSection, setAdminSection] = useState<"accounts" | "agents">(
+    "accounts"
+  );
   // Auth & backend mode state
   const [authLoading, setAuthLoading] = useState(true);
   const [backendAvailable, setBackendAvailable] = useState(true);
@@ -1123,6 +1129,16 @@ export function AdminPanel({
               <span>Refresh</span>
             </button>
 
+            {onOpenReferralPortal && (
+              <button
+                type="button"
+                onClick={onOpenReferralPortal}
+                className="rounded-lg border border-[#b4f416]/35 bg-[#b4f416]/10 px-3 py-2 text-xs font-semibold text-[#b4f416] hover:bg-[#b4f416]/20 cursor-pointer"
+              >
+                Referral Portal ↗
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onRedirectDashboard}
@@ -1144,6 +1160,38 @@ export function AdminPanel({
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-5 py-7">
+        {/* Section Switcher: License Accounts vs Manage Agents */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-white/[0.08] pb-4">
+          <button
+            type="button"
+            onClick={() => setAdminSection("accounts")}
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-bold transition-colors cursor-pointer ${
+              adminSection === "accounts"
+                ? "border-[#b4f416]/45 bg-[#1a2210] text-[#b4f416]"
+                : "border-white/10 bg-[#111111] text-zinc-400 hover:text-white"
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            <span>License Accounts</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminSection("agents")}
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-bold transition-colors cursor-pointer ${
+              adminSection === "agents"
+                ? "border-[#b4f416]/45 bg-[#1a2210] text-[#b4f416]"
+                : "border-white/10 bg-[#111111] text-zinc-400 hover:text-white"
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            <span>Manage Agents</span>
+          </button>
+        </div>
+
+        {adminSection === "agents" ? (
+          <AdminAgentsSection />
+        ) : (
+          <>
         {/* 1. Admin Overview Stats Bar */}
         <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-5 space-y-2">
@@ -1811,6 +1859,8 @@ export function AdminPanel({
             </table>
           </div>
         </section>
+          </>
+        )}
       </main>
 
       {/* CREATE NEW USER ID MODAL */}

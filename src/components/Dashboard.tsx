@@ -13,12 +13,15 @@ import {
   Keyboard,
   Laptop,
   LayoutDashboard,
+  LifeBuoy,
   LogOut,
   Monitor,
   Play,
+  Plus,
   QrCode,
   RefreshCw,
   Save,
+  ShieldCheck,
   Smartphone,
   Trash2,
   Upload,
@@ -51,10 +54,13 @@ import {
   saveTargetProfile,
   startLiveSession,
 } from "../lib/clientStore";
+import { AgentPartnerConsole } from "./AgentPartnerConsole";
 import { BillingPaymentsPanel } from "./BillingPaymentsPanel";
 import { KnowledgeEnginePanel } from "./KnowledgeEnginePanel";
 import { SearchableSelect } from "./SearchableSelect";
 import { SessionHistoryPanel } from "./SessionHistoryPanel";
+import { SupportTicketPanel } from "./SupportTicketPanel";
+import { UpdatePasswordPanel } from "./UpdatePasswordPanel";
 import type {
   AnswerLanguage,
   AnswerStyle,
@@ -71,6 +77,18 @@ interface DashboardProps {
   activeTab: DashboardTab;
   onTabChange: (tab: DashboardTab) => void;
   tokenState: SessionTokenState | null;
+  pendingCredits?: {
+    minutes: number;
+    captures: number;
+    planType: string;
+    paymentStatus: string;
+  } | null;
+  onPendingCreditsChange?: (credits: {
+    minutes: number;
+    captures: number;
+    planType: string;
+    paymentStatus: string;
+  } | null) => void;
   profile: TargetProfile;
   pendingCheckoutPlan?: CheckoutPlanPayload | null;
   onClearPendingCheckoutPlan?: () => void;
@@ -105,6 +123,8 @@ export function Dashboard({
   activeTab,
   onTabChange,
   tokenState,
+  pendingCredits = null,
+  onPendingCreditsChange,
   profile,
   pendingCheckoutPlan = null,
   onClearPendingCheckoutPlan,
@@ -116,6 +136,7 @@ export function Dashboard({
 }: DashboardProps) {
   // Overview token & session states
   const [generatingToken, setGeneratingToken] = useState(false);
+  const [confirmRegenerateToken, setConfirmRegenerateToken] = useState(false);
   const [startingSession, setStartingSession] = useState(false);
   const [applyingPlan, setApplyingPlan] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
@@ -201,12 +222,20 @@ export function Dashboard({
     };
   }, [tokenState?.token, activeTab]);
 
-  const handleGenerateToken = async () => {
+  const handleGenerateToken = async (confirmed = false) => {
+    if (tokenState?.token && !confirmed) {
+      setConfirmRegenerateToken(true);
+      return;
+    }
+    setConfirmRegenerateToken(false);
     setGeneratingToken(true);
     setOverviewNotice(null);
     try {
       const token = await generateSessionToken();
       onTokenChange(token);
+      if (pendingCredits) {
+        onPendingCreditsChange?.(null);
+      }
       setOverviewNotice(
         "48h Auth Token generated! Copy it, open Crackpilot Software, paste the token, and click Authenticate."
       );
@@ -225,7 +254,7 @@ export function Dashboard({
     try {
       await navigator.clipboard.writeText(tokenState.token);
       setCopiedToken(true);
-      setTimeout(() => setCopiedToken(false), 1600);
+      setTimeout(() => setCopiedToken(false), 1800);
     } catch {
       // Ignore
     }
@@ -233,14 +262,8 @@ export function Dashboard({
 
   const handleStartSession = async () => {
     setOverviewNotice(null);
-    if (!tokenState) {
+    if (!tokenState?.token) {
       setOverviewNotice("Generate a 48h Token first before starting a session.");
-      return;
-    }
-    if (!tokenState.authenticated) {
-      setOverviewNotice(
-        "Copy the token, open Crackpilot Software, and click Authenticate first."
-      );
       return;
     }
 
@@ -348,17 +371,29 @@ export function Dashboard({
     }
   };
 
+  const isAgentRole = user?.role === "agent";
+
   const navItems: Array<{
     id: DashboardTab;
     label: string;
     icon: typeof LayoutDashboard;
-  }> = [
-    { id: "overview", label: "Overview", icon: LayoutDashboard },
-    { id: "profile", label: "Target Profile", icon: UserCheck },
-    { id: "knowledge", label: "Knowledge Engine", icon: BookOpen },
-    { id: "history", label: "Session History", icon: History },
-    { id: "billing", label: "Billing & Payments", icon: CreditCard },
-  ];
+  }> = isAgentRole
+    ? [
+        { id: "agent", label: "Agent Partner Console", icon: ShieldCheck },
+        { id: "profile", label: "Target Profile", icon: UserCheck },
+        { id: "knowledge", label: "Knowledge Engine", icon: BookOpen },
+        { id: "password", label: "Update Password", icon: KeyRound },
+        { id: "support", label: "Support Ticket", icon: LifeBuoy },
+      ]
+    : [
+        { id: "overview", label: "Overview", icon: LayoutDashboard },
+        { id: "profile", label: "Target Profile", icon: UserCheck },
+        { id: "knowledge", label: "Knowledge Engine", icon: BookOpen },
+        { id: "history", label: "Session History", icon: History },
+        { id: "billing", label: "Billing & Credits", icon: CreditCard },
+        { id: "password", label: "Update Password", icon: KeyRound },
+        { id: "support", label: "Support Ticket", icon: LifeBuoy },
+      ];
 
   const skillTags = profile.skills
     .split(",")
@@ -367,8 +402,8 @@ export function Dashboard({
     .slice(0, 8);
 
   return (
-    <div className="min-h-screen bg-[#050709] text-white flex flex-col lg:flex-row">
-      {/* Left Sidebar (Overview, Target Profile, Knowledge Engine, Session History, Billing & Payments) */}
+    <div className="min-h-screen bg-[#0a0a0a] text-white flex flex-col lg:flex-row">
+      {/* Left Sidebar */}
       <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-white/[0.08] bg-[#080b0f] flex flex-col justify-between">
         <div className="p-5 space-y-6">
           <div className="flex items-center justify-between">
@@ -377,12 +412,12 @@ export function Dashboard({
               onClick={onGoHome}
               className="flex items-center gap-2 text-sm font-bold tracking-tight text-white cursor-pointer"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded bg-[#b4f416] text-xs font-extrabold text-[#050709]">
+              <span className="flex h-6 w-6 items-center justify-center rounded bg-[#b4f416] text-xs font-extrabold text-[#0a0a0a]">
                 C
               </span>
               <span>crackpilot</span>
               <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[9px] text-zinc-400">
-                WORKSPACE
+                {isAgentRole ? "AGENT" : "WORKSPACE"}
               </span>
             </button>
           </div>
@@ -437,40 +472,47 @@ export function Dashboard({
       {/* Main Content Area */}
       <main className="flex-1 overflow-y-auto p-5 sm:p-8 lg:p-10">
         <div className="mx-auto max-w-5xl space-y-6">
-          {/* Top workspace status bar matching final-2 */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
-            <div className="flex items-center gap-2.5 text-xs">
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-400">
-                System Ready
-              </span>
-              {user?.email && (
-                <span className="font-mono text-[11px] text-zinc-400">
-                  {user.email}
+          {/* Top workspace status bar (hidden on Agent Console which has its own dedicated header) */}
+          {!(isAgentRole && activeTab === "agent") && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.07] pb-4">
+              <div className="flex items-center gap-2.5 text-xs">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-400">
+                  {isAgentRole ? "Agent Partner" : "System Ready"}
                 </span>
-              )}
+                {user?.email && (
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {user.email}
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={onGoHome}
+                  className="text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
+                >
+                  View Website ↗
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  title="Logout"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#111111] px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 transition-colors cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Logout</span>
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={onGoHome}
-                className="text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
-              >
-                View Website ↗
-              </button>
-              <button
-                type="button"
-                onClick={onLogout}
-                title="Logout"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0d1117] px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-300 transition-colors cursor-pointer"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                <span>Logout</span>
-              </button>
-            </div>
-          </div>
+          )}
 
-          {/* OVERVIEW TAB (exact structure from final-2 Workspace Overview) */}
-          {activeTab === "overview" && (
+          {/* AGENT PARTNER CONSOLE TAB */}
+          {activeTab === "agent" && isAgentRole && (
+            <AgentPartnerConsole user={user} onLogout={onLogout} />
+          )}
+
+          {/* OVERVIEW TAB */}
+          {activeTab === "overview" && !isAgentRole && (
             <>
               <div>
                 <h1 className="text-2xl font-bold text-white">
@@ -484,13 +526,13 @@ export function Dashboard({
 
               {/* Top 2 Cards: Active Profile + Session Credits */}
               <div className="grid gap-5 md:grid-cols-2">
-                <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-4">
+                <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 space-y-4">
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-zinc-400">Active Profile</span>
                     <button
                       type="button"
                       onClick={() => onTabChange("profile")}
-                      className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#c6f527] hover:bg-white/[0.08] cursor-pointer"
+                      className="rounded-md border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#b4f416] hover:bg-white/[0.08] cursor-pointer"
                     >
                       Configure ↗
                     </button>
@@ -561,24 +603,28 @@ export function Dashboard({
                   </div>
                 </div>
 
-                <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 flex flex-col justify-between gap-4">
+                <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 flex flex-col justify-between gap-4">
                   <div className="space-y-3">
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-zinc-400">Session Credits</span>
-                      <span className="rounded bg-[#1a2210] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#c6f527]">
+                      <span className="rounded bg-[#1a2210] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#b4f416]">
                         {tokenState?.quota?.paymentStatus === "Paid"
                           ? `PAID / ${tokenState.quota.planType}`
-                          : tokenState?.quota?.planType || "PRO PLAN"}
+                          : pendingCredits
+                            ? `${pendingCredits.paymentStatus.toUpperCase()} / ${pendingCredits.planType}`
+                            : tokenState?.quota?.planType || "PRO PLAN"}
                       </span>
                     </div>
                     <div className="flex items-baseline gap-2.5 flex-wrap">
                       <p className="text-3xl font-extrabold text-white tabular-nums">
                         {tokenState?.quota
                           ? `${tokenState.quota.remainingMinutes} mins left`
-                          : "240 mins left"}
+                          : pendingCredits
+                            ? `${pendingCredits.minutes} mins left`
+                            : "240 mins left"}
                       </p>
                       {tokenState?.quota && (
-                        <span className="rounded border border-[#b4f416]/30 bg-[#b4f416]/10 px-2 py-0.5 font-mono text-xs font-semibold text-[#c6f527] tabular-nums">
+                        <span className="rounded border border-[#b4f416]/30 bg-[#b4f416]/10 px-2 py-0.5 font-mono text-xs font-semibold text-[#b4f416] tabular-nums">
                           {String(Math.floor(tokenState.quota.remainingSeconds / 60)).padStart(2, "0")}:
                           {String(tokenState.quota.remainingSeconds % 60).padStart(2, "0")} exact
                         </span>
@@ -588,7 +634,9 @@ export function Dashboard({
                       Screen captures &amp; written prompts:{" "}
                       {tokenState?.quota
                         ? `${tokenState.quota.capturesUsed} / ${tokenState.quota.captureLimit} used`
-                        : "0 / 80 used"}
+                        : pendingCredits
+                          ? `0 / ${pendingCredits.captures} used`
+                          : "0 / 80 used"}
                     </p>
                     {pendingCheckoutPlan && (
                       <div className="rounded-xl border border-[#b4f416]/35 bg-[#141c0c] p-3 space-y-2">
@@ -634,20 +682,23 @@ export function Dashboard({
                     </span>
                     <button
                       type="button"
-                      onClick={() => onTabChange("knowledge")}
+                      onClick={() => onTabChange("billing")}
                       className="font-semibold text-[#b4f416] hover:underline cursor-pointer"
                     >
-                      Manage Knowledge Engine →
+                      Purchase Hours →
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Crackpilot Auth Token + Start Session + Downloads Card (exact match to final-2) */}
-              <div className="rounded-2xl border border-white/[0.08] bg-[#0c1015] p-6 space-y-5">
+              {/* Crackpilot Auth Token + Start Session + Downloads Card (Strict On-Demand State A / State B) */}
+              <div
+                data-testid="auth-token-card"
+                className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 space-y-5"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
-                    <KeyRound className="h-5 w-5 text-[#c6f527]" />
+                    <KeyRound className="h-5 w-5 text-[#b4f416]" />
                     <div>
                       <h2 className="text-base font-bold text-white">
                         Crackpilot Auth Token{" "}
@@ -663,44 +714,92 @@ export function Dashboard({
                   </div>
                   <button
                     type="button"
-                    onClick={handleGenerateToken}
+                    onClick={() => void handleGenerateToken(false)}
                     disabled={generatingToken}
-                    className="inline-flex items-center gap-2 rounded-full bg-[#c6f527] px-5 py-2 text-xs font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer disabled:opacity-60"
+                    className="inline-flex items-center gap-2 rounded-full bg-[#b4f416] px-5 py-2 text-xs font-bold text-[#0a0a0a] hover:brightness-105 transition-all cursor-pointer disabled:opacity-60"
                   >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${generatingToken ? "animate-spin" : ""}`}
-                    />
+                    {tokenState?.token ? (
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${generatingToken ? "animate-spin" : ""}`}
+                      />
+                    ) : (
+                      <Plus className="h-3.5 w-3.5" />
+                    )}
                     <span>
-                      {tokenState ? "Regenerate 48h Token" : "Generate 48h Token"}
+                      {generatingToken
+                        ? "Generating..."
+                        : tokenState?.token
+                          ? "Regenerate 48h Token"
+                          : "Generate 48h Token"}
                     </span>
                   </button>
                 </div>
 
-                {/* Token Display & Start Session */}
-                <div className="rounded-xl border border-white/[0.08] bg-[#070a0e] p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0">
+                {/* Inline confirmation prompt before replacing an active 48h token */}
+                {confirmRegenerateToken && tokenState?.token && (
+                  <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <p className="text-amber-200">
+                      Replace your active 48h token? Any desktop app connected
+                      with the old key will need the new token.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleGenerateToken(true)}
+                        className="rounded-lg bg-[#b4f416] px-3 py-1.5 font-bold text-[#0a0a0a] hover:brightness-105 cursor-pointer"
+                      >
+                        Confirm Regenerate
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRegenerateToken(false)}
+                        className="rounded-lg border border-white/15 px-3 py-1.5 font-medium text-zinc-300 hover:text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Token Display & Actions */}
+                <div className="rounded-xl border border-white/[0.08] bg-[#0d0f12] p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
                     <span className="block font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                      Active Auth Token
+                      {tokenState?.token
+                        ? "ACTIVE AUTH TOKEN"
+                        : "AUTH TOKEN STATUS"}
                     </span>
-                    <span className="mt-1 block font-mono text-base font-bold text-[#c6f527] tracking-wide">
-                      {tokenState?.token ||
-                        "Click Generate 48h Token to create key"}
-                    </span>
+                    {tokenState?.token ? (
+                      <span
+                        data-testid="active-auth-token-value"
+                        className="mt-1 block font-mono text-base font-bold text-[#b4f416] tracking-wide break-all"
+                      >
+                        {tokenState.token}
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="auth-token-empty-placeholder"
+                        className="mt-1 block text-xs text-zinc-400"
+                      >
+                        No active token generated yet. Click &ldquo;Generate 48h
+                        Token&rdquo; to create your 48-hour key.
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={handleCopyToken}
+                      onClick={() => void handleCopyToken()}
                       disabled={!tokenState?.token}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#121820] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-40"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#16191f] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       {copiedToken ? (
-                        <Check className="h-3.5 w-3.5 text-[#c6f527]" />
+                        <Check className="h-3.5 w-3.5 text-[#b4f416]" />
                       ) : (
                         <Copy className="h-3.5 w-3.5" />
                       )}
-                      <span>{copiedToken ? "Copied" : "Copy Token"}</span>
+                      <span>{copiedToken ? "Copied!" : "Copy Token"}</span>
                     </button>
 
                     <button
@@ -708,15 +807,15 @@ export function Dashboard({
                       onClick={onOpenSoftware}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/[0.1] transition-colors cursor-pointer"
                     >
-                      <ExternalLink className="h-3.5 w-3.5 text-[#c6f527]" />
+                      <ExternalLink className="h-3.5 w-3.5 text-[#b4f416]" />
                       <span>Open Software</span>
                     </button>
 
                     <button
                       type="button"
-                      onClick={handleStartSession}
-                      disabled={startingSession || !tokenState?.authenticated}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                      onClick={() => void handleStartSession()}
+                      disabled={startingSession || !tokenState?.token}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Play className="h-3.5 w-3.5" />
                       <span>
@@ -727,15 +826,17 @@ export function Dashboard({
                 </div>
 
                 {/* Progress metadata */}
-                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-zinc-400">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-zinc-400">
                   <span>
                     Token:{" "}
                     <strong
                       className={
-                        tokenState ? "text-[#c6f527]" : "text-zinc-300"
+                        tokenState?.token ? "text-[#b4f416]" : "text-amber-300"
                       }
                     >
-                      {tokenState ? "Generated" : "Pending"}
+                      {tokenState?.token
+                        ? "Generated (Valid 48h)"
+                        : "Not Generated"}
                     </strong>
                   </span>
                   <span>·</span>
@@ -743,14 +844,18 @@ export function Dashboard({
                     Software Auth:{" "}
                     <strong
                       className={
-                        tokenState?.authenticated
-                          ? "text-emerald-400"
-                          : "text-amber-300"
+                        !tokenState?.token
+                          ? "text-zinc-400"
+                          : tokenState.authenticated
+                            ? "text-emerald-400"
+                            : "text-amber-300"
                       }
                     >
-                      {tokenState?.authenticated
-                        ? "Authenticated"
-                        : "Paste token in Crackpilot App"}
+                      {!tokenState?.token
+                        ? "Waiting for token"
+                        : tokenState.authenticated
+                          ? "Authenticated"
+                          : "Paste token in Crackpilot App"}
                     </strong>
                   </span>
                   <span>·</span>
@@ -769,7 +874,7 @@ export function Dashboard({
                 </div>
 
                 {overviewNotice && (
-                  <p className="rounded-lg border border-[#c6f527]/30 bg-[#1a2210] px-3.5 py-2.5 text-xs text-[#e3fa93]">
+                  <p className="rounded-lg border border-[#b4f416]/30 bg-[#1a2210] px-3.5 py-2.5 text-xs text-[#e3fa93]">
                     {overviewNotice}
                   </p>
                 )}
@@ -1449,19 +1554,26 @@ export function Dashboard({
           )}
 
           {/* SESSION HISTORY TAB */}
-          {activeTab === "history" && <SessionHistoryPanel />}
+          {activeTab === "history" && !isAgentRole && <SessionHistoryPanel />}
 
-          {/* BILLING & PAYMENTS TAB */}
-          {activeTab === "billing" && (
+          {/* BILLING & CREDITS TAB */}
+          {activeTab === "billing" && !isAgentRole && (
             <BillingPaymentsPanel
               user={user}
               tokenState={tokenState}
               pendingCheckoutPlan={pendingCheckoutPlan}
               onTokenChange={onTokenChange}
+              onPendingCreditsChange={onPendingCreditsChange}
               onClearPendingCheckoutPlan={onClearPendingCheckoutPlan}
               onGoOverview={() => onTabChange("overview")}
             />
           )}
+
+          {/* UPDATE PASSWORD TAB */}
+          {activeTab === "password" && <UpdatePasswordPanel user={user} />}
+
+          {/* SUPPORT TICKET TAB */}
+          {activeTab === "support" && <SupportTicketPanel user={user} />}
         </div>
       </main>
     </div>

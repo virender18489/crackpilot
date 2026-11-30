@@ -58,6 +58,11 @@ import {
   upsertInterviewSession,
   verifyServerRazorpayPayment,
 } from "./server/workspaceDataStore.ts";
+import {
+  recordUserAuthActivity,
+  registerOrVerifyUserLogin,
+  updateWorkspaceUserPassword,
+} from "./server/userAuthStore.ts";
 import { shouldBackendIgnoreTranscript } from "./src/lib/questionFilter.ts";
 import type {
   ActiveProblemContext,
@@ -607,6 +612,17 @@ async function startServer() {
       cleanEmail.split("@")[0] ||
       "Candidate"
     ).trim();
+
+    const credCheck = registerOrVerifyUserLogin({
+      email: cleanEmail,
+      name: cleanName,
+      password,
+    });
+    if (!credCheck.ok) {
+      res.status(credCheck.status).json({ ok: false, error: credCheck.error });
+      return;
+    }
+
     currentUser = {
       id: managed?.id || "usr-" + crypto.randomBytes(4).toString("hex"),
       name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
@@ -1384,14 +1400,98 @@ async function startServer() {
     res.json({ ok: true, ticket: result.ticket });
   });
 
-  app.post("/api/user/password", (req, res) => {
-    const { newPassword } = (req.body || {}) as { newPassword?: string };
-    if (!newPassword || newPassword.length < 6) {
-      res.status(400).json({ ok: false, error: "New password must be at least 6 characters." });
+  const handleWorkspaceUpdatePassword = (
+    req: express.Request,
+    res: express.Response
+  ) => {
+    const body = (req.body || {}) as {
+      oldPassword?: string;
+      currentPassword?: string;
+      newPassword?: string;
+      confirmNewPassword?: string;
+      email?: string;
+    };
+    const oldPassword = String(body.oldPassword ?? body.currentPassword ?? "");
+    const newPassword = String(body.newPassword ?? "");
+    const confirmNewPassword = String(body.confirmNewPassword ?? "");
+
+    if (!oldPassword || !newPassword || !confirmNewPassword) {
+      res.status(400).json({
+        ok: false,
+        error:
+          "Please fill in Old Password, New Password, and Confirm New Password.",
+      });
       return;
     }
-    res.json({ ok: true });
-  });
+
+    // Support Agent Partner accounts authenticated via Bearer token or currentUser.role === "agent"
+    const agentFromBearer = verifyAgentSessionToken(extractBearerToken(req));
+    const agentAccount =
+      agentFromBearer ||
+      (currentUser?.role === "agent"
+        ? findAgentByEmail(currentUser.email)
+        : null);
+
+    if (agentAccount) {
+      if (newPassword.length < 6 || newPassword === oldPassword) {
+        res.status(400).json({
+          ok: false,
+          error:
+            "New password must be at least 6 characters and different from your old password.",
+        });
+        return;
+      }
+      if (newPassword !== confirmNewPassword) {
+        res.status(400).json({
+          ok: false,
+          error: "New password and confirm password do not match.",
+        });
+        return;
+      }
+      const agentRes = updateAgentPassword({
+        agentId: agentAccount.id,
+        currentPassword: oldPassword,
+        newPassword,
+      });
+      if (!agentRes.ok) {
+        res.status(400).json({
+          ok: false,
+          error:
+            agentRes.error === "Current password is incorrect."
+              ? "Current password is incorrect."
+              : agentRes.error,
+        });
+        return;
+      }
+      recordUserAuthActivity(agentAccount.email, "Password Updated");
+      res.json({ ok: true, message: "Password updated successfully!" });
+      return;
+    }
+
+    const activeEmail = String(currentUser?.email || "").trim();
+    if (!activeEmail) {
+      res.status(401).json({
+        ok: false,
+        error: "Please sign in to update your password.",
+      });
+      return;
+    }
+
+    const result = updateWorkspaceUserPassword({
+      email: activeEmail,
+      oldPassword,
+      newPassword,
+      confirmNewPassword,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, message: result.message });
+  };
+
+  app.post("/api/auth/update-password", handleWorkspaceUpdatePassword);
+  app.post("/api/user/password", handleWorkspaceUpdatePassword);
 
   // =========================================================================
   // Referral & Commission Management Portal API (/api/portal/*)

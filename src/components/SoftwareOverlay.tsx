@@ -206,6 +206,7 @@ export function SoftwareOverlay({
   const [quotaBlockedReason, setQuotaBlockedReason] = useState<string | null>(
     null
   );
+  const [demoRefillCountdownSec, setDemoRefillCountdownSec] = useState<number>(0);
 
   const [questionInput, setQuestionInput] = useState("");
   const [activeProblemContext, setActiveProblemContext] =
@@ -401,6 +402,13 @@ export function SoftwareOverlay({
       setCapturesUsed(quota.capturesUsed);
       setCaptureLimit(quota.captureLimit);
       setQuotaBlockedReason(quota.blockedReason);
+      if (quota.isAgentDemo) {
+        setDemoRefillCountdownSec(
+          Math.max(0, Number(quota.questionRefillRemainingSeconds || 0))
+        );
+      } else {
+        setDemoRefillCountdownSec(0);
+      }
       const curTok = tokenStateRef.current;
       if (
         curTok &&
@@ -418,6 +426,27 @@ export function SoftwareOverlay({
     [onTokenChange]
   );
 
+  // Live 1-second countdown for Agent 15-Min Demo 16-question 60s auto-refill
+  useEffect(() => {
+    if (demoRefillCountdownSec <= 0) return;
+    const id = window.setInterval(() => {
+      setDemoRefillCountdownSec((prev) => {
+        if (prev <= 1) {
+          setPromptsUsed(0);
+          const tok = tokenStateRef.current?.token;
+          if (tok) {
+            void fetchTokenQuota(tok).then((res) => {
+              if (res.ok) applyQuotaSnapshot(res.quota);
+            });
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [demoRefillCountdownSec, applyQuotaSnapshot]);
+
   useEffect(() => {
     if (isAuthenticated && activeSessionToken?.quota) {
       setTimerBaseSeconds(activeSessionToken.quota.remainingSeconds);
@@ -427,6 +456,14 @@ export function SoftwareOverlay({
       setCapturesUsed(activeSessionToken.quota.capturesUsed);
       setCaptureLimit(activeSessionToken.quota.captureLimit);
       setQuotaBlockedReason(activeSessionToken.quota.blockedReason);
+      setDemoRefillCountdownSec(
+        activeSessionToken.quota.isAgentDemo
+          ? Math.max(
+              0,
+              Number(activeSessionToken.quota.questionRefillRemainingSeconds || 0)
+            )
+          : 0
+      );
     }
   }, [isAuthenticated, activeSessionToken?.quota]);
 
@@ -964,13 +1001,26 @@ export function SoftwareOverlay({
 
         if (!resp.ok || !resp.body || !contentType.includes("text/event-stream")) {
           const errText = await resp.text();
-          if (resp.status === 403 && contentType.includes("application/json")) {
+          if (
+            (resp.status === 403 || resp.status === 429) &&
+            contentType.includes("application/json")
+          ) {
             try {
               const parsed = JSON.parse(errText) as {
                 error?: string;
                 quota?: AccountQuotaSnapshot;
+                cooldownRemainingSec?: number;
               };
               if (parsed.quota) applyQuotaSnapshot(parsed.quota);
+              if (resp.status === 429 && parsed.cooldownRemainingSec) {
+                setDemoRefillCountdownSec(
+                  Math.max(1, Math.ceil(parsed.cooldownRemainingSec))
+                );
+                throw new Error(
+                  parsed.error ||
+                    `16-question demo limit reached. Auto-refilling in ${Math.ceil(parsed.cooldownRemainingSec)}s...`
+                );
+              }
               if (parsed.error) setQuotaBlockedReason(parsed.error);
               throw new Error(parsed.error || "Account quota exhausted or suspended.");
             } catch (quotaErr) {
@@ -2842,9 +2892,16 @@ export function SoftwareOverlay({
   // Capture (Alt+S) or Mobile Companion Screen Tap
   const handleCaptureScreen = useCallback(
     async (captureSource: "alt_s" | "mobile_companion" = "alt_s") => {
+      if (capturesUsed >= captureLimit) {
+        if (tokenStateRef.current?.quota?.isAgentDemo) {
+          setQuotaBlockedReason(
+            "Demo capture limit (10/10) reached"
+          );
+        }
+        return;
+      }
       if (
         quotaBlockedReasonRef.current ||
-        capturesUsed >= captureLimit ||
         !isConnectedRef.current ||
         glitchActiveRef.current
       ) {
@@ -4110,11 +4167,17 @@ export function SoftwareOverlay({
                   </span>
                   <span className="text-slate-500">·</span>
                   <span className="tabular-nums">
-                    Prompts:{" "}
+                    {activeSessionToken?.quota?.isAgentDemo ? "Questions: " : "Prompts: "}
                     <strong className="font-semibold text-white">
                       {promptsUsed}/{maxPrompts}
                     </strong>
                   </span>
+                  {activeSessionToken?.quota?.isAgentDemo &&
+                    demoRefillCountdownSec > 0 && (
+                      <span className="inline-flex items-center gap-1 rounded border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300 tabular-nums">
+                        Refilling 16 questions in {demoRefillCountdownSec}s...
+                      </span>
+                    )}
 
                   {/* Real-Time Diagnostic Indicator (replaces legacy file:///api URL) */}
                   {(() => {
