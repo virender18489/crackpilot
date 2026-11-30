@@ -631,11 +631,16 @@ export async function startLiveSession(): Promise<{
   token: SessionTokenState;
   profile?: TargetProfile;
 }> {
+  const storedToken = readStorage<SessionTokenState>(STORAGE_KEYS.token);
   const res = await tryApiJson<{
     token?: SessionTokenState;
     profile?: TargetProfile;
     error?: string;
-  }>("/api/session/start", { method: "POST" });
+  }>("/api/session/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: storedToken?.token || undefined }),
+  });
 
   if (res.reachable) {
     if (!res.ok || !res.data.token) {

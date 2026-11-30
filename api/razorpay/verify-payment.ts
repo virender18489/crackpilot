@@ -8,6 +8,10 @@ import {
   listBillingInvoices,
   verifyServerRazorpayPayment,
 } from "../../server/workspaceDataStore.ts";
+import {
+  isFirebaseConfigured,
+  upsertFirestoreUser,
+} from "../_firebase.ts";
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const existing = (req as IncomingMessage & { body?: unknown }).body;
@@ -72,6 +76,9 @@ export default async function handler(
       captures: order.captureQuota,
       email: typeof body.email === "string" ? body.email : order.email,
     });
+    if (isFirebaseConfigured()) {
+      await upsertFirestoreUser(credited);
+    }
     const quota = buildQuotaSnapshot(credited);
 
     res.statusCode = 200;

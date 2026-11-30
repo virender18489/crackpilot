@@ -136,18 +136,40 @@ function ensureStoreLoaded(): PersistedAdminDb {
 function persistStore(): void {
   if (!dbCache) return;
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmpPath = `${STORE_PATH}.tmp`;
+    const targetDir = process.env.VERCEL ? "/tmp/crackpilot-data" : DATA_DIR;
+    const targetPath = process.env.VERCEL
+      ? path.join(targetDir, "admin-store.json")
+      : STORE_PATH;
+    fs.mkdirSync(targetDir, { recursive: true });
+    const tmpPath = `${targetPath}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(dbCache, null, 2), { mode: 0o600 });
-    fs.renameSync(tmpPath, STORE_PATH);
+    fs.renameSync(tmpPath, targetPath);
   } catch (err) {
-    console.error("[AdminStore] Failed to persist admin-store.json:", err);
+    if (!process.env.VERCEL) {
+      console.error("[AdminStore] Failed to persist admin-store.json:", err);
+    }
   }
 }
 
 function getSigningSecret(): string {
   const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : FALLBACK_SESSION_SECRET;
+  if (envSecret && envSecret.length >= 16) return envSecret;
+
+  // Deterministic across separate Vercel serverless Lambda instances when ADMIN_SESSION_SECRET is unset
+  const seedParts = [
+    process.env.ADMIN_PASSWORD?.trim() || "",
+    process.env.ADMIN_EMAIL?.trim() || process.env.ADMIN_USERNAME?.trim() || "",
+    process.env.FIREBASE_PROJECT_ID?.trim() || "",
+    process.env.FIREBASE_CLIENT_EMAIL?.trim() || "",
+  ].filter(Boolean);
+
+  if (seedParts.length > 0) {
+    return crypto
+      .createHash("sha256")
+      .update(`crackpilot-admin-session-v1:${seedParts.join("|")}`)
+      .digest("hex");
+  }
+  return FALLBACK_SESSION_SECRET;
 }
 
 function timingSafeCompare(a: string, b: string): boolean {
