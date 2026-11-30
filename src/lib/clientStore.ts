@@ -481,10 +481,20 @@ export async function logoutAccount(): Promise<void> {
 }
 
 export async function generateSessionToken(): Promise<SessionTokenState> {
+  const currentUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+  const savedProfile = readStorage<TargetProfile>(STORAGE_KEYS.profile);
   const res = await tryApiJson<{
     token?: SessionTokenState;
     error?: string;
-  }>("/api/token/generate", { method: "POST" });
+  }>("/api/token/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: currentUser?.name || "Candidate Session",
+      email: currentUser?.email || "",
+      targetProfile: savedProfile || null,
+    }),
+  });
 
   if (res.reachable) {
     if (!res.ok || !res.data.token) {
@@ -656,13 +666,17 @@ export async function saveTargetProfile(
   profile: TargetProfile
 ): Promise<TargetProfile> {
   writeStorage(STORAGE_KEYS.profile, profile);
+  const storedToken = readStorage<SessionTokenState>(STORAGE_KEYS.token);
   const res = await tryApiJson<{
     profile?: TargetProfile;
     error?: string;
   }>("/api/profile", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(profile),
+    body: JSON.stringify({
+      ...profile,
+      token: storedToken?.token || undefined,
+    }),
   });
 
   if (res.reachable && res.ok && res.data.profile) {

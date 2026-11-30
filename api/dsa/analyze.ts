@@ -5,8 +5,14 @@ import {
   normalizeProgrammingLanguage,
 } from "../../server/dsaEngine.ts";
 import type { DsaAssessmentType, OaQuestionKind } from "../../src/types.ts";
+import {
+  checkAndIncrementFirestoreUsage,
+  isFirebaseConfigured,
+  logFirestoreQa,
+} from "../_firebase.ts";
 
 interface AnalyzeDsaBody {
+  token?: string;
   problemText?: string;
   image?: string;
   images?: string[];
@@ -83,6 +89,30 @@ export default async function handler(
       return;
     }
 
+    const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
+    if (
+      effectiveToken &&
+      !effectiveToken.toUpperCase().startsWith("DEMO-") &&
+      isFirebaseConfigured()
+    ) {
+      const usageResult = await checkAndIncrementFirestoreUsage(
+        effectiveToken,
+        parsedImages.length > 0 ? "capture" : "answer"
+      );
+      if (!usageResult.allowed) {
+        res.statusCode = usageResult.status;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: usageResult.reason,
+            quota: usageResult.quota,
+          })
+        );
+        return;
+      }
+    }
+
+    const startedAt = Date.now();
     const preferredLanguage = normalizeProgrammingLanguage(body.preferredLanguage);
     const dsaData = await analyzeDsaProblem({
       problemText,
@@ -96,13 +126,24 @@ export default async function handler(
       source: body.source || (parsedImages.length > 0 ? "alt_s" : "text_simulator"),
     });
 
+    const summaryMarkdown = buildDsaAnalysisSummaryMarkdown(dsaData);
+    if (isFirebaseConfigured()) {
+      void logFirestoreQa({
+        token: effectiveToken || "anonymous",
+        question: problemText || dsaData.problemContext?.title || "[DSA Capture]",
+        answer: summaryMarkdown,
+        latencyMs: Date.now() - startedAt,
+        engine: "dsa-gemini",
+      });
+    }
+
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
         dsaData,
         activeProblemContext: dsaData.problemContext,
-        summaryMarkdown: buildDsaAnalysisSummaryMarkdown(dsaData),
+        summaryMarkdown,
       })
     );
   } catch (err) {

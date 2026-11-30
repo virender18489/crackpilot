@@ -208,6 +208,21 @@ export function isFirebaseConfigured(): boolean {
   return Boolean(getDb());
 }
 
+export function getFirebaseInitError(): string | null {
+  getDb();
+  if (initErrorMessage) return initErrorMessage;
+  const missing: string[] = [];
+  if (!readCleanEnv("FIREBASE_PROJECT_ID")) missing.push("FIREBASE_PROJECT_ID");
+  if (!readCleanEnv("FIREBASE_CLIENT_EMAIL")) missing.push("FIREBASE_CLIENT_EMAIL");
+  if (!normalizeFirebasePrivateKey(process.env.FIREBASE_PRIVATE_KEY || "")) {
+    missing.push("FIREBASE_PRIVATE_KEY");
+  }
+  if (missing.length > 0) {
+    return `Missing Firebase environment variable(s): ${missing.join(", ")}`;
+  }
+  return null;
+}
+
 export function generateCrackpilotTokenId(): string {
   const seg1 = crypto.randomBytes(3).toString("hex").toUpperCase();
   const seg2 = crypto.randomBytes(3).toString("hex").toUpperCase();
@@ -329,9 +344,11 @@ export async function pingFirestore(): Promise<FirestoreHealthResult> {
 
   try {
     const pingRef = firestore.collection(HEALTH_COLLECTION).doc("ping");
-    const ts = new Date().toISOString();
+    const nowMs = Date.now();
+    const ts = new Date(nowMs).toISOString();
     await pingRef.set(
       {
+        ts: nowMs,
         status: "ok",
         lastPingAt: ts,
         service: "crackpilot",

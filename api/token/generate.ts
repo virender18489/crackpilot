@@ -41,7 +41,13 @@ export default async function handler(
     return;
   }
 
-  let body: { name?: string; email?: string; minutes?: number; promptLimit?: number } = {};
+  let body: {
+    name?: string;
+    email?: string;
+    minutes?: number;
+    promptLimit?: number;
+    targetProfile?: import("../../src/types.ts").TargetProfile | null;
+  } = {};
   try {
     body = await readJsonBody(req);
   } catch {
@@ -66,6 +72,7 @@ export default async function handler(
       captureLimit: promptLimit,
       promptLimit,
       expiryHours: 48,
+      targetProfile: body.targetProfile ?? null,
     });
     if (acc) {
       const quota = buildFirestoreQuotaSnapshot(acc, true);

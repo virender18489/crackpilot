@@ -11,8 +11,14 @@ import {
   HUMAN_STYLE_TEMPERATURE,
   createHumanResponseStreamCleaner,
 } from "../src/lib/humanStyle.ts";
+import {
+  checkAndIncrementFirestoreUsage,
+  isFirebaseConfigured,
+  logFirestoreQa,
+} from "./_firebase.ts";
 
 interface VideoBody {
+  token?: string;
   frames?: string[];
   durationSec?: number;
   role?: string;
@@ -60,11 +66,65 @@ export default async function handler(
     return;
   }
 
+  const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
+  if (
+    effectiveToken &&
+    !effectiveToken.toUpperCase().startsWith("DEMO-") &&
+    isFirebaseConfigured()
+  ) {
+    const usageResult = await checkAndIncrementFirestoreUsage(
+      effectiveToken,
+      "capture"
+    );
+    if (!usageResult.allowed) {
+      res.statusCode = usageResult.status;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: usageResult.reason,
+          quota: usageResult.quota,
+        })
+      );
+      return;
+    }
+  }
+
   res.setHeader("Content-Type", "text/event-stream");
   res.setHeader("Cache-Control", "no-cache");
   res.setHeader("Connection", "keep-alive");
 
+  const startedAt = Date.now();
+  let accumulatedAnswer = "";
+  let loggedEngine = body.dsaModeEnabled ? "dsa-video" : "video-vision";
+  let qaLogged = false;
+
   const sendEvent = (payload: Record<string, unknown>) => {
+    const meta = payload.meta as { engine?: string } | undefined;
+    if (meta?.engine) {
+      loggedEngine = String(meta.engine);
+    }
+    const piece =
+      typeof payload.chunk === "string"
+        ? payload.chunk
+        : typeof payload.text === "string"
+          ? payload.text
+          : "";
+    if (piece) {
+      accumulatedAnswer += piece;
+    }
+    if (payload.done === true && !qaLogged && isFirebaseConfigured()) {
+      const finalAnswer = accumulatedAnswer.trim();
+      if (finalAnswer) {
+        qaLogged = true;
+        void logFirestoreQa({
+          token: effectiveToken || "anonymous",
+          question: "[Video Screen Scan]",
+          answer: finalAnswer,
+          latencyMs: Date.now() - startedAt,
+          engine: loggedEngine,
+        });
+      }
+    }
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
