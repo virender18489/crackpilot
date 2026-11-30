@@ -21,6 +21,38 @@
   ],
   "rewrites": [
     {
+      "source": "/api/admin/:path*",
+      "destination": "/api/admin?__path=:path*"
+    },
+    {
+      "source": "/api/token/:path*",
+      "destination": "/api/token?__path=:path*"
+    },
+    {
+      "source": "/api/capture",
+      "destination": "/api/analyze-screen"
+    },
+    {
+      "source": "/api/profile",
+      "destination": "/api/workspace?__path=profile"
+    },
+    {
+      "source": "/api/auth/:path*",
+      "destination": "/api/workspace?__path=auth/:path*"
+    },
+    {
+      "source": "/api/session/:path*",
+      "destination": "/api/workspace?__path=session/:path*"
+    },
+    {
+      "source": "/api/dsa/:path*",
+      "destination": "/api/workspace?__path=dsa/:path*"
+    },
+    {
+      "source": "/api/razorpay/:path*",
+      "destination": "/api/workspace?__path=razorpay/:path*"
+    },
+    {
       "source": "/((?!api/|assets/|favicon\\.ico|.*\\.[a-zA-Z0-9]+$).*)",
       "destination": "/index.html"
     }

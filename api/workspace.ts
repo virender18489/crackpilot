@@ -1,0 +1,451 @@
+import crypto from "crypto";
+import type { IncomingMessage, ServerResponse } from "http";
+import {
+  buildQuotaSnapshot,
+  creditPurchasedPlan,
+} from "../server/adminStore.ts";
+import {
+  analyzeDsaProblem,
+  buildDsaAnalysisSummaryMarkdown,
+  normalizeAnswerStyle,
+  normalizeProgrammingLanguage,
+} from "../server/dsaEngine.ts";
+import {
+  createServerRazorpayOrder,
+  listBillingInvoices,
+  verifyServerRazorpayPayment,
+} from "../server/workspaceDataStore.ts";
+import type {
+  DsaAssessmentType,
+  OaQuestionKind,
+  TargetProfile,
+} from "../src/types.ts";
+import {
+  checkAndIncrementFirestoreUsage,
+  getFirestoreUserRecord,
+  isFirebaseConfigured,
+  logFirestoreQa,
+  updateFirestoreTargetProfile,
+  upsertFirestoreUser,
+  verifyFirestoreToken,
+} from "./_firebase.ts";
+
+async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
+  const existing = (req as IncomingMessage & { body?: unknown }).body;
+  if (existing && typeof existing === "object" && !Buffer.isBuffer(existing)) {
+    return existing as T;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return raw ? (JSON.parse(raw) as T) : ({} as T);
+}
+
+function parseDataUrl(
+  dataUrl: string
+): { data: string; mimeType: string } | null {
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) return null;
+  return { mimeType: match[1], data: match[2] };
+}
+
+function resolveRoutePath(req: IncomingMessage): { url: URL; route: string } {
+  const url = new URL(req.url || "/api/workspace", "http://localhost");
+  const fromQuery = (url.searchParams.get("__path") || "").trim();
+  const raw = fromQuery
+    ? fromQuery
+    : url.pathname.replace(/^\/api\/?/, "");
+  return { url, route: raw.replace(/^\/+|\/+$/g, "") };
+}
+
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+  res.setHeader("Content-Type", "application/json");
+  res.setHeader("Cache-Control", "no-store");
+
+  if (req.method === "OPTIONS") {
+    res.statusCode = 204;
+    res.end();
+    return;
+  }
+
+  const { url, route } = resolveRoutePath(req);
+  const method = (req.method || "GET").toUpperCase();
+
+  // 1. /api/profile (GET/POST)
+  if (route === "profile") {
+    if (method === "GET") {
+      const token = (url.searchParams.get("token") || "").trim();
+      if (token && isFirebaseConfigured()) {
+        const found = await getFirestoreUserRecord(token);
+        if (found?.targetProfile) {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true, profile: found.targetProfile }));
+          return;
+        }
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, profile: null }));
+      return;
+    }
+
+    if (method === "POST") {
+      let body: Partial<TargetProfile> & { token?: string } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "Invalid JSON payload." }));
+        return;
+      }
+      const token = (body.token || url.searchParams.get("token") || "").trim();
+      const profilePayload: TargetProfile = {
+        role: body.role || "Frontend Development (React, Next.js, Vue, Web)",
+        experience: body.experience || "Junior (1-3 Years)",
+        skills: body.skills || "",
+        resumeFileName: body.resumeFileName || "",
+        resumeText: body.resumeText || "",
+        jdFileName: body.jdFileName || "",
+        jdText: body.jdText || "",
+        answerLanguage: body.answerLanguage || "English",
+        answerStyle: normalizeAnswerStyle(body.answerStyle),
+        dsaModeEnabled: Boolean(body.dsaModeEnabled),
+        preferredLanguage: normalizeProgrammingLanguage(body.preferredLanguage),
+        updatedAt: new Date().toISOString(),
+      };
+      if (token && isFirebaseConfigured()) {
+        await updateFirestoreTargetProfile(token, profilePayload);
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, profile: profilePayload }));
+      return;
+    }
+  }
+
+  // 2. /api/auth/login (POST)
+  if (route === "auth/login" && method === "POST") {
+    const body = await readJsonBody<{ email?: string; name?: string }>(req);
+    const cleanEmail = (body.email || "candidate@crackpilot.app").trim();
+    const cleanName = (
+      body.name ||
+      cleanEmail.split("@")[0] ||
+      "Candidate"
+    ).trim();
+    const user = {
+      id: "usr-" + crypto.randomBytes(4).toString("hex"),
+      name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
+      email: cleanEmail,
+    };
+    res.statusCode = 200;
+    res.end(JSON.stringify({ ok: true, user }));
+    return;
+  }
+
+  // 3. /api/session/start & /api/session/stop
+  if (route === "session/start" && method === "POST") {
+    let body: { token?: string } = {};
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      body = {};
+    }
+    const submitted = (body.token || "").trim();
+    if (submitted && isFirebaseConfigured()) {
+      const verified = await verifyFirestoreToken(submitted);
+      if (!verified.ok) {
+        res.statusCode = verified.status;
+        res.end(
+          JSON.stringify({
+            error: verified.error,
+            ...(verified.quota ? { quota: verified.quota } : {}),
+          })
+        );
+        return;
+      }
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          token: {
+            token: verified.account.token,
+            createdAt: verified.account.createdAt,
+            expiresAt: verified.account.expiresAt,
+            authenticated: true,
+            sessionActive: true,
+            quota: verified.quota,
+          },
+          profile: verified.targetProfile || undefined,
+        })
+      );
+      return;
+    }
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        token: {
+          token: submitted,
+          createdAt: new Date().toISOString(),
+          authenticated: true,
+          sessionActive: true,
+        },
+      })
+    );
+    return;
+  }
+
+  if (route === "session/stop" && method === "POST") {
+    res.statusCode = 200;
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // 4. /api/dsa/analyze (POST)
+  if (route === "dsa/analyze" && method === "POST") {
+    try {
+      const body = await readJsonBody<{
+        token?: string;
+        problemText?: string;
+        image?: string;
+        images?: string[];
+        preferredLanguage?: string;
+        answerLanguage?: string;
+        role?: string;
+        experience?: string;
+        assessmentTypeOverride?: DsaAssessmentType;
+        oaQuestionKindOverride?: OaQuestionKind;
+        source?: "alt_s" | "alt_v" | "mobile_companion" | "text_simulator";
+      }>(req);
+
+      const parsedImages: Array<{ data: string; mimeType: string }> = [];
+      if (typeof body.image === "string") {
+        const parsed = parseDataUrl(body.image);
+        if (parsed) parsedImages.push(parsed);
+      }
+      if (Array.isArray(body.images)) {
+        for (const raw of body.images.slice(0, 4)) {
+          if (typeof raw === "string") {
+            const parsed = parseDataUrl(raw);
+            if (parsed) parsedImages.push(parsed);
+          }
+        }
+      }
+
+      const problemText = (body.problemText || "").trim();
+      if (!problemText && parsedImages.length === 0) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            error: "Provide problemText or a captured screen image.",
+          })
+        );
+        return;
+      }
+
+      const effectiveToken =
+        typeof body.token === "string" ? body.token.trim() : "";
+      if (
+        effectiveToken &&
+        !effectiveToken.toUpperCase().startsWith("DEMO-") &&
+        isFirebaseConfigured()
+      ) {
+        const usageResult = await checkAndIncrementFirestoreUsage(
+          effectiveToken,
+          parsedImages.length > 0 ? "capture" : "answer"
+        );
+        if (!usageResult.allowed) {
+          res.statusCode = usageResult.status;
+          res.end(
+            JSON.stringify({
+              error: usageResult.reason,
+              quota: usageResult.quota,
+            })
+          );
+          return;
+        }
+      }
+
+      const startedAt = Date.now();
+      const preferredLanguage = normalizeProgrammingLanguage(
+        body.preferredLanguage
+      );
+      const dsaData = await analyzeDsaProblem({
+        problemText,
+        images: parsedImages,
+        preferredLanguage,
+        answerLanguage: body.answerLanguage || "English",
+        role: body.role,
+        experience: body.experience,
+        assessmentTypeOverride: body.assessmentTypeOverride,
+        oaQuestionKindOverride: body.oaQuestionKindOverride,
+        source:
+          body.source || (parsedImages.length > 0 ? "alt_s" : "text_simulator"),
+      });
+
+      const summaryMarkdown = buildDsaAnalysisSummaryMarkdown(dsaData);
+      if (isFirebaseConfigured()) {
+        void logFirestoreQa({
+          token: effectiveToken || "anonymous",
+          question:
+            problemText || dsaData.problemContext?.title || "[DSA Capture]",
+          answer: summaryMarkdown,
+          latencyMs: Date.now() - startedAt,
+          engine: "dsa-gemini",
+        });
+      }
+
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          dsaData,
+          activeProblemContext: dsaData.problemContext,
+          summaryMarkdown,
+        })
+      );
+      return;
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to analyze DSA problem.",
+        })
+      );
+      return;
+    }
+  }
+
+  // 5. /api/razorpay/create-order (POST)
+  if (route === "razorpay/create-order" && method === "POST") {
+    try {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const stepIndex = Number(body.stepIndex);
+      if (!Number.isFinite(stepIndex) || stepIndex < 0 || stepIndex > 40) {
+        res.statusCode = 400;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: "Invalid plan stepIndex (expected 0..40).",
+          })
+        );
+        return;
+      }
+
+      const created = await createServerRazorpayOrder({
+        stepIndex,
+        currency: body.currency === "USD" ? "USD" : "INR",
+        token: typeof body.token === "string" ? body.token : undefined,
+        email: typeof body.email === "string" ? body.email : undefined,
+      });
+
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          checkoutProvider: created.checkoutProvider,
+          keyId: created.keyId,
+          orderId: created.order.orderId,
+          mode: created.order.mode,
+          amount: created.order.amount,
+          amountSubunits: created.order.amountSubunits,
+          currency: created.order.currency,
+          planLabel: created.order.planLabel,
+          durationMinutes: created.order.durationMinutes,
+          captureQuota: created.order.captureQuota,
+          testPaymentHint: created.testPaymentHint,
+        })
+      );
+      return;
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Could not create Razorpay order.",
+        })
+      );
+      return;
+    }
+  }
+
+  // 6. /api/razorpay/verify-payment (POST)
+  if (route === "razorpay/verify-payment" && method === "POST") {
+    try {
+      const body = await readJsonBody<Record<string, unknown>>(req);
+      const verification = verifyServerRazorpayPayment({
+        razorpay_order_id: String(body.razorpay_order_id || ""),
+        razorpay_payment_id: String(body.razorpay_payment_id || ""),
+        razorpay_signature: String(body.razorpay_signature || ""),
+        token: typeof body.token === "string" ? body.token : undefined,
+        email: typeof body.email === "string" ? body.email : undefined,
+      });
+
+      if (!verification.ok) {
+        res.statusCode = verification.status;
+        res.end(JSON.stringify({ ok: false, error: verification.error }));
+        return;
+      }
+
+      const { order, invoice } = verification;
+      const targetToken =
+        (typeof body.token === "string" ? body.token.trim() : "") ||
+        order.token ||
+        `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+
+      const credited = creditPurchasedPlan({
+        token: targetToken,
+        minutes: order.durationMinutes,
+        captures: order.captureQuota,
+        email: typeof body.email === "string" ? body.email : order.email,
+      });
+      if (isFirebaseConfigured()) {
+        await upsertFirestoreUser(credited);
+      }
+      const quota = buildQuotaSnapshot(credited);
+
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          verified: true,
+          token: {
+            token: credited.token,
+            createdAt: credited.createdAt,
+            authenticated: false,
+            sessionActive: false,
+            quota,
+          },
+          quota,
+          invoice,
+          invoices: listBillingInvoices(),
+        })
+      );
+      return;
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error ? err.message : "Could not verify payment.",
+        })
+      );
+      return;
+    }
+  }
+
+  res.statusCode = 404;
+  res.end(JSON.stringify({ error: "Workspace API endpoint not found." }));
+}
