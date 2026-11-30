@@ -8,8 +8,14 @@ import {
   normalizeImagePayload,
   streamScreenVisionSSE,
 } from "../server/visionHelper.ts";
+import {
+  checkAndIncrementFirestoreUsage,
+  isFirebaseConfigured,
+  logFirestoreQa,
+} from "./_firebase.ts";
 
 interface ScreenBody {
+  token?: string;
   image?: string;
   imageBase64?: string;
   mimeType?: string;
@@ -77,6 +83,29 @@ export default async function handler(
     return;
   }
 
+  const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
+  if (
+    effectiveToken &&
+    !effectiveToken.toUpperCase().startsWith("DEMO-") &&
+    isFirebaseConfigured()
+  ) {
+    const usageResult = await checkAndIncrementFirestoreUsage(
+      effectiveToken,
+      "capture"
+    );
+    if (!usageResult.allowed) {
+      res.statusCode = usageResult.status;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: usageResult.reason,
+          quota: usageResult.quota,
+        })
+      );
+      return;
+    }
+  }
+
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
@@ -89,7 +118,42 @@ export default async function handler(
     (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders?.();
   }
 
+  const startedAt = Date.now();
+  let accumulatedAnswer = "";
+  let loggedEngine = body.dsaModeEnabled ? "dsa-vision" : "vision";
+  let qaLogged = false;
+
+  const flushQaLog = () => {
+    if (qaLogged || !isFirebaseConfigured()) return;
+    const finalAnswer = accumulatedAnswer.trim();
+    if (!finalAnswer) return;
+    qaLogged = true;
+    void logFirestoreQa({
+      token: effectiveToken || "anonymous",
+      question: (body.question || "").trim() || "[Screen Capture]",
+      answer: finalAnswer,
+      latencyMs: Date.now() - startedAt,
+      engine: loggedEngine,
+    });
+  };
+
   const sendEvent = (payload: Record<string, unknown>) => {
+    const meta = payload.meta as { engine?: string } | undefined;
+    if (meta?.engine) {
+      loggedEngine = String(meta.engine);
+    }
+    const piece =
+      typeof payload.chunk === "string"
+        ? payload.chunk
+        : typeof payload.text === "string"
+          ? payload.text
+          : "";
+    if (piece) {
+      accumulatedAnswer += piece;
+    }
+    if (payload.done === true) {
+      flushQaLog();
+    }
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
@@ -125,6 +189,7 @@ export default async function handler(
       answerLanguage: body.answerLanguage || "English",
       sendEvent,
     });
+    flushQaLog();
     res.end();
   } catch (err) {
     sendEvent({

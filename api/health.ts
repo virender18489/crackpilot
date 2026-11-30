@@ -1,12 +1,16 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import { warmGroqConnection } from "../server/groqHelper.ts";
+import { pingFirestore } from "./_firebase.ts";
 
 function readCleanKey(name: string): string {
   const val = (process.env[name] || "").trim().replace(/^['"]|['"]$/g, "");
   return val && !/your_|placeholder/i.test(val) ? val : "";
 }
 
-export default function handler(req: IncomingMessage, res: ServerResponse) {
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse
+) {
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,OPTIONS");
@@ -28,10 +32,16 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
     void warmGroqConnection(groqKey);
   }
 
+  const fb = await pingFirestore();
+
   res.statusCode = 200;
   res.end(
     JSON.stringify({
       ok: true,
+      status: "ok",
+      firebase: fb.firebase,
+      firebaseConfigured: fb.configured,
+      ...(fb.error ? { firebaseError: fb.error } : {}),
       sseSupported: false,
       ts: Date.now(),
       engines: {

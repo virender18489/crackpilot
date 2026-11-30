@@ -146,6 +146,24 @@ import {
   verifyPortalSession,
 } from "./server/referralPortalStore.ts";
 import { getPlanPricing } from "./src/utils/pricing.ts";
+import {
+  adjustFirestoreUserQuotas,
+  buildFirestoreQuotaSnapshot,
+  checkAndIncrementFirestoreUsage,
+  createFirestoreAdminUser,
+  deleteFirestoreUser,
+  getFirestoreUserRecord,
+  isFirebaseConfigured,
+  listFirestoreAdminUsers,
+  logFirestoreQa,
+  pingFirestore,
+  syncFirestoreRemainingSeconds,
+  updateFirestoreTargetProfile,
+  updateFirestoreUserPayment,
+  updateFirestoreUserStatus,
+  upsertFirestoreUser,
+  verifyFirestoreToken,
+} from "./api/_firebase.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -491,8 +509,8 @@ async function startServer() {
     }
   };
 
-  // Health & Config (also non-blocking pre-warms Groq active model cache)
-  app.get("/api/health", (_req, res) => {
+  // Health & Config (runs live Firestore ping + non-blocking pre-warms Groq active model cache)
+  app.get("/api/health", async (_req, res) => {
     const readCleanEnv = (k: string) => {
       const v = (process.env[k] || "").trim().replace(/^['"]|['"]$/g, "");
       return v && !/your_|placeholder/i.test(v) ? v : "";
@@ -505,8 +523,14 @@ async function startServer() {
     if (groqKey) {
       void warmGroqConnection(groqKey);
     }
+    const fb = await pingFirestore();
     res.json({
       ok: true,
+      status: "ok",
+      firebase: fb.firebase,
+      firebaseConfigured: fb.configured,
+      projectId: fb.projectId,
+      ...(fb.error ? { firebaseError: fb.error } : {}),
       sseSupported: true,
       ts: Date.now(),
       engines: {
@@ -678,7 +702,7 @@ async function startServer() {
     });
   });
 
-  app.post("/api/token/generate", (_req, res) => {
+  app.post("/api/token/generate", async (_req, res) => {
     const raw = `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
     const emailKey = (currentUser?.email || "").trim().toLowerCase();
     const pending = emailKey ? userPendingCredits.get(emailKey) : undefined;
@@ -695,6 +719,9 @@ async function startServer() {
     if (pending && emailKey) {
       userPendingCredits.delete(emailKey);
     }
+    if (isFirebaseConfigured()) {
+      await upsertFirestoreUser(acc, activeProfile);
+    }
     const quota = buildQuotaSnapshot(acc);
     activeToken = {
       token: raw,
@@ -708,7 +735,7 @@ async function startServer() {
     res.json({ ok: true, token: tokenPayload });
   });
 
-  app.post("/api/token/verify", (req, res) => {
+  app.post("/api/token/verify", async (req, res) => {
     const { token, deviceId } = req.body as { token?: string; deviceId?: string };
     const submitted = (token || "").trim();
     if (!submitted) {
@@ -740,6 +767,49 @@ async function startServer() {
         token: tokenPayload,
         profile: activeProfile,
         quota: authDemo.quota,
+      });
+      return;
+    }
+
+    // 2. Live Firebase Firestore token verification when configured
+    if (isFirebaseConfigured()) {
+      const verified = await verifyFirestoreToken(submitted);
+      if (!verified.ok) {
+        res.status(verified.status).json({
+          error: verified.error,
+          ...(verified.quota ? { quota: verified.quota } : {}),
+        });
+        return;
+      }
+      if (verified.targetProfile) {
+        activeProfile = {
+          ...activeProfile,
+          ...verified.targetProfile,
+          answerStyle: normalizeAnswerStyle(verified.targetProfile.answerStyle),
+          preferredLanguage: normalizeProgrammingLanguage(
+            verified.targetProfile.preferredLanguage
+          ),
+          updatedAt: verified.targetProfile.updatedAt || activeProfile.updatedAt,
+        };
+      }
+      activeToken = {
+        token: verified.account.token,
+        createdAt: verified.account.createdAt,
+        expiresAt: verified.account.expiresAt,
+        authenticated: true,
+        sessionActive:
+          verified.account.accountType === "DEMO"
+            ? true
+            : Boolean(activeToken?.sessionActive),
+      };
+      const tokenPayload = { ...activeToken, quota: verified.quota };
+      broadcastEvent({ type: "token_authenticated", token: tokenPayload });
+      res.json({
+        ok: true,
+        token: tokenPayload,
+        profile: activeProfile,
+        quota: verified.quota,
+        source: "firebase",
       });
       return;
     }
@@ -782,7 +852,7 @@ async function startServer() {
   });
 
   // Live Quota Sync for Desktop Overlay (on Reconnect + periodic background sync)
-  app.get("/api/token/quota", (req, res) => {
+  app.get("/api/token/quota", async (req, res) => {
     const requestedToken = String(req.query.token || activeToken?.token || "").trim();
     if (!requestedToken) {
       res.status(404).json({ error: "No active token provided." });
@@ -795,6 +865,19 @@ async function startServer() {
         res.json({ ok: true, quota });
         return;
       }
+    }
+    if (isFirebaseConfigured()) {
+      const found = await getFirestoreUserRecord(requestedToken);
+      if (!found) {
+        res.status(404).json({
+          error: "This token has been revoked or deleted by the administrator.",
+          revoked: true,
+        });
+        return;
+      }
+      const quota = buildFirestoreQuotaSnapshot(found.account, found.isActive);
+      res.json({ ok: true, quota, source: "firebase" });
+      return;
     }
     const acc = findAccountByToken(requestedToken);
     if (!acc) {
@@ -809,7 +892,7 @@ async function startServer() {
   });
 
   // Sync elapsed active session seconds from desktop overlay
-  app.post("/api/token/consume", (req, res) => {
+  app.post("/api/token/consume", async (req, res) => {
     const { token, elapsedSeconds } = req.body as {
       token?: string;
       elapsedSeconds?: number;
@@ -817,6 +900,21 @@ async function startServer() {
     const targetToken = (token || activeToken?.token || "").trim();
     if (!targetToken) {
       res.status(400).json({ error: "Missing token." });
+      return;
+    }
+    if (!targetToken.toUpperCase().startsWith("DEMO-") && isFirebaseConfigured()) {
+      const updated = await syncFirestoreRemainingSeconds(
+        targetToken,
+        typeof elapsedSeconds === "number" ? elapsedSeconds : 0
+      );
+      if (!updated) {
+        res.status(404).json({
+          error: "This token has been revoked or deleted by the administrator.",
+          revoked: true,
+        });
+        return;
+      }
+      res.json({ ok: true, quota: updated, source: "firebase" });
       return;
     }
     const updated = consumeAccountUsage(targetToken, {
@@ -832,25 +930,42 @@ async function startServer() {
     res.json({ ok: true, quota: updated });
   });
 
-  app.post("/api/session/start", (_req, res) => {
+  app.post("/api/session/start", async (_req, res) => {
     if (!activeToken || !activeToken.authenticated) {
       res.status(401).json({
         error: "Authenticate your Crackpilot software token first.",
       });
       return;
     }
-    const acc = findAccountByToken(activeToken.token);
-    if (acc) {
-      const quota = buildQuotaSnapshot(acc);
-      if (quota.blockedReason) {
-        res.status(403).json({ error: quota.blockedReason, quota });
-        return;
+    let resolvedQuota: ReturnType<typeof buildQuotaSnapshot> | undefined;
+    if (
+      !activeToken.token.toUpperCase().startsWith("DEMO-") &&
+      isFirebaseConfigured()
+    ) {
+      const found = await getFirestoreUserRecord(activeToken.token);
+      if (found) {
+        const quota = buildFirestoreQuotaSnapshot(found.account, found.isActive);
+        if (quota.blockedReason) {
+          res.status(403).json({ error: quota.blockedReason, quota });
+          return;
+        }
+        resolvedQuota = quota;
+      }
+    } else {
+      const acc = findAccountByToken(activeToken.token);
+      if (acc) {
+        const quota = buildQuotaSnapshot(acc);
+        if (quota.blockedReason) {
+          res.status(403).json({ error: quota.blockedReason, quota });
+          return;
+        }
+        resolvedQuota = quota;
       }
     }
     activeToken = { ...activeToken, sessionActive: true };
     const tokenPayload = {
       ...activeToken,
-      quota: acc ? buildQuotaSnapshot(acc) : undefined,
+      quota: resolvedQuota,
     };
     broadcastEvent({
       type: "session_started",
@@ -929,7 +1044,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get("/api/admin/accounts", requireAdminAuth, (req, res) => {
+  app.get("/api/admin/accounts", requireAdminAuth, async (req, res) => {
     const search = String(req.query.search || "");
     const rawFilter = String(req.query.filter || "all");
     const allowedFilters = ["all", "paid", "pending", "active", "demo", "expired"] as const;
@@ -937,19 +1052,33 @@ async function startServer() {
       ? (rawFilter as (typeof allowedFilters)[number])
       : "all";
 
+    res.setHeader("Cache-Control", "no-store");
+    if (isFirebaseConfigured()) {
+      const fbResult = await listFirestoreAdminUsers({ search, filter });
+      if (fbResult) {
+        res.json({
+          ok: true,
+          accounts: fbResult.accounts,
+          stats: fbResult.stats,
+          source: "firebase",
+        });
+        return;
+      }
+    }
+
     const filtered = listAllAccounts({ search, filter });
     const stats = computeAdminStats();
 
-    res.setHeader("Cache-Control", "no-store");
     res.json({
       ok: true,
       accounts: filtered,
       stats,
+      source: "fallback",
     });
   });
 
   // Create New User ID (with Full Name, Email, Password, Plan Type, Minutes, Quota, Payment Status)
-  app.post("/api/admin/accounts", requireAdminAuth, (req, res) => {
+  app.post("/api/admin/accounts", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const {
       label,
@@ -990,19 +1119,54 @@ async function startServer() {
         : "Pro Plan";
     const validPayment: PaymentStatus = paymentStatus === "Paid" ? "Paid" : "Pending";
     const isDemo = validPlan === "Demo";
+    const resolvedMinutes = Number(minutes) > 0 ? Number(minutes) : isDemo ? 30 : 240;
+    const resolvedCaptureLimit =
+      Number(captureLimit) > 0 ? Number(captureLimit) : isDemo ? 15 : 80;
+    const resolvedPromptLimit =
+      Number(promptLimit) > 0 ? Number(promptLimit) : resolvedCaptureLimit;
+    const resolvedExpiryHours =
+      expiryHours === null ? 48 : Number(expiryHours) > 0 ? Number(expiryHours) : 48;
+    const resolvedPassword =
+      typeof password === "string" && password.trim()
+        ? password.trim()
+        : `CP-${crypto.randomBytes(4).toString("hex")}`;
+
+    if (isFirebaseConfigured()) {
+      const fbAccount = await createFirestoreAdminUser({
+        label: cleanLabel,
+        email: typeof email === "string" ? email : "",
+        accountType: isDemo ? "DEMO" : "REGULAR",
+        planType: validPlan,
+        paymentStatus: validPayment,
+        minutes: resolvedMinutes,
+        captureLimit: resolvedCaptureLimit,
+        promptLimit: resolvedPromptLimit,
+        expiryHours: resolvedExpiryHours,
+        notes: typeof notes === "string" ? notes : "",
+      });
+      if (fbAccount) {
+        res.status(201).json({
+          ok: true,
+          account: fbAccount,
+          generatedPassword: resolvedPassword,
+          quota: buildFirestoreQuotaSnapshot(fbAccount, true),
+          source: "firebase",
+        });
+        return;
+      }
+    }
 
     const { account, generatedPassword } = createManagedAccount({
       label: cleanLabel,
       email: typeof email === "string" ? email : "",
-      password: typeof password === "string" ? password : "",
+      password: resolvedPassword,
       accountType: isDemo ? "DEMO" : "REGULAR",
       planType: validPlan,
       paymentStatus: validPayment,
-      minutes: Number(minutes) > 0 ? Number(minutes) : isDemo ? 30 : 240,
-      captureLimit: Number(captureLimit) > 0 ? Number(captureLimit) : isDemo ? 15 : 80,
-      promptLimit: Number(promptLimit) > 0 ? Number(promptLimit) : undefined,
-      expiryHours:
-        expiryHours === null ? 48 : Number(expiryHours) > 0 ? Number(expiryHours) : 48,
+      minutes: resolvedMinutes,
+      captureLimit: resolvedCaptureLimit,
+      promptLimit: resolvedPromptLimit,
+      expiryHours: resolvedExpiryHours,
       notes: typeof notes === "string" ? notes : undefined,
     });
 
@@ -1015,7 +1179,7 @@ async function startServer() {
   });
 
   // 1-Click Dummy / Demo ID Generator
-  app.post("/api/admin/accounts/demo", requireAdminAuth, (req, res) => {
+  app.post("/api/admin/accounts/demo", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const {
       label,
@@ -1043,34 +1207,77 @@ async function startServer() {
       (type === "DEMO"
         ? `Live Demo #${crypto.randomBytes(2).toString("hex").toUpperCase()}`
         : "New User");
+    const resolvedMinutes = Number(minutes) > 0 ? Number(minutes) : 30;
+    const resolvedCaptureLimit = Number(captureLimit) > 0 ? Number(captureLimit) : 15;
+    const resolvedPromptLimit =
+      Number(promptLimit) > 0 ? Number(promptLimit) : resolvedCaptureLimit;
+    const resolvedExpiryHours =
+      expiryHours === null ? 48 : Number(expiryHours) > 0 ? Number(expiryHours) : 24;
+    const generatedPassword = `CP-${crypto.randomBytes(4).toString("hex")}`;
 
-    const { account, generatedPassword } = createManagedAccount({
+    if (isFirebaseConfigured()) {
+      const fbAccount = await createFirestoreAdminUser({
+        label: cleanLabel,
+        email: typeof email === "string" ? email : "",
+        accountType: type,
+        planType: type === "DEMO" ? "Demo" : "Starter",
+        paymentStatus: "Pending",
+        minutes: resolvedMinutes,
+        captureLimit: resolvedCaptureLimit,
+        promptLimit: resolvedPromptLimit,
+        expiryHours: resolvedExpiryHours,
+        notes: typeof notes === "string" ? notes : "",
+      });
+      if (fbAccount) {
+        res.status(201).json({
+          ok: true,
+          account: fbAccount,
+          generatedPassword,
+          quota: buildFirestoreQuotaSnapshot(fbAccount, true),
+          source: "firebase",
+        });
+        return;
+      }
+    }
+
+    const created = createManagedAccount({
       label: cleanLabel,
       email: typeof email === "string" ? email : "",
+      password: generatedPassword,
       accountType: type,
       planType: type === "DEMO" ? "Demo" : "Starter",
       paymentStatus: "Pending",
-      minutes: Number(minutes) > 0 ? Number(minutes) : 30,
-      captureLimit: Number(captureLimit) > 0 ? Number(captureLimit) : 15,
-      promptLimit: promptLimit ? Number(promptLimit) : undefined,
-      expiryHours:
-        expiryHours === null ? 48 : Number(expiryHours) > 0 ? Number(expiryHours) : 24,
+      minutes: resolvedMinutes,
+      captureLimit: resolvedCaptureLimit,
+      promptLimit: resolvedPromptLimit,
+      expiryHours: resolvedExpiryHours,
       notes: typeof notes === "string" ? notes : undefined,
     });
 
     res.status(201).json({
       ok: true,
-      account,
-      generatedPassword,
-      quota: buildQuotaSnapshot(account),
+      account: created.account,
+      generatedPassword: created.generatedPassword,
+      quota: buildQuotaSnapshot(created.account),
     });
   });
 
-  app.patch("/api/admin/accounts/:token/status", requireAdminAuth, (req, res) => {
+  app.patch("/api/admin/accounts/:token/status", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const { status } = req.body as { status?: AccountStatus };
     if (status !== "Active" && status !== "Suspended" && status !== "Expired") {
       res.status(400).json({ error: "Status must be Active, Suspended, or Expired." });
+      return;
+    }
+    if (isFirebaseConfigured()) {
+      const updated = await updateFirestoreUserStatus(req.params.token, status);
+      if (!updated) {
+        res.status(404).json({ error: "Account token not found." });
+        return;
+      }
+      const quota = buildFirestoreQuotaSnapshot(updated, updated.status === "Active");
+      broadcastEvent({ type: "quota_updated", tokenValue: updated.token, quota });
+      res.json({ ok: true, account: updated, quota, source: "firebase" });
       return;
     }
     const updated = updateAccountStatus(req.params.token, status);
@@ -1083,11 +1290,25 @@ async function startServer() {
     res.json({ ok: true, account: updated, quota });
   });
 
-  app.patch("/api/admin/accounts/:token/payment", requireAdminAuth, (req, res) => {
+  app.patch("/api/admin/accounts/:token/payment", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const { paymentStatus } = req.body as { paymentStatus?: PaymentStatus };
     if (paymentStatus !== "Paid" && paymentStatus !== "Pending") {
       res.status(400).json({ error: "paymentStatus must be Paid or Pending." });
+      return;
+    }
+    if (isFirebaseConfigured()) {
+      const updated = await updateFirestoreUserPayment(
+        req.params.token,
+        paymentStatus
+      );
+      if (!updated) {
+        res.status(404).json({ error: "Account token not found." });
+        return;
+      }
+      const quota = buildFirestoreQuotaSnapshot(updated, updated.status === "Active");
+      broadcastEvent({ type: "quota_updated", tokenValue: updated.token, quota });
+      res.json({ ok: true, account: updated, quota, source: "firebase" });
       return;
     }
     const updated = updateAccountPaymentStatus(req.params.token, paymentStatus);
@@ -1100,7 +1321,7 @@ async function startServer() {
     res.json({ ok: true, account: updated, quota });
   });
 
-  app.post("/api/admin/accounts/:token/quotas", requireAdminAuth, (req, res) => {
+  app.post("/api/admin/accounts/:token/quotas", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const {
       deltaMinutes,
@@ -1116,14 +1337,28 @@ async function startServer() {
       extendExpiryHours?: number;
     };
 
-    const updated = adjustAccountQuotas(req.params.token, {
+    const opts = {
       deltaMinutes: typeof deltaMinutes === "number" ? deltaMinutes : undefined,
       deltaCaptures: typeof deltaCaptures === "number" ? deltaCaptures : undefined,
       deltaPrompts: typeof deltaPrompts === "number" ? deltaPrompts : undefined,
       resetUsed: Boolean(resetUsed),
       extendExpiryHours:
         typeof extendExpiryHours === "number" ? extendExpiryHours : undefined,
-    });
+    };
+
+    if (isFirebaseConfigured()) {
+      const updated = await adjustFirestoreUserQuotas(req.params.token, opts);
+      if (!updated) {
+        res.status(404).json({ error: "Account token not found." });
+        return;
+      }
+      const quota = buildFirestoreQuotaSnapshot(updated, updated.status === "Active");
+      broadcastEvent({ type: "quota_updated", tokenValue: updated.token, quota });
+      res.json({ ok: true, account: updated, quota, source: "firebase" });
+      return;
+    }
+
+    const updated = adjustAccountQuotas(req.params.token, opts);
 
     if (!updated) {
       res.status(404).json({ error: "Account token not found." });
@@ -1135,9 +1370,22 @@ async function startServer() {
     res.json({ ok: true, account: updated, quota });
   });
 
-  app.delete("/api/admin/accounts/:token", requireAdminAuth, (req, res) => {
+  app.delete("/api/admin/accounts/:token", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const targetToken = req.params.token.trim();
+    if (isFirebaseConfigured()) {
+      const deleted = await deleteFirestoreUser(targetToken);
+      if (!deleted) {
+        res.status(404).json({ error: "Account token not found." });
+        return;
+      }
+      if (activeToken && activeToken.token === targetToken) {
+        activeToken = null;
+      }
+      broadcastEvent({ type: "account_revoked", tokenValue: targetToken });
+      res.json({ ok: true, source: "firebase" });
+      return;
+    }
     const deleted = deleteAccountByToken(targetToken);
     if (!deleted) {
       res.status(404).json({ error: "Account token not found." });
@@ -1832,6 +2080,9 @@ async function startServer() {
           : activeProfile.preferredLanguage,
       updatedAt: new Date().toISOString(),
     };
+    if (activeToken?.token && isFirebaseConfigured()) {
+      void updateFirestoreTargetProfile(activeToken.token, activeProfile);
+    }
     broadcastEvent({ type: "profile_updated", profile: activeProfile });
     res.json({ ok: true, profile: activeProfile });
   });
@@ -2859,6 +3110,17 @@ async function startServer() {
         tokenValue: effectiveToken,
         quota: demoCheck.quota,
       });
+    } else if (effectiveToken && isFirebaseConfigured()) {
+      const fbCheck = await checkAndIncrementFirestoreUsage(effectiveToken, "answer");
+      if (!fbCheck.allowed) {
+        res.status(fbCheck.status).json({ error: fbCheck.reason, quota: fbCheck.quota });
+        return;
+      }
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: effectiveToken,
+        quota: fbCheck.quota,
+      });
     } else {
       const quotaCheck = checkQuotaForAction(effectiveToken, "answer");
       if (!quotaCheck.allowed) {
@@ -2884,7 +3146,38 @@ async function startServer() {
     res.setHeader("Content-Encoding", "none");
     res.flushHeaders();
 
+    const startedAt = Date.now();
+    let accumulatedAnswer = "";
+    let loggedEngine = "ai";
+    let qaLogged = false;
+
     const sendEvent = (payload: Record<string, unknown>) => {
+      const meta = payload.meta as { engine?: string } | undefined;
+      if (meta?.engine) {
+        loggedEngine = String(meta.engine);
+      }
+      const piece =
+        typeof payload.chunk === "string"
+          ? payload.chunk
+          : typeof payload.text === "string"
+            ? payload.text
+            : "";
+      if (piece) {
+        accumulatedAnswer += piece;
+      }
+      if (payload.done === true && !qaLogged && isFirebaseConfigured()) {
+        const finalAnswer = accumulatedAnswer.trim();
+        if (finalAnswer) {
+          qaLogged = true;
+          void logFirestoreQa({
+            token: effectiveToken || "anonymous",
+            question: cleanQuestion,
+            answer: finalAnswer,
+            latencyMs: Date.now() - startedAt,
+            engine: loggedEngine,
+          });
+        }
+      }
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
@@ -3308,6 +3601,17 @@ async function startServer() {
         tokenValue: effectiveToken,
         quota: demoCap.quota,
       });
+    } else if (effectiveToken && isFirebaseConfigured()) {
+      const fbCap = await checkAndIncrementFirestoreUsage(effectiveToken, "capture");
+      if (!fbCap.allowed) {
+        res.status(fbCap.status).json({ error: fbCap.reason, quota: fbCap.quota });
+        return;
+      }
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: effectiveToken,
+        quota: fbCap.quota,
+      });
     } else {
       const quotaCheck = checkQuotaForAction(effectiveToken, "capture");
       if (!quotaCheck.allowed) {
@@ -3333,7 +3637,38 @@ async function startServer() {
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
 
+    const screenStartedAt = Date.now();
+    let screenAnswer = "";
+    let screenEngine = "vision";
+    let screenLogged = false;
+
     const sendEvent = (payload: Record<string, unknown>) => {
+      const meta = payload.meta as { engine?: string } | undefined;
+      if (meta?.engine) {
+        screenEngine = String(meta.engine);
+      }
+      const piece =
+        typeof payload.chunk === "string"
+          ? payload.chunk
+          : typeof payload.text === "string"
+            ? payload.text
+            : "";
+      if (piece) {
+        screenAnswer += piece;
+      }
+      if (payload.done === true && !screenLogged && isFirebaseConfigured()) {
+        const finalAnswer = screenAnswer.trim();
+        if (finalAnswer) {
+          screenLogged = true;
+          void logFirestoreQa({
+            token: effectiveToken || "anonymous",
+            question: "[Screen Capture]",
+            answer: finalAnswer,
+            latencyMs: Date.now() - screenStartedAt,
+            engine: screenEngine,
+          });
+        }
+      }
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
@@ -3524,6 +3859,17 @@ async function startServer() {
         tokenValue: effectiveToken,
         quota: demoCap.quota,
       });
+    } else if (effectiveToken && isFirebaseConfigured()) {
+      const fbCap = await checkAndIncrementFirestoreUsage(effectiveToken, "capture");
+      if (!fbCap.allowed) {
+        res.status(fbCap.status).json({ error: fbCap.reason, quota: fbCap.quota });
+        return;
+      }
+      broadcastEvent({
+        type: "quota_updated",
+        tokenValue: effectiveToken,
+        quota: fbCap.quota,
+      });
     } else {
       const quotaCheck = checkQuotaForAction(effectiveToken, "capture");
       if (!quotaCheck.allowed) {
@@ -3550,7 +3896,38 @@ async function startServer() {
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
 
+    const videoStartedAt = Date.now();
+    let videoAnswer = "";
+    let videoEngine = "video-vision";
+    let videoLogged = false;
+
     const sendEvent = (payload: Record<string, unknown>) => {
+      const meta = payload.meta as { engine?: string } | undefined;
+      if (meta?.engine) {
+        videoEngine = String(meta.engine);
+      }
+      const piece =
+        typeof payload.chunk === "string"
+          ? payload.chunk
+          : typeof payload.text === "string"
+            ? payload.text
+            : "";
+      if (piece) {
+        videoAnswer += piece;
+      }
+      if (payload.done === true && !videoLogged && isFirebaseConfigured()) {
+        const finalAnswer = videoAnswer.trim();
+        if (finalAnswer) {
+          videoLogged = true;
+          void logFirestoreQa({
+            token: effectiveToken || "anonymous",
+            question: "[Video Screen Scan]",
+            answer: finalAnswer,
+            latencyMs: Date.now() - videoStartedAt,
+            engine: videoEngine,
+          });
+        }
+      }
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
