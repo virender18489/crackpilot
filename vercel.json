@@ -53,6 +53,10 @@
       "destination": "/api/workspace?__path=razorpay/:path*"
     },
     {
+      "source": "/api/user/:path*",
+      "destination": "/api/workspace?__path=user/:path*"
+    },
+    {
       "source": "/((?!api/|assets/|favicon\\.ico|.*\\.[a-zA-Z0-9]+$).*)",
       "destination": "/index.html"
     }

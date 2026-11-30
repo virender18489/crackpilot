@@ -2,14 +2,26 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import {
+  FREE_TRIAL_MAX_CAPTURES,
+  FREE_TRIAL_MAX_QUESTIONS,
+  FREE_TRIAL_MINUTES,
+  FREE_TRIAL_SECONDS,
+  buildTrialCooldownMessage,
+  syncUserCreditsFromAccountSnapshot,
+  syncUserTrialCredits,
+  type PlanTier,
+  type UserTrialCreditRecord,
+} from "./trialCreditsStore.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export type AccountType = "REGULAR" | "DEMO";
-export type PlanType = "Demo" | "Starter" | "Pro Plan" | "Unlimited";
+export type PlanType = "Free Trial" | "Demo" | "Starter" | "Pro Plan" | "Unlimited";
 export type PaymentStatus = "Pending" | "Paid";
 export type AccountStatus = "Active" | "Suspended" | "Expired";
+export type { PlanTier };
 
 export interface AdminAccountRecord {
   id: string;
@@ -17,6 +29,7 @@ export interface AdminAccountRecord {
   label: string;
   email: string;
   accountType: AccountType;
+  planTier: PlanTier;
   planType: PlanType;
   paymentStatus: PaymentStatus;
   status: AccountStatus;
@@ -28,6 +41,7 @@ export interface AdminAccountRecord {
   promptLimit: number;
   createdAt: string;
   expiresAt: string | null;
+  nextRefillAt: number | null;
   lastActiveAt: string | null;
   notes?: string;
 }
@@ -42,6 +56,7 @@ export interface AccountQuotaSnapshot {
   label: string;
   email: string;
   accountType: AccountType;
+  planTier: PlanTier;
   planType: PlanType;
   paymentStatus: PaymentStatus;
   status: AccountStatus;
@@ -52,6 +67,8 @@ export interface AccountQuotaSnapshot {
   promptsUsed: number;
   promptLimit: number;
   expiresAt: string | null;
+  nextRefillAt: number | null;
+  nextRefillRemainingSeconds: number;
   blockedReason: string | null;
 }
 
@@ -69,6 +86,7 @@ interface PersistedAdminDb {
 
 const DATA_DIR = path.resolve(__dirname, "data");
 const STORE_PATH = path.resolve(DATA_DIR, "admin-store.json");
+let customStorePath: string | null = null;
 
 // Authorized default owner admin email (password is NEVER hardcoded — configured via env or first-run scrypt claim)
 export const OWNER_ADMIN_EMAIL = "virender18489@gmail.com";
@@ -79,15 +97,40 @@ const ADMIN_SESSION_TTL_SEC = 12 * 60 * 60; // 12 hours
 
 let dbCache: PersistedAdminDb | null = null;
 
+function resolveAccountPlanTier(acc: Partial<StoredAccountInternal>): PlanTier {
+  if (acc.planTier === "pro" || acc.planTier === "free_trial") {
+    return acc.planTier;
+  }
+  if (
+    acc.paymentStatus === "Paid" ||
+    acc.planType === "Pro Plan" ||
+    acc.planType === "Unlimited"
+  ) {
+    return "pro";
+  }
+  if (acc.planType === "Free Trial") {
+    return "free_trial";
+  }
+  return "free_trial";
+}
+
 function sanitizePublicAccount(acc: StoredAccountInternal): AdminAccountRecord {
+  const planTier = resolveAccountPlanTier(acc);
   return {
     id: acc.id,
     token: acc.token,
     label: acc.label,
     email: acc.email,
     accountType: acc.accountType,
-    planType: acc.planType || (acc.accountType === "DEMO" ? "Demo" : "Starter"),
-    paymentStatus: acc.paymentStatus || (acc.accountType === "DEMO" ? "Pending" : "Pending"),
+    planTier,
+    planType:
+      acc.planType ||
+      (planTier === "free_trial"
+        ? "Free Trial"
+        : acc.accountType === "DEMO"
+          ? "Demo"
+          : "Pro Plan"),
+    paymentStatus: acc.paymentStatus || "Pending",
     status: acc.status,
     remainingSeconds: acc.remainingSeconds,
     totalMinutesGranted: acc.totalMinutesGranted,
@@ -97,6 +140,7 @@ function sanitizePublicAccount(acc: StoredAccountInternal): AdminAccountRecord {
     promptLimit: acc.promptLimit,
     createdAt: acc.createdAt,
     expiresAt: acc.expiresAt,
+    nextRefillAt: planTier === "pro" ? null : (acc.nextRefillAt ?? null),
     lastActiveAt: acc.lastActiveAt,
     notes: acc.notes,
   };
@@ -109,20 +153,55 @@ function generateCrackpilotToken(): string {
   return `CP-${seg1}-${seg2}-${seg3}`;
 }
 
+function resolveStorePath(): string {
+  if (customStorePath) return customStorePath;
+  if (process.env.VERCEL) return "/tmp/crackpilot-data/admin-store.json";
+  return STORE_PATH;
+}
+
+export function configureAdminStorePathForTest(filePath: string | null): void {
+  customStorePath = filePath;
+  dbCache = null;
+}
+
+export function resetAdminStoreForTest(): void {
+  dbCache = { adminCredential: null, accounts: [] };
+  const target = resolveStorePath();
+  if (fs.existsSync(target)) {
+    try {
+      fs.unlinkSync(target);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
 function ensureStoreLoaded(): PersistedAdminDb {
   if (dbCache) return dbCache;
+  const targetPath = resolveStorePath();
   try {
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, "utf-8");
+    if (fs.existsSync(targetPath)) {
+      const raw = fs.readFileSync(targetPath, "utf-8");
       const parsed = JSON.parse(raw) as Partial<PersistedAdminDb>;
       const rawAccounts = Array.isArray(parsed.accounts) ? parsed.accounts : [];
       dbCache = {
         adminCredential: parsed.adminCredential ?? null,
-        accounts: rawAccounts.map((acc) => ({
-          ...acc,
-          planType: acc.planType || (acc.accountType === "DEMO" ? "Demo" : "Starter"),
-          paymentStatus: acc.paymentStatus || "Pending",
-        })),
+        accounts: rawAccounts.map((acc) => {
+          const planTier = resolveAccountPlanTier(acc);
+          return {
+            ...acc,
+            planTier,
+            planType:
+              acc.planType ||
+              (planTier === "free_trial"
+                ? "Free Trial"
+                : acc.accountType === "DEMO"
+                  ? "Demo"
+                  : "Starter"),
+            paymentStatus: acc.paymentStatus || "Pending",
+            nextRefillAt: planTier === "pro" ? null : (acc.nextRefillAt ?? null),
+          };
+        }),
       };
       return dbCache;
     }
@@ -136,10 +215,8 @@ function ensureStoreLoaded(): PersistedAdminDb {
 function persistStore(): void {
   if (!dbCache) return;
   try {
-    const targetDir = process.env.VERCEL ? "/tmp/crackpilot-data" : DATA_DIR;
-    const targetPath = process.env.VERCEL
-      ? path.join(targetDir, "admin-store.json")
-      : STORE_PATH;
+    const targetPath = resolveStorePath();
+    const targetDir = path.dirname(targetPath);
     fs.mkdirSync(targetDir, { recursive: true });
     const tmpPath = `${targetPath}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(dbCache, null, 2), { mode: 0o600 });
@@ -441,12 +518,62 @@ export function buildAdminClearCookieHeader(): string {
 // User / License Token & Demo ID Store + Quota Enforcement
 // =========================================================================
 
-function syncAccountExpiry(account: StoredAccountInternal): boolean {
+function syncAccountExpiry(account: StoredAccountInternal, nowMs = Date.now()): boolean {
   let changed = false;
+  const planTier = resolveAccountPlanTier(account);
+  if (account.planTier !== planTier) {
+    account.planTier = planTier;
+    changed = true;
+  }
+
+  if (planTier === "free_trial" && account.status !== "Suspended") {
+    const trialView: UserTrialCreditRecord = {
+      email: account.email,
+      planTier: "free_trial",
+      remainingMinutes: Math.max(0, Math.ceil(account.remainingSeconds / 60)),
+      remainingSeconds: Math.max(0, Math.round(account.remainingSeconds)),
+      usedQuestions: Math.max(0, account.promptsUsed),
+      maxQuestions: account.promptLimit > 0 ? account.promptLimit : FREE_TRIAL_MAX_QUESTIONS,
+      usedCaptures: Math.max(0, account.capturesUsed),
+      maxCaptures: account.captureLimit > 0 ? account.captureLimit : FREE_TRIAL_MAX_CAPTURES,
+      nextRefillAt: account.nextRefillAt ?? null,
+      updatedAt: account.lastActiveAt || account.createdAt,
+    };
+
+    if (syncUserTrialCredits(trialView, nowMs)) {
+      account.remainingSeconds = trialView.remainingSeconds;
+      account.promptsUsed = trialView.usedQuestions;
+      account.promptLimit = trialView.maxQuestions;
+      account.capturesUsed = trialView.usedCaptures;
+      account.captureLimit = trialView.maxCaptures;
+      account.nextRefillAt = trialView.nextRefillAt;
+      if (account.remainingSeconds > 0 && account.status === "Expired") {
+        account.status = "Active";
+      }
+      changed = true;
+
+      if (account.email) {
+        syncUserCreditsFromAccountSnapshot(
+          {
+            email: account.email,
+            planTier: "free_trial",
+            remainingSeconds: account.remainingSeconds,
+            usedQuestions: account.promptsUsed,
+            maxQuestions: account.promptLimit,
+            usedCaptures: account.capturesUsed,
+            maxCaptures: account.captureLimit,
+            nextRefillAt: account.nextRefillAt,
+          },
+          nowMs
+        );
+      }
+    }
+  }
+
   if (
     account.status === "Active" &&
     account.expiresAt &&
-    Date.parse(account.expiresAt) <= Date.now()
+    Date.parse(account.expiresAt) <= nowMs
   ) {
     account.status = "Expired";
     changed = true;
@@ -454,13 +581,22 @@ function syncAccountExpiry(account: StoredAccountInternal): boolean {
   return changed;
 }
 
-export function buildQuotaSnapshot(account: AdminAccountRecord): AccountQuotaSnapshot {
+export function buildQuotaSnapshot(
+  account: AdminAccountRecord,
+  nowMs = Date.now()
+): AccountQuotaSnapshot {
   const db = ensureStoreLoaded();
   const internal = db.accounts.find((a) => a.token === account.token);
-  if (internal && syncAccountExpiry(internal)) {
+  if (internal && syncAccountExpiry(internal, nowMs)) {
     persistStore();
   }
   const src = internal || account;
+  const planTier = resolveAccountPlanTier(src);
+  const nextRefillAt = planTier === "pro" ? null : (src.nextRefillAt ?? null);
+  const nextRefillRemainingSeconds =
+    planTier === "free_trial" && typeof nextRefillAt === "number"
+      ? Math.max(0, Math.ceil((nextRefillAt - nowMs) / 1000))
+      : 0;
 
   let blockedReason: string | null = null;
   if (src.status === "Suspended") {
@@ -471,6 +607,20 @@ export function buildQuotaSnapshot(account: AdminAccountRecord): AccountQuotaSna
       src.accountType === "DEMO"
         ? "This Demo ID has expired. Request an extension or new Demo ID from the admin."
         : "Your session license has expired. Request extra time from the admin.";
+  } else if (planTier === "free_trial" && src.remainingSeconds <= 0) {
+    blockedReason =
+      typeof nextRefillAt === "number"
+        ? buildTrialCooldownMessage(nextRefillAt, nowMs)
+        : "Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in 15:00 (or Upgrade in Billing & Credits for continuous hours).";
+  } else if (
+    planTier === "free_trial" &&
+    src.promptsUsed >= src.promptLimit &&
+    src.capturesUsed >= src.captureLimit
+  ) {
+    blockedReason =
+      typeof nextRefillAt === "number"
+        ? buildTrialCooldownMessage(nextRefillAt, nowMs)
+        : "Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in 15:00 (or Upgrade in Billing & Credits for continuous hours).";
   } else if (src.remainingSeconds <= 0) {
     blockedReason =
       "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect.";
@@ -481,7 +631,14 @@ export function buildQuotaSnapshot(account: AdminAccountRecord): AccountQuotaSna
     label: src.label,
     email: src.email,
     accountType: src.accountType,
-    planType: src.planType || (src.accountType === "DEMO" ? "Demo" : "Starter"),
+    planTier,
+    planType:
+      src.planType ||
+      (planTier === "free_trial"
+        ? "Free Trial"
+        : src.accountType === "DEMO"
+          ? "Demo"
+          : "Pro Plan"),
     paymentStatus: src.paymentStatus || "Pending",
     status: src.status,
     remainingSeconds: Math.max(0, Math.round(src.remainingSeconds)),
@@ -491,6 +648,8 @@ export function buildQuotaSnapshot(account: AdminAccountRecord): AccountQuotaSna
     promptsUsed: src.promptsUsed,
     promptLimit: src.promptLimit,
     expiresAt: src.expiresAt,
+    nextRefillAt,
+    nextRefillRemainingSeconds,
     blockedReason,
   };
 }
@@ -500,10 +659,15 @@ export function registerRegularToken(params: {
   label?: string;
   email?: string;
   minutes?: number;
+  remainingSeconds?: number;
   captureLimit?: number;
+  capturesUsed?: number;
   promptLimit?: number;
+  promptsUsed?: number;
+  planTier?: PlanTier;
   planType?: PlanType;
   paymentStatus?: PaymentStatus;
+  nextRefillAt?: number | null;
 }): AdminAccountRecord {
   const db = ensureStoreLoaded();
   const existing = db.accounts.find((a) => a.token === params.token);
@@ -514,9 +678,27 @@ export function registerRegularToken(params: {
     return sanitizePublicAccount(existing);
   }
 
-  const minutes = Math.max(1, Math.min(43200, Math.round(params.minutes ?? 240)));
-  const captureLimit = Math.max(1, Math.min(50000, Math.round(params.captureLimit ?? 80)));
-  const promptLimit = Math.max(1, Math.min(50000, Math.round(params.promptLimit ?? 80)));
+  const resolvedTier: PlanTier =
+    params.planTier ??
+    (params.paymentStatus === "Paid" ||
+    params.planType === "Pro Plan" ||
+    params.planType === "Unlimited"
+      ? "pro"
+      : "free_trial");
+
+  const defaultMins = resolvedTier === "free_trial" ? FREE_TRIAL_MINUTES : 240;
+  const defaultCap = resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 80;
+  const defaultPrompts = resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 80;
+
+  const minutes = Math.max(0, Math.min(43200, Math.round(params.minutes ?? defaultMins)));
+  const remainingSeconds =
+    typeof params.remainingSeconds === "number"
+      ? Math.max(0, Math.round(params.remainingSeconds))
+      : resolvedTier === "free_trial" && params.minutes === undefined
+        ? FREE_TRIAL_SECONDS
+        : minutes * 60;
+  const captureLimit = Math.max(1, Math.min(50000, Math.round(params.captureLimit ?? defaultCap)));
+  const promptLimit = Math.max(1, Math.min(50000, Math.round(params.promptLimit ?? defaultPrompts)));
 
   const record: StoredAccountInternal = {
     id: `acc-${crypto.randomBytes(4).toString("hex")}`,
@@ -524,17 +706,20 @@ export function registerRegularToken(params: {
     label: (params.label || "Candidate Session").trim().slice(0, 80),
     email: (params.email || "").trim().slice(0, 120),
     accountType: "REGULAR",
-    planType: params.planType ?? "Starter",
-    paymentStatus: params.paymentStatus ?? "Pending",
+    planTier: resolvedTier,
+    planType:
+      params.planType ?? (resolvedTier === "free_trial" ? "Free Trial" : "Pro Plan"),
+    paymentStatus: params.paymentStatus ?? (resolvedTier === "pro" ? "Paid" : "Pending"),
     status: "Active",
-    remainingSeconds: minutes * 60,
-    totalMinutesGranted: minutes,
-    capturesUsed: 0,
+    remainingSeconds,
+    totalMinutesGranted: Math.max(minutes, Math.ceil(remainingSeconds / 60)),
+    capturesUsed: Math.max(0, Math.round(params.capturesUsed ?? 0)),
     captureLimit,
-    promptsUsed: 0,
+    promptsUsed: Math.max(0, Math.round(params.promptsUsed ?? 0)),
     promptLimit,
     createdAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+    nextRefillAt: resolvedTier === "pro" ? null : (params.nextRefillAt ?? null),
     lastActiveAt: null,
   };
 
@@ -598,12 +783,20 @@ export function createManagedAccount(params: {
       ? new Date(Date.now() + params.expiryHours * 60 * 60 * 1000).toISOString()
       : new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
 
+  const resolvedTier: PlanTier =
+    paymentStatus === "Paid" || planType === "Pro Plan" || planType === "Unlimited"
+      ? "pro"
+      : planType === "Free Trial"
+        ? "free_trial"
+        : "pro";
+
   const record: StoredAccountInternal = {
     id: `acc-${crypto.randomBytes(4).toString("hex")}`,
     token,
     label: cleanLabel,
     email: cleanEmail,
     accountType,
+    planTier: resolvedTier,
     planType,
     paymentStatus,
     status: "Active",
@@ -615,6 +808,7 @@ export function createManagedAccount(params: {
     promptLimit: cleanPromptLimit,
     createdAt: new Date().toISOString(),
     expiresAt,
+    nextRefillAt: null,
     lastActiveAt: null,
     notes: params.notes?.trim().slice(0, 240),
     passwordSalt,
@@ -629,25 +823,32 @@ export function createManagedAccount(params: {
   };
 }
 
-export function findAccountByToken(token: string): AdminAccountRecord | null {
+export function findAccountByToken(
+  token: string,
+  nowMs = Date.now()
+): AdminAccountRecord | null {
   const db = ensureStoreLoaded();
-  const clean = token.trim();
+  const clean = token.trim().toUpperCase();
   if (!clean) return null;
-  const found = db.accounts.find((a) => a.token === clean) ?? null;
+  const found =
+    db.accounts.find((a) => a.token.trim().toUpperCase() === clean) ?? null;
   if (!found) return null;
-  if (syncAccountExpiry(found)) {
+  if (syncAccountExpiry(found, nowMs)) {
     persistStore();
   }
   return sanitizePublicAccount(found);
 }
 
-export function findAccountByEmail(email: string): AdminAccountRecord | null {
+export function findAccountByEmail(
+  email: string,
+  nowMs = Date.now()
+): AdminAccountRecord | null {
   const db = ensureStoreLoaded();
   const clean = email.trim().toLowerCase();
   if (!clean) return null;
   const found = db.accounts.find((a) => a.email.toLowerCase() === clean) ?? null;
   if (!found) return null;
-  if (syncAccountExpiry(found)) {
+  if (syncAccountExpiry(found, nowMs)) {
     persistStore();
   }
   return sanitizePublicAccount(found);
@@ -707,7 +908,8 @@ export function updateAccountStatus(
   extendHoursIfExpired?: number
 ): AdminAccountRecord | null {
   const db = ensureStoreLoaded();
-  const acc = db.accounts.find((a) => a.token === token.trim());
+  const cleanUpper = token.trim().toUpperCase();
+  const acc = db.accounts.find((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (!acc) return null;
 
   acc.status = status;
@@ -730,12 +932,15 @@ export function updateAccountPaymentStatus(
   paymentStatus: PaymentStatus
 ): AdminAccountRecord | null {
   const db = ensureStoreLoaded();
-  const acc = db.accounts.find((a) => a.token === token.trim());
+  const cleanUpper = token.trim().toUpperCase();
+  const acc = db.accounts.find((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (!acc) return null;
 
   acc.paymentStatus = paymentStatus;
   if (paymentStatus === "Paid") {
-    if (acc.planType === "Starter" || acc.planType === "Demo") {
+    acc.planTier = "pro";
+    acc.nextRefillAt = null;
+    if (acc.planType === "Starter" || acc.planType === "Demo" || acc.planType === "Free Trial") {
       acc.planType = "Pro Plan";
     }
     if (acc.accountType === "DEMO") {
@@ -758,6 +963,18 @@ export function updateAccountPaymentStatus(
     if (acc.promptLimit < 80) {
       acc.promptLimit = 80;
     }
+    if (acc.email) {
+      syncUserCreditsFromAccountSnapshot({
+        email: acc.email,
+        planTier: "pro",
+        remainingSeconds: acc.remainingSeconds,
+        usedQuestions: acc.promptsUsed,
+        maxQuestions: acc.promptLimit,
+        usedCaptures: acc.capturesUsed,
+        maxCaptures: acc.captureLimit,
+        nextRefillAt: null,
+      });
+    }
   }
   persistStore();
   return sanitizePublicAccount(acc);
@@ -774,7 +991,8 @@ export function adjustAccountQuotas(
   }
 ): AdminAccountRecord | null {
   const db = ensureStoreLoaded();
-  const acc = db.accounts.find((a) => a.token === token.trim());
+  const cleanUpper = token.trim().toUpperCase();
+  const acc = db.accounts.find((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (!acc) return null;
 
   if (typeof patch.deltaMinutes === "number" && Number.isFinite(patch.deltaMinutes)) {
@@ -840,32 +1058,56 @@ export function creditPurchasedPlan(params: {
 }): AdminAccountRecord {
   const db = ensureStoreLoaded();
   const cleanToken = params.token.trim();
+  const cleanUpper = cleanToken.toUpperCase();
   const addMinutes = Math.max(1, Math.min(43200, Math.round(params.minutes)));
   const addCaptures = Math.max(1, Math.min(50000, Math.round(params.captures)));
 
-  const existing = db.accounts.find((a) => a.token === cleanToken);
+  const existing = db.accounts.find((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (!existing) {
-    return registerRegularToken({
+    const created = registerRegularToken({
       token: cleanToken,
       label: params.label || "Candidate Session",
       email: params.email || "",
       minutes: addMinutes,
       captureLimit: addCaptures,
       promptLimit: addCaptures,
-      planType: addMinutes <= 30 ? "Starter" : "Pro Plan",
+      planTier: "pro",
+      planType: "Pro Plan",
       paymentStatus: "Paid",
+      nextRefillAt: null,
     });
+    if (created.email) {
+      syncUserCreditsFromAccountSnapshot({
+        email: created.email,
+        planTier: "pro",
+        remainingSeconds: created.remainingSeconds,
+        usedQuestions: created.promptsUsed,
+        maxQuestions: created.promptLimit,
+        usedCaptures: created.capturesUsed,
+        maxCaptures: created.captureLimit,
+        nextRefillAt: null,
+      });
+    }
+    return created;
   }
 
+  const wasTrial = resolveAccountPlanTier(existing) === "free_trial";
   existing.remainingSeconds = Math.max(0, existing.remainingSeconds) + addMinutes * 60;
   existing.totalMinutesGranted += addMinutes;
-  existing.captureLimit = Math.max(0, existing.captureLimit) + addCaptures;
-  existing.promptLimit = Math.max(existing.captureLimit, existing.promptLimit + addCaptures);
+  if (wasTrial) {
+    existing.capturesUsed = 0;
+    existing.promptsUsed = 0;
+    existing.captureLimit = addCaptures;
+    existing.promptLimit = addCaptures;
+  } else {
+    existing.captureLimit = Math.max(0, existing.captureLimit) + addCaptures;
+    existing.promptLimit = Math.max(existing.captureLimit, existing.promptLimit + addCaptures);
+  }
+  existing.planTier = "pro";
+  existing.planType = "Pro Plan";
   existing.paymentStatus = "Paid";
   existing.accountType = "REGULAR";
-  if (existing.planType === "Demo" || (existing.planType === "Starter" && addMinutes > 30)) {
-    existing.planType = "Pro Plan";
-  }
+  existing.nextRefillAt = null;
   existing.status = "Active";
   if (existing.expiresAt && Date.parse(existing.expiresAt) <= Date.now()) {
     existing.expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
@@ -877,13 +1119,27 @@ export function creditPurchasedPlan(params: {
     existing.label = params.label.trim().slice(0, 80);
   }
 
+  if (existing.email) {
+    syncUserCreditsFromAccountSnapshot({
+      email: existing.email,
+      planTier: "pro",
+      remainingSeconds: existing.remainingSeconds,
+      usedQuestions: existing.promptsUsed,
+      maxQuestions: existing.promptLimit,
+      usedCaptures: existing.capturesUsed,
+      maxCaptures: existing.captureLimit,
+      nextRefillAt: null,
+    });
+  }
+
   persistStore();
   return sanitizePublicAccount(existing);
 }
 
 export function deleteAccountByToken(token: string): boolean {
   const db = ensureStoreLoaded();
-  const idx = db.accounts.findIndex((a) => a.token === token.trim());
+  const cleanUpper = token.trim().toUpperCase();
+  const idx = db.accounts.findIndex((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (idx === -1) return false;
   db.accounts.splice(idx, 1);
   persistStore();
@@ -896,13 +1152,16 @@ export function consumeAccountUsage(
     elapsedSeconds?: number;
     addCaptures?: number;
     addPrompts?: number;
-  }
+  },
+  nowMs = Date.now()
 ): AccountQuotaSnapshot | null {
   const db = ensureStoreLoaded();
-  const acc = db.accounts.find((a) => a.token === token.trim());
+  const cleanUpper = token.trim().toUpperCase();
+  const acc = db.accounts.find((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (!acc) return null;
 
-  syncAccountExpiry(acc);
+  // Evaluate any pending 15-minute trial refill BEFORE applying new usage
+  syncAccountExpiry(acc, nowMs);
 
   if (
     typeof usage.elapsedSeconds === "number" &&
@@ -927,40 +1186,67 @@ export function consumeAccountUsage(
     acc.promptsUsed += Math.min(10, Math.round(usage.addPrompts));
   }
 
-  acc.lastActiveAt = new Date().toISOString();
+  // Trigger 15-minute cooldown immediately if any free_trial limit was reached
+  syncAccountExpiry(acc, nowMs);
+
+  acc.lastActiveAt = new Date(nowMs).toISOString();
+  if (acc.email) {
+    syncUserCreditsFromAccountSnapshot(
+      {
+        email: acc.email,
+        planTier: resolveAccountPlanTier(acc),
+        remainingSeconds: acc.remainingSeconds,
+        usedQuestions: acc.promptsUsed,
+        maxQuestions: acc.promptLimit,
+        usedCaptures: acc.capturesUsed,
+        maxCaptures: acc.captureLimit,
+        nextRefillAt: acc.nextRefillAt ?? null,
+      },
+      nowMs
+    );
+  }
   persistStore();
-  return buildQuotaSnapshot(acc);
+  return buildQuotaSnapshot(acc, nowMs);
 }
 
 export function checkQuotaForAction(
   token: string | undefined,
-  action: "answer" | "capture"
+  action: "answer" | "capture",
+  nowMs = Date.now()
 ):
   | { allowed: true; account?: AdminAccountRecord }
   | { allowed: false; reason: string; quota?: AccountQuotaSnapshot } {
   if (!token || !token.trim()) {
     return { allowed: true };
   }
-  const acc = findAccountByToken(token);
+  const acc = findAccountByToken(token, nowMs);
   if (!acc) {
     return { allowed: true };
   }
 
-  const snap = buildQuotaSnapshot(acc);
+  const snap = buildQuotaSnapshot(acc, nowMs);
   if (snap.blockedReason) {
     return { allowed: false, reason: snap.blockedReason, quota: snap };
   }
   if (action === "capture" && acc.capturesUsed >= acc.captureLimit) {
+    const reason =
+      snap.planTier === "free_trial" && typeof snap.nextRefillAt === "number"
+        ? buildTrialCooldownMessage(snap.nextRefillAt, nowMs)
+        : `Screenshot capture limit exhausted (${acc.capturesUsed}/${acc.captureLimit}). Ask the admin to add extra captures, then click Reconnect.`;
     return {
       allowed: false,
-      reason: `Screenshot capture limit exhausted (${acc.capturesUsed}/${acc.captureLimit}). Ask the admin to add extra captures, then click Reconnect.`,
+      reason,
       quota: snap,
     };
   }
   if (action === "answer" && acc.promptsUsed >= acc.promptLimit) {
+    const reason =
+      snap.planTier === "free_trial" && typeof snap.nextRefillAt === "number"
+        ? buildTrialCooldownMessage(snap.nextRefillAt, nowMs)
+        : `AI prompt limit exhausted (${acc.promptsUsed}/${acc.promptLimit}). Ask the admin to add extra prompts, then click Reconnect.`;
     return {
       allowed: false,
-      reason: `AI prompt limit exhausted (${acc.promptsUsed}/${acc.promptLimit}). Ask the admin to add extra prompts, then click Reconnect.`,
+      reason,
       quota: snap,
     };
   }

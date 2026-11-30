@@ -7,7 +7,10 @@
  * 2. Strict separation of finalized segments (`committedSegments`) vs in-progress `interimText`
  *    with suffix/prefix overlap deduplication so NO word or phrase is ever repeated.
  * 3. Continuous accumulation of long spoken questions up to 5 minutes (300s) inside ONE
- *    single Q card without premature mid-thought cutoff (1.6s true silence pause trigger).
+ *    single `currentUtteranceBuffer` without premature mid-thought cutoff:
+ *    - `endpointing: 350` gives snappy live caption updates.
+ *    - `utterance_end_ms: 2000` buffers all `is_final: true` chunks across brief 1–2s pauses
+ *      and only flushes when Deepgram emits `UtteranceEnd` (or manual Force Answer).
  */
 
 import {
@@ -15,16 +18,17 @@ import {
   hasTrailingIncompleteWord,
 } from "./questionFilter.ts";
 
-export const DEEPGRAM_ENDPOINTING_MS = 1200;
-export const DEEPGRAM_UTTERANCE_END_MS = 1800;
-export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
+export const DEEPGRAM_ENDPOINTING_MS = 350;
+export const DEEPGRAM_UTTERANCE_END_MS = 2000;
+export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 2000;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
 /** Default microphone distance noise-gate thresholds (dBFS). */
 export const DEFAULT_MIC_GATE_OPEN_DB = -34; // Close speaker / laptop voice easily exceeds -30 dBFS
 export const DEFAULT_MIC_GATE_CLOSE_DB = -39; // Hysteresis prevents mid-word chattering
 export const DEFAULT_MIC_GATE_HOLD_MS = 380; // Preserve trailing consonants/syllables
-export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 2400; // Digital silence tail so Deepgram finalizes cleanly
+export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 2600; // Digital silence tail (>2000ms) so Deepgram emits UtteranceEnd cleanly
 
 export interface NoiseGateDecision {
   /** Whether the gate is currently open for active close speech. */
@@ -368,6 +372,7 @@ export function deduplicateSegmentAgainstCommitted(
  */
 export class TranscriptAccumulator {
   private committedSegments: string[] = [];
+  private currentUtteranceBuffer = "";
   private interimText = "";
   private startedAtMs: number | null = null;
   private lastSpeechAtMs = 0;
@@ -385,8 +390,12 @@ export class TranscriptAccumulator {
     return this.committedSegments;
   }
 
+  public getCurrentUtteranceBuffer(): string {
+    return this.currentUtteranceBuffer;
+  }
+
   public getCommittedText(): string {
-    return this.committedSegments.join(" ").replace(/\s+/g, " ").trim();
+    return this.currentUtteranceBuffer;
   }
 
   public getInterimText(): string {
@@ -394,7 +403,11 @@ export class TranscriptAccumulator {
   }
 
   public hasContent(): boolean {
-    return this.committedSegments.length > 0 || this.interimText.length > 0;
+    return (
+      this.currentUtteranceBuffer.length > 0 ||
+      this.committedSegments.length > 0 ||
+      this.interimText.length > 0
+    );
   }
 
   public getElapsedMs(nowMs: number = Date.now()): number {
@@ -404,11 +417,11 @@ export class TranscriptAccumulator {
 
   /**
    * Renders the active Q string cleanly as:
-   *   [committedSegments.join(" "), dedupedInterim].filter(Boolean).join(" ")
+   *   [currentUtteranceBuffer, dedupedInterim].filter(Boolean).join(" ")
    * Guaranteeing 0% repeated words or stuttering duplicates.
    */
   public getDisplayText(): string {
-    const committed = this.getCommittedText();
+    const committed = this.currentUtteranceBuffer;
     if (!this.interimText) return committed;
     const dedupedInterim = deduplicateSegmentAgainstCommitted(
       committed,
@@ -423,8 +436,9 @@ export class TranscriptAccumulator {
 
   /**
    * Appends a finalized utterance segment (e.g., from Deepgram `is_final: true`,
-   * fallback `/api/transcribe` chunk, or Web Speech final result) with strict
-   * suffix/prefix overlap deduplication, and clears `interimText`.
+   * fallback `/api/transcribe` chunk, or Web Speech final result) into
+   * `currentUtteranceBuffer` with strict suffix/prefix overlap deduplication,
+   * and clears `interimText`.
    */
   public commitFinalSegment(rawSegment: string, nowMs: number = Date.now()): string {
     const cleaned = rawSegment.replace(/\s+/g, " ").trim();
@@ -436,10 +450,16 @@ export class TranscriptAccumulator {
     }
     this.lastSpeechAtMs = nowMs;
 
-    const committedSoFar = this.getCommittedText();
-    const deduped = deduplicateSegmentAgainstCommitted(committedSoFar, cleaned);
+    const deduped = deduplicateSegmentAgainstCommitted(
+      this.currentUtteranceBuffer,
+      cleaned
+    );
     if (deduped) {
       this.committedSegments.push(deduped);
+      this.currentUtteranceBuffer = this.committedSegments
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
     }
     return this.getDisplayText();
   }
@@ -510,62 +530,30 @@ export class TranscriptAccumulator {
         };
       }
 
+      // Buffer all `is_final: true` chunks in `currentUtteranceBuffer` without firing
+      // `/api/incoming-question` on brief mid-question pauses (`endpointing: 350`).
+      // Only Deepgram `UtteranceEnd` (after `utterance_end_ms: 2000`) or manual Force Answer
+      // flushes the accumulated utterance and triggers the LLM.
       if (speechFinal && this.hasContent()) {
-        // Speaker paused at end of a clause/sentence: wait 1.6s true silence before answering.
-        // If the sentence ends on a hanging/incomplete word ("How can we create", "What is..."),
-        // automatically extend the wait by +2.2s so the speaker can finish their question.
         this.speechFinalAtMs = nowMs;
-        const extraIncompleteMs = hasTrailingIncompleteWord(nextDisplay)
-          ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
-          : 0;
-        return {
-          displayText: nextDisplay,
-          didUpdate,
-          shouldFinalizeNow: false,
-          silenceTimerActionMs: this.silenceTriggerMs + extraIncompleteMs,
-        };
-      }
-
-      if (transcript) {
-        // Active speech detected: cancel any pending silence trigger if interim,
-        // or set a generous silence fallback (2.2s, or +2.2s more if trailing incomplete)
-        // after final words in case speech_final isn't sent.
+      } else if (transcript) {
         this.speechFinalAtMs = null;
-        const extraIncompleteMs = hasTrailingIncompleteWord(nextDisplay)
-          ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
-          : 0;
-        return {
-          displayText: nextDisplay,
-          didUpdate,
-          shouldFinalizeNow: false,
-          silenceTimerActionMs: isFinal
-            ? this.silenceTriggerMs + 600 + extraIncompleteMs
-            : -1,
-        };
       }
 
       return {
         displayText: nextDisplay,
         didUpdate,
         shouldFinalizeNow: false,
-        silenceTimerActionMs: 0,
+        silenceTimerActionMs: -1,
       };
     }
 
     if (msg.type === "UtteranceEnd" && this.hasContent()) {
-      const elapsedSinceSpeech =
-        this.lastSpeechAtMs > 0 ? nowMs - this.lastSpeechAtMs : this.silenceTriggerMs;
-      const effectiveTriggerMs =
-        this.silenceTriggerMs +
-        (hasTrailingIncompleteWord(prevDisplay)
-          ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
-          : 0);
-      const remainingMs = Math.max(0, effectiveTriggerMs - elapsedSinceSpeech);
       return {
         displayText: prevDisplay,
         didUpdate: false,
-        shouldFinalizeNow: remainingMs === 0,
-        silenceTimerActionMs: remainingMs > 0 ? remainingMs : -1,
+        shouldFinalizeNow: true,
+        silenceTimerActionMs: -1,
       };
     }
 
@@ -579,7 +567,7 @@ export class TranscriptAccumulator {
 
   /**
    * Returns true if enough true silence has elapsed since the last speech/speech_final
-   * to automatically trigger the AI answer (used by both timers and deterministic tests).
+   * to automatically trigger the AI answer (used by fallback WebSpeech/WAV paths and tests).
    * Automatically waits an additional 2.2 seconds when the transcript ends with a
    * hanging/incomplete word.
    */
@@ -599,8 +587,9 @@ export class TranscriptAccumulator {
   }
 
   /**
-   * Locks in the complete question string and resets all internal buffers cleanly
-   * so old question text can NEVER bleed into the next question.
+   * Locks in the complete buffered utterance string and immediately clears
+   * `currentUtteranceBuffer`, `committedSegments`, and `interimText` so duplicate
+   * answers can NEVER fire and old question text can NEVER bleed into the next turn.
    */
   public flushAndReset(): string {
     const finalQuestion = this.getDisplayText();
@@ -610,6 +599,7 @@ export class TranscriptAccumulator {
 
   public reset(): void {
     this.committedSegments = [];
+    this.currentUtteranceBuffer = "";
     this.interimText = "";
     this.startedAtMs = null;
     this.lastSpeechAtMs = 0;

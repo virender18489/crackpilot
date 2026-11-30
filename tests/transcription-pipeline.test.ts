@@ -9,9 +9,9 @@
 import assert from "node:assert/strict";
 import {
   DEEPGRAM_ENDPOINTING_MS,
+  DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   DEEPGRAM_UTTERANCE_END_MS,
   MAX_QUESTION_DURATION_MS,
-  SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
   deduplicateSegmentAgainstCommitted,
   downmixToMonoFloat32,
@@ -88,9 +88,15 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
     r4.displayText,
     "Difference between Virtual DOM and Real DOM."
   );
+  assert.equal(
+    acc.getCurrentUtteranceBuffer(),
+    "Difference between Virtual DOM and Real DOM."
+  );
   assert.equal(acc.getCommittedSegments().length, 1);
   assert.equal(acc.getInterimText(), "");
-  assert.equal(r4.silenceTimerActionMs, SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS);
+  // Must NOT trigger answer on speech_final / short pause — wait for Deepgram UtteranceEnd
+  assert.equal(r4.shouldFinalizeNow, false);
+  assert.equal(r4.silenceTimerActionMs, -1);
   assertNoConsecutiveDuplicateWords(r4.displayText);
 
   // 1B. Duplicate re-emission & overlapping boundary deduplication check
@@ -105,6 +111,18 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
     "Difference between Virtual DOM and Real DOM.",
     "Exact duplicate final segment must never be appended twice"
   );
+  assert.equal(dup.shouldFinalizeNow, false);
+
+  // Deepgram UtteranceEnd flushes the buffered utterance cleanly
+  const onUtteranceEnd = acc.ingestDeepgramEvent(
+    { type: "UtteranceEnd" },
+    t0 + 3000
+  );
+  assert.equal(
+    onUtteranceEnd.shouldFinalizeNow,
+    true,
+    "UtteranceEnd must flush currentUtteranceBuffer and trigger one answer"
+  );
 
   const overlapDeduped = deduplicateSegmentAgainstCommitted(
     "Difference between Virtual DOM",
@@ -112,11 +130,51 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   );
   assert.equal(overlapDeduped, "and Real DOM.");
 
-  // 1C. Clean flushAndReset guarantees zero bleed into the next question
+  // 1C. Clean flushAndReset guarantees zero bleed & prevents duplicate UtteranceEnd answers
   const lockedQuestion = acc.flushAndReset();
   assert.equal(lockedQuestion, "Difference between Virtual DOM and Real DOM.");
+  assert.equal(acc.getCurrentUtteranceBuffer(), "");
   assert.equal(acc.hasContent(), false);
   assert.equal(acc.getDisplayText(), "");
+
+  const duplicateUtteranceEnd = acc.ingestDeepgramEvent(
+    { type: "UtteranceEnd" },
+    t0 + 3500
+  );
+  assert.equal(
+    duplicateUtteranceEnd.shouldFinalizeNow,
+    false,
+    "A second UtteranceEnd after buffer flush must never trigger a duplicate answer"
+  );
+
+  // 1C-2. Manual Force Answer flushes buffered utterance immediately and blocks trailing UtteranceEnd
+  const forceAcc = new TranscriptAccumulator();
+  forceAcc.ingestDeepgramEvent(
+    makeDgResult("Walk me through how React reconciliation works", {
+      is_final: true,
+      speech_final: true,
+    }),
+    t0
+  );
+  forceAcc.ingestDeepgramEvent(
+    makeDgResult("with fiber trees and keys.", { is_final: false }),
+    t0 + 600
+  );
+  const forcedQuestion = forceAcc.flushAndReset();
+  assert.equal(
+    forcedQuestion,
+    "Walk me through how React reconciliation works with fiber trees and keys."
+  );
+  assert.equal(forceAcc.getCurrentUtteranceBuffer(), "");
+  const trailingEndAfterForce = forceAcc.ingestDeepgramEvent(
+    { type: "UtteranceEnd" },
+    t0 + 2700
+  );
+  assert.equal(
+    trailingEndAfterForce.shouldFinalizeNow,
+    false,
+    "Trailing UtteranceEnd after manual Force Answer must NOT fire duplicate answer"
+  );
 
   // 1D. Verify exact 16kHz Linear16 PCM downsampling from 48kHz & 44.1kHz + stereo downmix
   const sine48k = new Float32Array(4800); // 100ms @ 48kHz
@@ -141,7 +199,11 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.ok(Math.abs(mono[1] - -0.8) < 1e-6);
   assert.ok(Math.abs(mono[2] - 0.0) < 1e-6);
 
-  // 1E. Verify Deepgram Nova-3 URL configuration
+  // 1E. Verify Deepgram Nova-3 URL configuration & 5-second KeepAlive constant
+  assert.equal(DEEPGRAM_ENDPOINTING_MS, 350);
+  assert.equal(DEEPGRAM_UTTERANCE_END_MS, 2000);
+  assert.equal(DEEPGRAM_KEEPALIVE_INTERVAL_MS, 5000);
+
   const dgUrl = new URL(
     buildDeepgramLiveWsUrl("en-IN", true, {
       role: "Frontend Developer",
@@ -155,15 +217,15 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.equal(dgUrl.searchParams.get("smart_format"), "true");
   assert.equal(dgUrl.searchParams.get("punctuate"), "true");
   assert.equal(dgUrl.searchParams.get("interim_results"), "true");
-  assert.equal(dgUrl.searchParams.get("endpointing"), String(DEEPGRAM_ENDPOINTING_MS));
-  assert.equal(dgUrl.searchParams.get("utterance_end_ms"), String(DEEPGRAM_UTTERANCE_END_MS));
+  assert.equal(dgUrl.searchParams.get("endpointing"), "350");
+  assert.equal(dgUrl.searchParams.get("utterance_end_ms"), "2000");
   const boosted = dgUrl.searchParams.getAll("keyterm").map((k) => k.toLowerCase());
   for (const mustHave of ["virtual dom", "real dom", "react", "typescript", "async", "defer", "useeffect"]) {
     assert.ok(boosted.includes(mustHave), `Expected Deepgram keyterm "${mustHave}" to be boosted`);
   }
 
   console.log(
-    `  PASS — Exact Q="${lockedQuestion}" (0 repeated words), 48kHz/44.1kHz -> 16kHz PCM verified, Deepgram endpointing=${DEEPGRAM_ENDPOINTING_MS}ms & utterance_end=${DEEPGRAM_UTTERANCE_END_MS}ms verified.`
+    `  PASS — Exact Q="${lockedQuestion}" (0 repeated words), UtteranceEnd & Force Answer verified, KeepAlive=${DEEPGRAM_KEEPALIVE_INTERVAL_MS}ms, Deepgram endpointing=${DEEPGRAM_ENDPOINTING_MS}ms & utterance_end=${DEEPGRAM_UTTERANCE_END_MS}ms verified.`
   );
 }
 
@@ -225,12 +287,21 @@ async function runTest2FiveMinuteLongQuestion(): Promise<void> {
   assert.ok(totalDurationSec >= 250 && totalDurationSec <= 295, `Expected ~4.5min duration, got ${totalDurationSec}s`);
   assert.equal(acc.getCommittedSegments().length, 25, "All 25 finalized sentences must accumulate in ONE single Q card");
 
-  // Now simulate true completion silence (1.6s after last sentence)
-  const afterTrueSilence = now + 700; // already waited 1000ms + 700ms = 1700ms >= 1600ms
+  // Now simulate true completion silence (Deepgram UtteranceEnd after 2000ms silence)
+  const afterTrueSilence = now + 1100; // already waited 1000ms + 1100ms = 2100ms >= 2000ms
   assert.equal(
     acc.isSilenceReadyToTrigger(afterTrueSilence),
     true,
-    "True silence >= 1.6s after final sentence must trigger the single complete answer"
+    "True silence >= 2.0s after final sentence must be ready to trigger"
+  );
+  const utteranceEnd = acc.ingestDeepgramEvent(
+    { type: "UtteranceEnd" },
+    afterTrueSilence
+  );
+  assert.equal(
+    utteranceEnd.shouldFinalizeNow,
+    true,
+    "Deepgram UtteranceEnd after final sentence must flush the single complete answer"
   );
 
   const completeQuestion = acc.flushAndReset();
@@ -251,7 +322,7 @@ async function runTest2FiveMinuteLongQuestion(): Promise<void> {
   assert.equal(at5Min.shouldFinalizeNow, true, "5-minute hard ceiling must finalize cleanly");
 
   console.log(
-    `  PASS — 25/25 sentences accumulated in order over ${totalDurationSec}s (4.5 min) inside ONE Q card with 0 premature cutoffs, then triggered cleanly after 1.6s silence.`
+    `  PASS — 25/25 sentences accumulated in order over ${totalDurationSec}s (4.5 min) inside ONE currentUtteranceBuffer with 0 premature cutoffs, then flushed cleanly on UtteranceEnd.`
   );
 }
 

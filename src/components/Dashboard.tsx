@@ -6,7 +6,6 @@ import {
   Copy,
   CreditCard,
   Download,
-  ExternalLink,
   FileText,
   History,
   KeyRound,
@@ -16,8 +15,6 @@ import {
   LifeBuoy,
   LogOut,
   Monitor,
-  Play,
-  Plus,
   QrCode,
   RefreshCw,
   Save,
@@ -49,10 +46,13 @@ import {
   applyCheckoutPlanToSession,
   extractDocumentText,
   fetchTokenQuota,
+  fetchUserCredits,
+  formatTrialCountdownMMSSClient,
   generateSessionToken,
   savePendingCheckoutPlan,
   saveTargetProfile,
-  startLiveSession,
+  syncTokenToCloud,
+  syncUserTrialCreditsClient,
 } from "../lib/clientStore";
 import { AgentPartnerConsole } from "./AgentPartnerConsole";
 import { BillingPaymentsPanel } from "./BillingPaymentsPanel";
@@ -70,6 +70,7 @@ import type {
   SessionTokenState,
   TargetProfile,
   UserAccount,
+  UserCreditSnapshot,
 } from "../types";
 
 interface DashboardProps {
@@ -77,6 +78,8 @@ interface DashboardProps {
   activeTab: DashboardTab;
   onTabChange: (tab: DashboardTab) => void;
   tokenState: SessionTokenState | null;
+  userCredits?: UserCreditSnapshot | null;
+  onUserCreditsChange?: (credits: UserCreditSnapshot | null) => void;
   pendingCredits?: {
     minutes: number;
     captures: number;
@@ -123,6 +126,8 @@ export function Dashboard({
   activeTab,
   onTabChange,
   tokenState,
+  userCredits = null,
+  onUserCreditsChange,
   pendingCredits = null,
   onPendingCreditsChange,
   profile,
@@ -137,10 +142,12 @@ export function Dashboard({
   // Overview token & session states
   const [generatingToken, setGeneratingToken] = useState(false);
   const [confirmRegenerateToken, setConfirmRegenerateToken] = useState(false);
-  const [startingSession, setStartingSession] = useState(false);
+  const [isTokenRevealed, setIsTokenRevealed] = useState(false);
   const [applyingPlan, setApplyingPlan] = useState(false);
   const [copiedToken, setCopiedToken] = useState(false);
   const [overviewNotice, setOverviewNotice] = useState<string | null>(null);
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
+  const refillTriggeredForRef = useRef<number | null>(null);
 
   // Target Profile draft state
   const [draftProfile, setDraftProfile] = useState<TargetProfile>(profile);
@@ -194,6 +201,26 @@ export function Dashboard({
     onClearPendingCheckoutPlan?.();
   };
 
+  // Keep user-level Free Trial / Pro credits hydrated on load, focus, and tab switches
+  useEffect(() => {
+    let active = true;
+    const refreshCredits = () => {
+      void fetchUserCredits(user?.email, tokenState?.token).then((credits) => {
+        if (!active) return;
+        onUserCreditsChange?.(credits);
+      });
+    };
+    refreshCredits();
+    const onFocus = () => refreshCredits();
+    window.addEventListener("focus", onFocus);
+    const intervalId = window.setInterval(refreshCredits, 15000);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [user?.email, tokenState?.token, activeTab]);
+
   // Keep Overview → Session Credits synced in real time with backend, /admin edits, and desktop app timer
   useEffect(() => {
     const tokenValue = tokenState?.token;
@@ -222,8 +249,138 @@ export function Dashboard({
     };
   }, [tokenState?.token, activeTab]);
 
+  // Resolve effective Session Credits state (Token Quota > User Credits > Initial 5-Min Free Trial)
+  const resolvedCredits = (() => {
+    const q = tokenState?.quota;
+    const uc = userCredits ? syncUserTrialCreditsClient(userCredits, clockNowMs) : null;
+    const isPro = Boolean(
+      q?.planTier === "pro" ||
+        q?.paymentStatus === "Paid" ||
+        uc?.planTier === "pro" ||
+        pendingCredits?.paymentStatus === "Paid"
+    );
+
+    if (q) {
+      const refillAt = isPro ? null : q.nextRefillAt ?? uc?.nextRefillAt ?? null;
+      const refillLeft =
+        typeof refillAt === "number" && refillAt > clockNowMs
+          ? Math.max(0, Math.ceil((refillAt - clockNowMs) / 1000))
+          : 0;
+      return {
+        isPro,
+        badgeLabel: isPro ? "PRO PLAN" : "FREE TRIAL",
+        remainingSeconds: q.remainingSeconds,
+        remainingMinutes:
+          !isPro && refillLeft > 0 && q.remainingSeconds <= 0
+            ? 0
+            : q.remainingMinutes,
+        usedQuestions: q.promptsUsed,
+        maxQuestions: q.promptLimit,
+        usedCaptures: q.capturesUsed,
+        maxCaptures: q.captureLimit,
+        nextRefillAt: refillAt,
+        nextRefillRemainingSeconds: refillLeft,
+        isDemoAdmin: q.accountType === "DEMO",
+      };
+    }
+
+    if (pendingCredits && pendingCredits.paymentStatus === "Paid") {
+      return {
+        isPro: true,
+        badgeLabel: "PRO PLAN",
+        remainingSeconds: pendingCredits.minutes * 60,
+        remainingMinutes: pendingCredits.minutes,
+        usedQuestions: 0,
+        maxQuestions: pendingCredits.captures,
+        usedCaptures: 0,
+        maxCaptures: pendingCredits.captures,
+        nextRefillAt: null as number | null,
+        nextRefillRemainingSeconds: 0,
+        isDemoAdmin: false,
+      };
+    }
+
+    if (uc) {
+      const refillAt = isPro ? null : uc.nextRefillAt ?? null;
+      const refillLeft =
+        typeof refillAt === "number" && refillAt > clockNowMs
+          ? Math.max(0, Math.ceil((refillAt - clockNowMs) / 1000))
+          : 0;
+      return {
+        isPro,
+        badgeLabel: isPro ? "PRO PLAN" : "FREE TRIAL",
+        remainingSeconds: uc.remainingSeconds,
+        remainingMinutes:
+          !isPro && refillLeft > 0 && uc.remainingSeconds <= 0
+            ? 0
+            : uc.remainingMinutes,
+        usedQuestions: uc.usedQuestions,
+        maxQuestions: uc.maxQuestions,
+        usedCaptures: uc.usedCaptures,
+        maxCaptures: uc.maxCaptures,
+        nextRefillAt: refillAt,
+        nextRefillRemainingSeconds: refillLeft,
+        isDemoAdmin: false,
+      };
+    }
+
+    return {
+      isPro: false,
+      badgeLabel: "FREE TRIAL",
+      remainingSeconds: 300,
+      remainingMinutes: 5,
+      usedQuestions: 0,
+      maxQuestions: 5,
+      usedCaptures: 0,
+      maxCaptures: 5,
+      nextRefillAt: null as number | null,
+      nextRefillRemainingSeconds: 0,
+      isDemoAdmin: false,
+    };
+  })();
+
+  // Live 1-second countdown ticker while Free Trial 15-minute cooldown is active;
+  // auto-refreshes back to 5 mins left at 00:00
+  useEffect(() => {
+    const refillAt = resolvedCredits.nextRefillAt;
+    if (resolvedCredits.isPro || typeof refillAt !== "number") {
+      refillTriggeredForRef.current = null;
+      return;
+    }
+
+    const tick = () => {
+      const now = Date.now();
+      setClockNowMs(now);
+      if (now >= refillAt && refillTriggeredForRef.current !== refillAt) {
+        refillTriggeredForRef.current = refillAt;
+        void fetchUserCredits(user?.email, tokenState?.token).then((fresh) => {
+          onUserCreditsChange?.(fresh);
+        });
+        if (tokenState?.token) {
+          void fetchTokenQuota(tokenState.token).then((res) => {
+            if (res.ok) {
+              onTokenChange({
+                ...tokenState,
+                quota: res.quota,
+              });
+            }
+          });
+        }
+      }
+    };
+
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [
+    resolvedCredits.isPro,
+    resolvedCredits.nextRefillAt,
+    user?.email,
+    tokenState?.token,
+  ]);
+
   const handleGenerateToken = async (confirmed = false) => {
-    if (tokenState?.token && !confirmed) {
+    if (isTokenRevealed && tokenState?.token && !confirmed) {
       setConfirmRegenerateToken(true);
       return;
     }
@@ -232,17 +389,21 @@ export function Dashboard({
     setOverviewNotice(null);
     try {
       const token = await generateSessionToken();
-      onTokenChange(token);
+      // Immediately upsert/sync the refreshed token to Firebase Firestore via /api/token/sync
+      const synced = await syncTokenToCloud(token, user, profile);
+      const finalToken = synced.ok && synced.token ? synced.token : token;
+      onTokenChange(finalToken);
+      setIsTokenRevealed(true);
       if (pendingCredits) {
         onPendingCreditsChange?.(null);
       }
       setOverviewNotice(
-        "48h Auth Token generated! Copy it, open Crackpilot Software, paste the token, and click Authenticate."
+        "48h Auth Token refreshed and synced! Copy it and paste it into your Crackpilot desktop app."
       );
     } catch (err) {
-      console.error("[Crackpilot Dashboard] Generate token failed:", err);
+      console.error("[Crackpilot Dashboard] Refresh token failed:", err);
       setOverviewNotice(
-        err instanceof Error ? err.message : "Could not generate token."
+        err instanceof Error ? err.message : "Could not refresh token."
       );
     } finally {
       setGeneratingToken(false);
@@ -250,35 +411,13 @@ export function Dashboard({
   };
 
   const handleCopyToken = async () => {
-    if (!tokenState?.token) return;
+    if (!isTokenRevealed || !tokenState?.token) return;
     try {
       await navigator.clipboard.writeText(tokenState.token);
       setCopiedToken(true);
       setTimeout(() => setCopiedToken(false), 1800);
     } catch {
       // Ignore
-    }
-  };
-
-  const handleStartSession = async () => {
-    setOverviewNotice(null);
-    if (!tokenState?.token) {
-      setOverviewNotice("Generate a 48h Token first before starting a session.");
-      return;
-    }
-
-    setStartingSession(true);
-    try {
-      const result = await startLiveSession();
-      onTokenChange(result.token);
-      onOpenSoftware();
-    } catch (err) {
-      console.error("[Crackpilot Dashboard] Start session failed:", err);
-      setOverviewNotice(
-        err instanceof Error ? err.message : "Failed to start session."
-      );
-    } finally {
-      setStartingSession(false);
     }
   };
 
@@ -603,41 +742,75 @@ export function Dashboard({
                   </div>
                 </div>
 
-                <div className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 flex flex-col justify-between gap-4">
+                <div
+                  data-testid="session-credits-card"
+                  className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 flex flex-col justify-between gap-4"
+                >
                   <div className="space-y-3">
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-zinc-400">Session Credits</span>
-                      <span className="rounded bg-[#1a2210] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#b4f416]">
-                        {tokenState?.quota?.paymentStatus === "Paid"
-                          ? `PAID / ${tokenState.quota.planType}`
-                          : pendingCredits
-                            ? `${pendingCredits.paymentStatus.toUpperCase()} / ${pendingCredits.planType}`
-                            : tokenState?.quota?.planType || "PRO PLAN"}
+                      <span
+                        data-testid="session-plan-badge"
+                        className="rounded border border-[#b4f416]/35 bg-[#b4f416]/15 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide text-[#b4f416]"
+                      >
+                        {resolvedCredits.badgeLabel}
                       </span>
                     </div>
+
                     <div className="flex items-baseline gap-2.5 flex-wrap">
-                      <p className="text-3xl font-extrabold text-white tabular-nums">
-                        {tokenState?.quota
-                          ? `${tokenState.quota.remainingMinutes} mins left`
-                          : pendingCredits
-                            ? `${pendingCredits.minutes} mins left`
-                            : "240 mins left"}
+                      <p
+                        data-testid="session-remaining-minutes"
+                        className="text-3xl font-extrabold text-white tabular-nums"
+                      >
+                        {!resolvedCredits.isPro &&
+                        resolvedCredits.nextRefillRemainingSeconds > 0
+                          ? "0 mins left"
+                          : `${resolvedCredits.remainingMinutes} mins left`}
                       </p>
-                      {tokenState?.quota && (
+
+                      {!resolvedCredits.isPro &&
+                      resolvedCredits.nextRefillRemainingSeconds > 0 ? (
+                        <span
+                          data-testid="trial-refill-countdown-badge"
+                          className="rounded-md border border-[#b4f416]/45 bg-[#b4f416]/15 px-2.5 py-1 font-mono text-xs font-bold text-[#b4f416] tabular-nums"
+                        >
+                          Next 5 free mins in{" "}
+                          {formatTrialCountdownMMSSClient(
+                            resolvedCredits.nextRefillRemainingSeconds
+                          )}
+                        </span>
+                      ) : (
                         <span className="rounded border border-[#b4f416]/30 bg-[#b4f416]/10 px-2 py-0.5 font-mono text-xs font-semibold text-[#b4f416] tabular-nums">
-                          {String(Math.floor(tokenState.quota.remainingSeconds / 60)).padStart(2, "0")}:
-                          {String(tokenState.quota.remainingSeconds % 60).padStart(2, "0")} exact
+                          {String(
+                            Math.floor(resolvedCredits.remainingSeconds / 60)
+                          ).padStart(2, "0")}
+                          :
+                          {String(resolvedCredits.remainingSeconds % 60).padStart(
+                            2,
+                            "0"
+                          )}{" "}
+                          exact
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-zinc-400">
-                      Screen captures &amp; written prompts:{" "}
-                      {tokenState?.quota
-                        ? `${tokenState.quota.capturesUsed} / ${tokenState.quota.captureLimit} used`
-                        : pendingCredits
-                          ? `0 / ${pendingCredits.captures} used`
-                          : "0 / 80 used"}
-                    </p>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div className="rounded-lg border border-white/[0.06] bg-[#0c0e12] px-3 py-2">
+                        <span className="text-zinc-400">Questions: </span>
+                        <strong className="font-mono font-semibold text-white tabular-nums">
+                          {resolvedCredits.usedQuestions} /{" "}
+                          {resolvedCredits.maxQuestions} used
+                        </strong>
+                      </div>
+                      <div className="rounded-lg border border-white/[0.06] bg-[#0c0e12] px-3 py-2">
+                        <span className="text-zinc-400">Screen Captures: </span>
+                        <strong className="font-mono font-semibold text-white tabular-nums">
+                          {resolvedCredits.usedCaptures} /{" "}
+                          {resolvedCredits.maxCaptures} used
+                        </strong>
+                      </div>
+                    </div>
+
                     {pendingCheckoutPlan && (
                       <div className="rounded-xl border border-[#b4f416]/35 bg-[#141c0c] p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -674,24 +847,28 @@ export function Dashboard({
                       </div>
                     )}
                   </div>
-                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-3 text-[11px]">
-                    <span className="text-zinc-500">
-                      {tokenState?.quota?.accountType === "DEMO"
-                        ? "Temporary Demo Account"
-                        : "Credits never expire"}
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-3 text-[11px]">
+                    <span className="text-zinc-400">
+                      {!resolvedCredits.isPro
+                        ? "Free trial auto-refills 5 mins every 15 mins"
+                        : resolvedCredits.isDemoAdmin
+                          ? "Temporary Demo Account"
+                          : "Credits never expire"}
                     </span>
                     <button
                       type="button"
                       onClick={() => onTabChange("billing")}
                       className="font-semibold text-[#b4f416] hover:underline cursor-pointer"
                     >
-                      Purchase Hours →
+                      {!resolvedCredits.isPro
+                        ? "Upgrade anytime →"
+                        : "Purchase Hours →"}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Crackpilot Auth Token + Start Session + Downloads Card (Strict On-Demand State A / State B) */}
+              {/* Crackpilot Auth Token + Downloads Card (Hidden by default until Refresh 48h Token click) */}
               <div
                 data-testid="auth-token-card"
                 className="rounded-2xl border border-white/[0.08] bg-[#111111] p-6 space-y-5"
@@ -707,8 +884,9 @@ export function Dashboard({
                         </span>
                       </h2>
                       <p className="text-xs text-zinc-400">
-                        Generate a secure token (valid for 48 hours) to connect
-                        your Crackpilot app, then click Start Session.
+                        Click Refresh 48h Token to generate your key (valid for
+                        48 hours), then paste it into your Crackpilot desktop
+                        app.
                       </p>
                     </div>
                   </div>
@@ -718,25 +896,17 @@ export function Dashboard({
                     disabled={generatingToken}
                     className="inline-flex items-center gap-2 rounded-full bg-[#b4f416] px-5 py-2 text-xs font-bold text-[#0a0a0a] hover:brightness-105 transition-all cursor-pointer disabled:opacity-60"
                   >
-                    {tokenState?.token ? (
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${generatingToken ? "animate-spin" : ""}`}
-                      />
-                    ) : (
-                      <Plus className="h-3.5 w-3.5" />
-                    )}
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${generatingToken ? "animate-spin" : ""}`}
+                    />
                     <span>
-                      {generatingToken
-                        ? "Generating..."
-                        : tokenState?.token
-                          ? "Regenerate 48h Token"
-                          : "Generate 48h Token"}
+                      {generatingToken ? "Refreshing..." : "Refresh 48h Token"}
                     </span>
                   </button>
                 </div>
 
-                {/* Inline confirmation prompt before replacing an active 48h token */}
-                {confirmRegenerateToken && tokenState?.token && (
+                {/* Inline confirmation prompt before replacing an already-revealed 48h token */}
+                {confirmRegenerateToken && isTokenRevealed && tokenState?.token && (
                   <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                     <p className="text-amber-200">
                       Replace your active 48h token? Any desktop app connected
@@ -748,7 +918,7 @@ export function Dashboard({
                         onClick={() => void handleGenerateToken(true)}
                         className="rounded-lg bg-[#b4f416] px-3 py-1.5 font-bold text-[#0a0a0a] hover:brightness-105 cursor-pointer"
                       >
-                        Confirm Regenerate
+                        Confirm Refresh
                       </button>
                       <button
                         type="button"
@@ -765,11 +935,11 @@ export function Dashboard({
                 <div className="rounded-xl border border-white/[0.08] bg-[#0d0f12] p-4 flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <span className="block font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                      {tokenState?.token
+                      {isTokenRevealed && tokenState?.token
                         ? "ACTIVE AUTH TOKEN"
                         : "AUTH TOKEN STATUS"}
                     </span>
-                    {tokenState?.token ? (
+                    {isTokenRevealed && tokenState?.token ? (
                       <span
                         data-testid="active-auth-token-value"
                         className="mt-1 block font-mono text-base font-bold text-[#b4f416] tracking-wide break-all"
@@ -777,98 +947,60 @@ export function Dashboard({
                         {tokenState.token}
                       </span>
                     ) : (
-                      <span
-                        data-testid="auth-token-empty-placeholder"
-                        className="mt-1 block text-xs text-zinc-400"
+                      <div
+                        data-testid="auth-token-masked-placeholder"
+                        className="mt-1 space-y-1"
                       >
-                        No active token generated yet. Click &ldquo;Generate 48h
-                        Token&rdquo; to create your 48-hour key.
-                      </span>
+                        <span className="block font-mono text-base font-bold tracking-[0.2em] text-zinc-500 select-none">
+                          ••••••••••••••••••••
+                        </span>
+                        <span className="block text-xs text-zinc-400">
+                          Click &apos;Refresh 48h Token&apos; to generate and
+                          view your active token.
+                        </span>
+                      </div>
                     )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyToken()}
-                      disabled={!tokenState?.token}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#16191f] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      {copiedToken ? (
-                        <Check className="h-3.5 w-3.5 text-[#b4f416]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>{copiedToken ? "Copied!" : "Copy Token"}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={onOpenSoftware}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/[0.05] px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/[0.1] transition-colors cursor-pointer"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5 text-[#b4f416]" />
-                      <span>Open Software</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => void handleStartSession()}
-                      disabled={startingSession || !tokenState?.token}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      <span>
-                        {startingSession ? "Starting..." : "Start Session"}
-                      </span>
-                    </button>
-                  </div>
+                  {isTokenRevealed && tokenState?.token && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyToken()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#16191f] px-3 py-2 text-xs font-medium text-zinc-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                      >
+                        {copiedToken ? (
+                          <Check className="h-3.5 w-3.5 text-[#b4f416]" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>{copiedToken ? "Copied!" : "Copy Token"}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {/* Progress metadata */}
+                {/* Clean Token Status Bar */}
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-zinc-400">
                   <span>
                     Token:{" "}
                     <strong
                       className={
-                        tokenState?.token ? "text-[#b4f416]" : "text-amber-300"
+                        isTokenRevealed && tokenState?.token
+                          ? "text-[#b4f416]"
+                          : "text-zinc-300"
                       }
                     >
-                      {tokenState?.token
-                        ? "Generated (Valid 48h)"
-                        : "Not Generated"}
+                      {isTokenRevealed && tokenState?.token
+                        ? "Active (Valid 48h)"
+                        : "Hidden"}
                     </strong>
                   </span>
                   <span>·</span>
                   <span>
                     Software Auth:{" "}
-                    <strong
-                      className={
-                        !tokenState?.token
-                          ? "text-zinc-400"
-                          : tokenState.authenticated
-                            ? "text-emerald-400"
-                            : "text-amber-300"
-                      }
-                    >
-                      {!tokenState?.token
-                        ? "Waiting for token"
-                        : tokenState.authenticated
-                          ? "Authenticated"
-                          : "Paste token in Crackpilot App"}
-                    </strong>
-                  </span>
-                  <span>·</span>
-                  <span>
-                    Live Session:{" "}
-                    <strong
-                      className={
-                        tokenState?.sessionActive
-                          ? "text-emerald-400"
-                          : "text-zinc-300"
-                      }
-                    >
-                      {tokenState?.sessionActive ? "Active" : "Standby"}
+                    <strong className="text-amber-300">
+                      Paste token in Crackpilot App
                     </strong>
                   </span>
                 </div>
@@ -1563,6 +1695,7 @@ export function Dashboard({
               tokenState={tokenState}
               pendingCheckoutPlan={pendingCheckoutPlan}
               onTokenChange={onTokenChange}
+              onUserCreditsChange={onUserCreditsChange}
               onPendingCreditsChange={onPendingCreditsChange}
               onClearPendingCheckoutPlan={onClearPendingCheckoutPlan}
               onGoOverview={() => onTabChange("overview")}

@@ -1,4 +1,5 @@
 export type SoftwareShortcutId =
+  | "answer-now"
   | "screen-capture"
   | "fast-answer"
   | "behind-mode"
@@ -21,6 +22,16 @@ export interface SoftwareShortcutItem {
 }
 
 export const SOFTWARE_SHORTCUTS: readonly SoftwareShortcutItem[] = [
+  {
+    id: "answer-now",
+    title: "Answer Now (Instant Flush)",
+    description:
+      "Immediately combines the buffered speech transcript and active interim text, triggers an instant AI answer without waiting for silence, and clears the buffer.",
+    keys: ["Alt", "A"],
+    comboLabel: "Alt+A",
+    tooltip: "Flush buffered speech & answer immediately (Alt+A)",
+    isGlobalOs: true,
+  },
   {
     id: "screen-capture",
     title: "Screen Capture",

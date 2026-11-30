@@ -22,6 +22,7 @@ import type {
 } from "../src/types.ts";
 import {
   DEEPGRAM_ENDPOINTING_MS,
+  DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   DEEPGRAM_UTTERANCE_END_MS,
   TranscriptAccumulator,
 } from "../src/lib/transcriptionPipeline.ts";
@@ -100,6 +101,10 @@ interface ClientTextQuestionMessage {
   text: string;
 }
 
+interface ClientForceAnswerMessage {
+  type: "force_answer";
+}
+
 interface ClientStopMessage {
   type: "stop";
 }
@@ -108,6 +113,7 @@ type ClientInboundMessage =
   | ClientStartMessage
   | ClientAudioMessage
   | ClientTextQuestionMessage
+  | ClientForceAnswerMessage
   | ClientStopMessage;
 
 export function attachLiveQaWebSocketServer(
@@ -187,12 +193,21 @@ export function attachLiveQaWebSocketServer(
     };
 
     let upstream: WebSocket | null = null;
+    let upstreamKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
     let triedFallbackLang = false;
     let closedByClient = false;
     const pendingBuffers: Buffer[] = [];
 
+    const clearUpstreamKeepAlive = () => {
+      if (upstreamKeepAliveTimer) {
+        clearInterval(upstreamKeepAliveTimer);
+        upstreamKeepAliveTimer = null;
+      }
+    };
+
     const connectUpstream = (lang: "en-IN" | "en") => {
       if (closedByClient) return;
+      clearUpstreamKeepAlive();
       const dgUrl = buildDeepgramLiveWsUrl(lang, true, profileCtx);
       const ws = new WebSocket(dgUrl, {
         headers: {
@@ -206,6 +221,17 @@ export function attachLiveQaWebSocketServer(
           ws.close();
           return;
         }
+        clearUpstreamKeepAlive();
+        upstreamKeepAliveTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: "KeepAlive" }));
+            } catch {
+              // Ignore transient send errors
+            }
+          }
+        }, DEEPGRAM_KEEPALIVE_INTERVAL_MS);
+
         if (clientWs.readyState === WebSocket.OPEN) {
           clientWs.send(
             JSON.stringify({ type: "DeepgramReady", model: "nova-3", language: lang })
@@ -224,6 +250,7 @@ export function attachLiveQaWebSocketServer(
       });
 
       ws.on("error", () => {
+        clearUpstreamKeepAlive();
         if (!triedFallbackLang && lang === "en-IN" && !closedByClient) {
           triedFallbackLang = true;
           connectUpstream("en");
@@ -231,6 +258,7 @@ export function attachLiveQaWebSocketServer(
       });
 
       ws.on("close", (code) => {
+        clearUpstreamKeepAlive();
         if (
           !triedFallbackLang &&
           lang === "en-IN" &&
@@ -261,6 +289,7 @@ export function attachLiveQaWebSocketServer(
 
     clientWs.on("close", () => {
       closedByClient = true;
+      clearUpstreamKeepAlive();
       if (upstream && upstream.readyState === WebSocket.OPEN) {
         try {
           upstream.send(JSON.stringify({ type: "CloseStream" }));
@@ -276,6 +305,7 @@ export function attachLiveQaWebSocketServer(
     let activeCleanup: (() => void) | null = null;
     let activeAudioSender: ((pcmBase64: string) => void) | null = null;
     let activeTextSender: ((text: string) => void) | null = null;
+    let activeForceAnswer: (() => void) | null = null;
 
     const cleanupCurrentPipeline = () => {
       if (activeCleanup) {
@@ -507,12 +537,12 @@ export function attachLiveQaWebSocketServer(
         void streamGroqAnswer(completeQuestion, Date.now());
       };
 
-      // KeepAlive ping every 8 seconds so Deepgram stays open during quiet pauses
+      // KeepAlive heartbeat every 5 seconds so Deepgram stays open during silent interview pauses
       const keepAliveTimer = setInterval(() => {
         if (dgWs.readyState === WebSocket.OPEN) {
           dgWs.send(JSON.stringify({ type: "KeepAlive" }));
         }
-      }, 8000);
+      }, DEEPGRAM_KEEPALIVE_INTERVAL_MS);
 
       dgWs.on("open", () => {
         if (closed) {
@@ -609,8 +639,15 @@ export function attachLiveQaWebSocketServer(
         void streamGroqAnswer(text, Date.now());
       };
 
+      activeForceAnswer = () => {
+        if (!closed && transcriptAcc.hasContent()) {
+          finalizeLiveQuestion();
+        }
+      };
+
       activeCleanup = () => {
         closed = true;
+        activeForceAnswer = null;
         clearSilenceTimer();
         clearInterval(keepAliveTimer);
         if (currentGroqAbort) {
@@ -895,6 +932,8 @@ export function attachLiveQaWebSocketServer(
           activeAudioSender?.(msg.data);
         } else if (msg.type === "text_question" && msg.text?.trim()) {
           activeTextSender?.(msg.text.trim());
+        } else if (msg.type === "force_answer") {
+          activeForceAnswer?.();
         } else if (msg.type === "stop") {
           cleanupCurrentPipeline();
         }

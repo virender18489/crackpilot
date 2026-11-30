@@ -1,4 +1,61 @@
 {
-  "orders": [],
-  "invoices": []
+  "orders": [
+    {
+      "orderId": "order_test_31d7f7315927",
+      "mode": "test",
+      "stepIndex": 1,
+      "planLabel": "1 Hour",
+      "durationMinutes": 60,
+      "captureQuota": 20,
+      "currency": "INR",
+      "amount": 799,
+      "baseAmount": 799,
+      "discountAmount": 0,
+      "couponCode": null,
+      "amountSubunits": 79900,
+      "token": "CP-UPGRD1-000006-FFFF",
+      "email": "pro-buyer@example.com",
+      "createdAt": "2026-11-30T13:35:51.213Z",
+      "verified": true,
+      "verifiedPaymentId": "pay_test_8c165747d8c1"
+    },
+    {
+      "orderId": "order_test_f8fdd159559c",
+      "mode": "test",
+      "stepIndex": 1,
+      "planLabel": "1 Hour",
+      "durationMinutes": 60,
+      "captureQuota": 20,
+      "currency": "INR",
+      "amount": 799,
+      "baseAmount": 799,
+      "discountAmount": 0,
+      "couponCode": null,
+      "amountSubunits": 79900,
+      "token": "CP-UPGRD1-000006-FFFF",
+      "email": "pro-buyer@example.com",
+      "createdAt": "2026-11-30T13:31:56.223Z",
+      "verified": false
+    }
+  ],
+  "invoices": [
+    {
+      "id": "inv-290e753c",
+      "orderId": "order_test_31d7f7315927",
+      "paymentId": "pay_test_8c165747d8c1",
+      "planLabel": "1 Hour",
+      "durationMinutes": 60,
+      "captureQuota": 20,
+      "currency": "INR",
+      "amount": 799,
+      "baseAmount": 799,
+      "discountAmount": 0,
+      "couponCode": null,
+      "status": "Paid",
+      "mode": "test",
+      "createdAt": "2026-11-30T13:35:51.215Z",
+      "token": "CP-UPGRD1-000006-FFFF",
+      "email": "pro-buyer@example.com"
+    }
+  ]
 }

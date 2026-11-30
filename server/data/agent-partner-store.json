@@ -1,0 +1,20 @@
+{
+  "agents": [],
+  "demoKeys": [],
+  "coupons": [],
+  "missingSaleReports": [],
+  "supportTickets": [
+    {
+      "id": "tkt-22447212",
+      "userId": "user",
+      "userEmail": "tester@crackpilot.app",
+      "userRole": "user",
+      "subject": "Broken Link Report (404): /rhr",
+      "message": "Testing 404 support form",
+      "status": "Open",
+      "createdAt": "2026-11-30T10:37:46.110Z"
+    }
+  ],
+  "userReferrals": [],
+  "friendRewardCoupons": []
+}

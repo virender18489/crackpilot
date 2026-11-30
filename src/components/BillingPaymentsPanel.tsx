@@ -37,6 +37,7 @@ import type {
   CheckoutPlanPayload,
   SessionTokenState,
   UserAccount,
+  UserCreditSnapshot,
   UserReferralSummary,
 } from "../types";
 
@@ -62,6 +63,7 @@ interface BillingPaymentsPanelProps {
   tokenState: SessionTokenState | null;
   pendingCheckoutPlan?: CheckoutPlanPayload | null;
   onTokenChange: (token: SessionTokenState) => void;
+  onUserCreditsChange?: (credits: UserCreditSnapshot | null) => void;
   onPendingCreditsChange?: (credits: {
     minutes: number;
     captures: number;
@@ -192,6 +194,7 @@ export function BillingPaymentsPanel({
   tokenState,
   pendingCheckoutPlan,
   onTokenChange,
+  onUserCreditsChange,
   onPendingCreditsChange,
   onClearPendingCheckoutPlan,
   onGoOverview,
@@ -350,6 +353,9 @@ export function BillingPaymentsPanel({
         onTokenChange(result.token);
       } else if (result.pendingCredits) {
         onPendingCreditsChange?.(result.pendingCredits);
+      }
+      if (result.credits) {
+        onUserCreditsChange?.(result.credits);
       }
       if (Array.isArray(result.invoices)) {
         setInvoices(result.invoices);

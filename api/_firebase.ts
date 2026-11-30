@@ -11,6 +11,7 @@ import type {
   AccountType,
   AdminAccountRecord,
   PaymentStatus,
+  PlanTier,
   PlanType,
 } from "../server/adminStore.ts";
 import type { TargetProfile } from "../src/types.ts";
@@ -22,10 +23,12 @@ export const HEALTH_COLLECTION = "_health";
 export interface FirestoreUserDocument {
   id: string;
   token: string;
+  tokenUpper?: string;
   userName: string;
   email: string;
   note: string;
   accountType: AccountType;
+  planTier?: PlanTier;
   planType: PlanType;
   paymentStatus: PaymentStatus;
   status: AccountStatus;
@@ -36,8 +39,10 @@ export interface FirestoreUserDocument {
   capturesUsed: number;
   remainingSeconds: number;
   totalMinutesGranted: number;
+  nextRefillAt?: number | null;
   targetProfile: TargetProfile | null;
   createdAt: string;
+  updatedAt?: string;
   expiresAt: string | null;
   lastActiveAt: string | null;
 }
@@ -69,9 +74,14 @@ function readCleanEnv(name: string): string {
   return raw;
 }
 
-function normalizeFirebasePrivateKey(rawInput: string): string {
-  let key = (rawInput || "").trim();
+export function normalizeFirebasePrivateKey(rawInput: string): string {
+  let key = (rawInput || "").replace(/^\uFEFF/, "").trim();
   if (!key) return "";
+
+  // Reject obvious placeholder values early without attempting crypto parsing
+  if (/^your_|^placeholder|REPLACE_WITH|PRIVATE_KEY_HERE/i.test(key)) {
+    return "";
+  }
 
   // Case 1: Full service-account JSON pasted into FIREBASE_PRIVATE_KEY
   if (key.startsWith("{")) {
@@ -85,69 +95,114 @@ function normalizeFirebasePrivateKey(rawInput: string): string {
     }
   }
 
-  // Strip trailing JSON comma and surrounding quotes
-  key = key.replace(/,\s*$/, "").trim();
-  if (
-    (key.startsWith('"') && key.endsWith('"')) ||
-    (key.startsWith("'") && key.endsWith("'"))
-  ) {
-    try {
-      if (key.startsWith('"')) {
-        key = JSON.parse(key) as string;
-      } else {
-        key = key.slice(1, -1);
+  // Strip trailing JSON comma, smart quotes, and surrounding quotes (possibly double-wrapped)
+  key = key
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/,\s*$/, "")
+    .trim();
+
+  for (let i = 0; i < 2; i++) {
+    if (
+      (key.startsWith('"') && key.endsWith('"')) ||
+      (key.startsWith("'") && key.endsWith("'"))
+    ) {
+      try {
+        if (key.startsWith('"')) {
+          const unquoted = JSON.parse(key);
+          if (typeof unquoted === "string") {
+            key = unquoted.trim();
+            continue;
+          }
+        }
+      } catch {
+        // Fall through to slice
       }
-    } catch {
-      key = key.slice(1, -1);
+      key = key.slice(1, -1).trim();
     }
   }
 
-  // Convert escaped newlines (both \\n and \n) and CRLF into real LF newlines
-  key = key
-    .replace(/\\\\n/g, "\n")
-    .replace(/\\n/g, "\n")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .trim();
-
-  // Case 2: Base64-encoded PEM key
-  if (!key.includes("BEGIN") && /^[A-Za-z0-9+/=\s]+$/.test(key) && key.length > 200) {
+  // Handle URL-encoded keys if pasted from an encoded source
+  if (key.includes("%0A") || key.includes("%20")) {
     try {
-      const decoded = Buffer.from(key.replace(/\s+/g, ""), "base64").toString("utf8");
-      if (decoded.includes("BEGIN") && decoded.includes("PRIVATE KEY")) {
-        key = decoded.replace(/\r\n/g, "\n").trim();
+      const decoded = decodeURIComponent(key);
+      if (decoded.includes("PRIVATE KEY")) {
+        key = decoded.trim();
       }
     } catch {
       // Keep original
     }
   }
 
-  // Case 3: PEM headers present, rebuild clean multi-line PEM block (fixes single-line space-flattened keys)
+  // Convert escaped newlines (\\\\n, \\n, \n) and CRLF into real LF newlines
+  key = key
+    .replace(/\\\\r\\\\n/g, "\n")
+    .replace(/\\\\n/g, "\n")
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+
+  // Case 2: Base64-encoded PEM key (standard or URL-safe base64)
+  if (!key.includes("BEGIN") && /^[A-Za-z0-9+/=_\-\s]+$/.test(key) && key.length > 200) {
+    const compact = key.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+    try {
+      const decoded = Buffer.from(compact, "base64").toString("utf8");
+      if (decoded.includes("BEGIN") && decoded.includes("PRIVATE KEY")) {
+        key = decoded.replace(/\r\n/g, "\n").trim();
+      } else {
+        // Raw DER base64 body without PEM headers -> wrap as PKCS#8 PEM
+        const wrappedLines = compact.match(/.{1,64}/g) || [];
+        key = `-----BEGIN PRIVATE KEY-----\n${wrappedLines.join("\n")}\n-----END PRIVATE KEY-----\n`;
+      }
+    } catch {
+      // Keep original
+    }
+  }
+
+  // Case 3: PEM headers present -> rebuild clean 64-char-wrapped PEM block
   const pemMatch = key.match(
-    /-----\s*BEGIN ([A-Z ]*PRIVATE KEY)\s*-----([\s\S]*?)-----\s*END \1\s*-----/
+    /-----\s*BEGIN ([A-Z0-9 ]*PRIVATE KEY)\s*-----([\s\S]*?)-----\s*END \1\s*-----/
   );
   if (pemMatch) {
     const label = pemMatch[1].trim();
-    const body = pemMatch[2].replace(/\s+/g, "");
+    // Strip whitespace and stray literal "\n" or quotes inside the base64 body
+    const body = pemMatch[2]
+      .replace(/\\n/g, "")
+      .replace(/[^A-Za-z0-9+/=]/g, "");
+    if (!body || body.length < 64) {
+      return "";
+    }
     const lines = body.match(/.{1,64}/g) || [];
-    return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+    key = `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
   }
 
-  return key;
+  // Pre-validate with Node crypto so firebase-admin never crashes on a malformed key
+  try {
+    const parsedKey = crypto.createPrivateKey({ key, format: "pem" });
+    return parsedKey.export({ type: "pkcs8", format: "pem" }).toString();
+  } catch {
+    return "";
+  }
 }
 
 function getFirebaseCredentials(): {
   projectId: string;
   clientEmail: string;
   privateKey: string;
+  keyError?: string;
 } | null {
   const projectId = readCleanEnv("FIREBASE_PROJECT_ID");
   const clientEmail = readCleanEnv("FIREBASE_CLIENT_EMAIL");
-  const privateKey = normalizeFirebasePrivateKey(
-    process.env.FIREBASE_PRIVATE_KEY || ""
-  );
+  const rawPrivateKey = process.env.FIREBASE_PRIVATE_KEY || "";
+  const privateKey = normalizeFirebasePrivateKey(rawPrivateKey);
 
   if (!projectId || !clientEmail || !privateKey) {
+    if (projectId && clientEmail && rawPrivateKey.trim() && !privateKey) {
+      initErrorMessage =
+        "FIREBASE_PRIVATE_KEY is present but is not a valid PEM private key. Paste the full service-account private_key (including BEGIN/END PRIVATE KEY lines) or base64-encoded PEM.";
+    }
     return null;
   }
   return { projectId, clientEmail, privateKey };
@@ -165,6 +220,9 @@ function initFirebaseAdminOnce(): Firestore | null {
 
   const creds = getFirebaseCredentials();
   if (!creds) {
+    if (initErrorMessage) {
+      console.warn("[Crackpilot Firebase] Running with local fallback store:", initErrorMessage);
+    }
     return null;
   }
 
@@ -191,7 +249,7 @@ function initFirebaseAdminOnce(): Firestore | null {
   } catch (err) {
     initErrorMessage =
       err instanceof Error ? err.message : "Failed to initialize Firebase Admin.";
-    console.error("[Crackpilot Firebase] Initialization failed:", initErrorMessage);
+    console.warn("[Crackpilot Firebase] Falling back to local store:", initErrorMessage);
     firestoreInstance = null;
     return null;
   }
@@ -245,20 +303,36 @@ function docToAdminAccount(docData: Partial<FirestoreUserDocument>, docId: strin
         ? "Suspended"
         : "Active";
 
+  const planType: PlanType =
+    docData.planType === "Free Trial" ||
+    docData.planType === "Demo" ||
+    docData.planType === "Starter" ||
+    docData.planType === "Pro Plan" ||
+    docData.planType === "Unlimited"
+      ? docData.planType
+      : "Pro Plan";
+
+  const paymentStatus: PaymentStatus =
+    docData.paymentStatus === "Paid" ? "Paid" : "Pending";
+
+  const planTier: PlanTier =
+    docData.planTier === "free_trial" || docData.planTier === "pro"
+      ? docData.planTier
+      : planType === "Free Trial"
+        ? "free_trial"
+        : paymentStatus === "Paid" || planType === "Pro Plan" || planType === "Unlimited"
+          ? "pro"
+          : "free_trial";
+
   return {
     id: docData.id || `usr-${crypto.createHash("sha256").update(token).digest("hex").slice(0, 8)}`,
     token,
     label: docData.userName || "Candidate Session",
     email: docData.email || "",
     accountType: docData.accountType === "DEMO" ? "DEMO" : "REGULAR",
-    planType:
-      docData.planType === "Demo" ||
-      docData.planType === "Starter" ||
-      docData.planType === "Pro Plan" ||
-      docData.planType === "Unlimited"
-        ? docData.planType
-        : "Pro Plan",
-    paymentStatus: docData.paymentStatus === "Paid" ? "Paid" : "Pending",
+    planTier,
+    planType,
+    paymentStatus,
     status: derivedStatus,
     remainingSeconds,
     totalMinutesGranted: Math.max(
@@ -271,6 +345,7 @@ function docToAdminAccount(docData: Partial<FirestoreUserDocument>, docId: strin
     promptLimit,
     createdAt: docData.createdAt || new Date().toISOString(),
     expiresAt: docData.expiresAt ?? null,
+    nextRefillAt: planTier === "pro" ? null : (docData.nextRefillAt ?? null),
     lastActiveAt: docData.lastActiveAt ?? null,
     notes: docData.note || "",
   };
@@ -306,11 +381,18 @@ export function buildFirestoreQuotaSnapshot(
     blockedReason = `Your prompt limit (${acc.promptsUsed}/${acc.promptLimit}) has been reached. Upgrade or ask Admin to reset usage.`;
   }
 
+  const nextRefillAt = acc.planTier === "pro" ? null : (acc.nextRefillAt ?? null);
+  const nextRefillRemainingSeconds =
+    acc.planTier === "free_trial" && typeof nextRefillAt === "number"
+      ? Math.max(0, Math.ceil((nextRefillAt - nowMs) / 1000))
+      : 0;
+
   return {
     token: acc.token,
     label: acc.label,
     email: acc.email,
     accountType: acc.accountType,
+    planTier: acc.planTier,
     planType: acc.planType,
     paymentStatus: acc.paymentStatus,
     status: effectiveStatus,
@@ -321,6 +403,8 @@ export function buildFirestoreQuotaSnapshot(
     promptsUsed: acc.promptsUsed,
     promptLimit: acc.promptLimit,
     expiresAt: acc.expiresAt,
+    nextRefillAt,
+    nextRefillRemainingSeconds,
     blockedReason,
   };
 }
@@ -392,15 +476,19 @@ export async function upsertFirestoreUser(
   const firestore = getDb();
   if (!firestore || !account.token) return false;
 
+  const cleanToken = account.token.trim().toUpperCase();
+  const nowIso = new Date().toISOString();
   try {
-    const ref = firestore.collection(USERS_COLLECTION).doc(account.token);
+    const ref = firestore.collection(USERS_COLLECTION).doc(cleanToken);
     const payload: Record<string, unknown> = {
       id: account.id,
-      token: account.token,
+      token: cleanToken,
+      tokenUpper: cleanToken,
       userName: account.label,
       email: account.email || "",
       note: account.notes || "",
       accountType: account.accountType,
+      planTier: account.planTier,
       planType: account.planType,
       paymentStatus: account.paymentStatus,
       status: account.status,
@@ -411,9 +499,11 @@ export async function upsertFirestoreUser(
       capturesUsed: account.capturesUsed,
       remainingSeconds: account.remainingSeconds,
       totalMinutesGranted: account.totalMinutesGranted,
+      nextRefillAt: account.planTier === "pro" ? null : (account.nextRefillAt ?? null),
       createdAt: account.createdAt,
+      updatedAt: nowIso,
       expiresAt: account.expiresAt,
-      lastActiveAt: account.lastActiveAt || new Date().toISOString(),
+      lastActiveAt: account.lastActiveAt || nowIso,
     };
     if (targetProfile !== undefined) {
       payload.targetProfile = targetProfile;
@@ -421,12 +511,16 @@ export async function upsertFirestoreUser(
     await ref.set(payload, { merge: true });
     return true;
   } catch (err) {
-    console.error("[Crackpilot Firebase] upsertFirestoreUser failed:", err);
+    console.warn("[Crackpilot Firebase] upsertFirestoreUser failed:", err);
     return false;
   }
 }
 
+/**
+ * Case-insensitive trimmed lookup in Firestore `users` collection.
+ */
 export async function getFirestoreUserRecord(token: string): Promise<{
+  docId: string;
   account: AdminAccountRecord;
   isActive: boolean;
   targetProfile: TargetProfile | null;
@@ -435,24 +529,217 @@ export async function getFirestoreUserRecord(token: string): Promise<{
   const clean = (token || "").trim();
   if (!firestore || !clean) return null;
 
+  const upper = clean.toUpperCase();
   try {
-    const snap = await firestore.collection(USERS_COLLECTION).doc(clean).get();
-    if (!snap.exists) return null;
-    const data = snap.data() as Partial<FirestoreUserDocument>;
-    return {
-      account: docToAdminAccount(data, snap.id),
-      isActive: data.isActive !== false,
-      targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
-    };
+    // 1. Direct lookup by exact trimmed token
+    const exactSnap = await firestore.collection(USERS_COLLECTION).doc(clean).get();
+    if (exactSnap.exists) {
+      const data = exactSnap.data() as Partial<FirestoreUserDocument>;
+      return {
+        docId: exactSnap.id,
+        account: docToAdminAccount(data, exactSnap.id),
+        isActive: data.isActive !== false,
+        targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
+      };
+    }
+
+    // 2. Uppercase canonical lookup (e.g. user pasted lowercase cp-...)
+    if (upper !== clean) {
+      const upperSnap = await firestore.collection(USERS_COLLECTION).doc(upper).get();
+      if (upperSnap.exists) {
+        const data = upperSnap.data() as Partial<FirestoreUserDocument>;
+        return {
+          docId: upperSnap.id,
+          account: docToAdminAccount(data, upperSnap.id),
+          isActive: data.isActive !== false,
+          targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
+        };
+      }
+    }
+
+    // 3. Indexed tokenUpper query fallback
+    const querySnap = await firestore
+      .collection(USERS_COLLECTION)
+      .where("tokenUpper", "==", upper)
+      .limit(1)
+      .get();
+    if (!querySnap.empty) {
+      const matched = querySnap.docs[0];
+      const data = matched.data() as Partial<FirestoreUserDocument>;
+      return {
+        docId: matched.id,
+        account: docToAdminAccount(data, matched.id),
+        isActive: data.isActive !== false,
+        targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
+      };
+    }
+
+    // 4. Legacy document ID case-insensitive scan fallback
+    const allSnap = await firestore.collection(USERS_COLLECTION).get();
+    for (const d of allSnap.docs) {
+      const data = d.data() as Partial<FirestoreUserDocument>;
+      const candidateId = d.id.trim().toUpperCase();
+      const candidateTok = String(data.token || "").trim().toUpperCase();
+      if (candidateId === upper || candidateTok === upper) {
+        return {
+          docId: d.id,
+          account: docToAdminAccount(data, d.id),
+          isActive: data.isActive !== false,
+          targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
+        };
+      }
+    }
+
+    return null;
   } catch (err) {
-    console.error("[Crackpilot Firebase] getFirestoreUserRecord failed:", err);
+    console.warn("[Crackpilot Firebase] getFirestoreUserRecord failed:", err);
     return null;
   }
 }
 
 /**
- * Verifies a CP-... token directly against Firestore `users/{token}`, rejecting
- * invalid, expired, blocked (`isActive === false`), or exhausted-limit tokens,
+ * Upserts a CP-... token into Firestore `users/{token}` for `/api/token/sync`.
+ * If the token ALREADY exists, returns live usage/status WITHOUT resetting usage.
+ */
+export async function syncFirestoreUserToken(params: {
+  token: string;
+  email?: string;
+  userName?: string;
+  plan?: string;
+  planTier?: PlanTier;
+  remainingSeconds?: number;
+  promptLimit?: number;
+  screenshotLimit?: number;
+  targetProfile?: TargetProfile | null;
+}): Promise<{
+  existed: boolean;
+  account: AdminAccountRecord;
+  quota: AccountQuotaSnapshot;
+  isActive: boolean;
+} | null> {
+  const firestore = getDb();
+  const clean = (params.token || "").trim().toUpperCase();
+  if (!firestore || !clean) return null;
+
+  const existing = await getFirestoreUserRecord(clean);
+  const nowIso = new Date().toISOString();
+
+  if (existing) {
+    // Never reset promptsUsed, capturesUsed, or remainingSeconds on existing token!
+    const patch: Record<string, unknown> = {
+      tokenUpper: existing.account.token.trim().toUpperCase(),
+      updatedAt: nowIso,
+    };
+    if (params.email && !existing.account.email) {
+      patch.email = params.email.trim().toLowerCase();
+      existing.account.email = params.email.trim().toLowerCase();
+    }
+    if (
+      params.userName &&
+      (!existing.account.label || existing.account.label === "Candidate Session")
+    ) {
+      patch.userName = params.userName.trim();
+      existing.account.label = params.userName.trim();
+    }
+    if (params.targetProfile && !existing.targetProfile) {
+      patch.targetProfile = params.targetProfile;
+    }
+    try {
+      await firestore
+        .collection(USERS_COLLECTION)
+        .doc(existing.docId)
+        .set(patch, { merge: true });
+    } catch {
+      // Non-fatal metadata refresh
+    }
+
+    return {
+      existed: true,
+      account: existing.account,
+      quota: buildFirestoreQuotaSnapshot(existing.account, existing.isActive),
+      isActive: existing.isActive,
+    };
+  }
+
+  // Brand-new token -> upsert into Firestore `users/{token}`
+  const rawPlan = String(params.plan || "").trim();
+  const normalizedPlanType: PlanType =
+    rawPlan === "Pro Plan" || rawPlan === "Unlimited" || rawPlan === "Starter" || rawPlan === "Demo" || rawPlan === "Free Trial"
+      ? rawPlan
+      : rawPlan.toLowerCase().includes("pro")
+        ? "Pro Plan"
+        : rawPlan.toLowerCase().includes("demo")
+          ? "Demo"
+          : "Free Trial";
+
+  const resolvedTier: PlanTier =
+    params.planTier === "pro" || params.planTier === "free_trial"
+      ? params.planTier
+      : normalizedPlanType === "Pro Plan" || normalizedPlanType === "Unlimited"
+        ? "pro"
+        : "free_trial";
+
+  const remainingSeconds = Math.max(
+    0,
+    Math.floor(
+      Number(
+        params.remainingSeconds ??
+          (resolvedTier === "free_trial" ? 300 : 14400)
+      )
+    )
+  );
+  const promptLimit = Math.max(
+    1,
+    Math.floor(
+      Number(params.promptLimit ?? (resolvedTier === "free_trial" ? 5 : 80))
+    )
+  );
+  const captureLimit = Math.max(
+    1,
+    Math.floor(
+      Number(
+        params.screenshotLimit ??
+          params.promptLimit ??
+          (resolvedTier === "free_trial" ? 5 : 80)
+      )
+    )
+  );
+
+  const newAccount: AdminAccountRecord = {
+    id: `usr-${crypto.randomBytes(4).toString("hex")}`,
+    token: clean,
+    label: (params.userName || "Candidate Session").trim().slice(0, 80),
+    email: (params.email || "").trim().toLowerCase().slice(0, 120),
+    accountType: normalizedPlanType === "Demo" ? "DEMO" : "REGULAR",
+    planTier: resolvedTier,
+    planType: normalizedPlanType,
+    paymentStatus: resolvedTier === "pro" ? "Paid" : "Pending",
+    status: "Active",
+    remainingSeconds,
+    totalMinutesGranted: Math.max(1, Math.ceil(remainingSeconds / 60)),
+    capturesUsed: 0,
+    captureLimit,
+    promptsUsed: 0,
+    promptLimit,
+    createdAt: nowIso,
+    expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
+    nextRefillAt: null,
+    lastActiveAt: nowIso,
+    notes: "",
+  };
+
+  await upsertFirestoreUser(newAccount, params.targetProfile ?? null);
+  return {
+    existed: false,
+    account: newAccount,
+    quota: buildFirestoreQuotaSnapshot(newAccount, true),
+    isActive: true,
+  };
+}
+
+/**
+ * Verifies a CP-... token directly against Firestore `users/{token}` (case-insensitive trimmed match),
+ * rejecting invalid, expired, blocked (`isActive === false`), or exhausted-limit tokens,
  * and returning synced `targetProfile` + exact `remainingSeconds` / `promptsUsed`.
  */
 export async function verifyFirestoreToken(token: string): Promise<
@@ -501,8 +788,8 @@ export async function verifyFirestoreToken(token: string): Promise<
   try {
     await firestore
       .collection(USERS_COLLECTION)
-      .doc(clean)
-      .set({ lastActiveAt: nowIso }, { merge: true });
+      .doc(found.docId)
+      .set({ lastActiveAt: nowIso, updatedAt: nowIso }, { merge: true });
     found.account.lastActiveAt = nowIso;
   } catch {
     // Non-fatal timestamp update
@@ -537,16 +824,19 @@ export async function checkAndIncrementFirestoreUsage(
         label: "Session",
         email: "",
         accountType: "REGULAR",
-        planType: "Starter",
+        planTier: "free_trial",
+        planType: "Free Trial",
         paymentStatus: "Pending",
         status: "Active",
-        remainingSeconds: 14400,
-        remainingMinutes: 240,
+        remainingSeconds: 300,
+        remainingMinutes: 5,
         capturesUsed: 0,
-        captureLimit: 80,
+        captureLimit: 5,
         promptsUsed: 0,
-        promptLimit: 80,
+        promptLimit: 5,
         expiresAt: null,
+        nextRefillAt: null,
+        nextRefillRemainingSeconds: 0,
         blockedReason: null,
       },
     };
@@ -804,14 +1094,26 @@ export async function createFirestoreAdminUser(params: {
           Date.now() + Math.max(1, Number(params.expiryHours ?? 48)) * 3600 * 1000
         ).toISOString();
 
+  const resolvedPlanType: PlanType =
+    params.planType || (params.accountType === "DEMO" ? "Demo" : "Pro Plan");
+  const resolvedPayment: PaymentStatus =
+    params.paymentStatus === "Paid" ? "Paid" : "Pending";
+  const resolvedTier: PlanTier =
+    resolvedPlanType === "Free Trial"
+      ? "free_trial"
+      : resolvedPayment === "Paid" || resolvedPlanType === "Pro Plan" || resolvedPlanType === "Unlimited"
+        ? "pro"
+        : "pro";
+
   const record: AdminAccountRecord = {
     id: `usr-${crypto.randomBytes(4).toString("hex")}`,
-    token,
+    token: token.toUpperCase(),
     label: params.label.trim() || "Candidate Session",
     email: (params.email || "").trim().toLowerCase(),
     accountType: params.accountType === "DEMO" ? "DEMO" : "REGULAR",
-    planType: params.planType || (params.accountType === "DEMO" ? "Demo" : "Pro Plan"),
-    paymentStatus: params.paymentStatus === "Paid" ? "Paid" : "Pending",
+    planTier: resolvedTier,
+    planType: resolvedPlanType,
+    paymentStatus: resolvedPayment,
     status: "Active",
     remainingSeconds: minutes * 60,
     totalMinutesGranted: minutes,
@@ -821,6 +1123,7 @@ export async function createFirestoreAdminUser(params: {
     promptLimit,
     createdAt: nowIso,
     expiresAt,
+    nextRefillAt: null,
     lastActiveAt: null,
     notes: (params.notes || "").trim(),
   };

@@ -422,6 +422,33 @@ export function LiveAudioQAEngine({ compact = false }: LiveAudioQAEngineProps) {
     }
   };
 
+  const handleForceAnswer = useCallback(() => {
+    const ws = wsRef.current;
+    if (
+      !isRunningRef.current ||
+      pipelineRef.current !== "deepgram-groq" ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      !liveTranscriptRef.current.trim()
+    ) {
+      return;
+    }
+    speechEndPerfRef.current = performance.now();
+    ws.send(JSON.stringify({ type: "force_answer" }));
+  }, []);
+
+  useEffect(() => {
+    if (!isRunning || pipeline !== "deepgram-groq") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        handleForceAnswer();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isRunning, pipeline, handleForceAnswer]);
+
   // Compute side-by-side average latency benchmarks for Pipeline A vs Pipeline B
   const pipelineATurns = history.filter(
     (t) => t.pipeline === "deepgram-groq" && t.ttfwMs !== null
@@ -762,16 +789,34 @@ export function LiveAudioQAEngine({ compact = false }: LiveAudioQAEngineProps) {
             <span className="font-mono text-[10px] uppercase tracking-wider text-slate-500">
               Captured Question / Scenario
             </span>
-            {activeTurn && (
-              <span className="font-mono text-[10px] text-slate-500 tabular-nums">
-                {activeTurn.pipeline === "deepgram-groq"
-                  ? "Pipeline A · Deepgram + Groq"
-                  : "Pipeline B · Gemini Live"}
-                {activeTurn.ttfwMs !== null
-                  ? ` · ⚡ ${formatSeconds(activeTurn.ttfwMs)}`
-                  : ""}
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {isRunning && pipeline === "deepgram-groq" && (
+                <button
+                  type="button"
+                  onClick={handleForceAnswer}
+                  disabled={!liveTranscript.trim()}
+                  title="Flush buffered speech & answer immediately (Alt+A)"
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-bold transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    liveTranscript.trim().length > 0
+                      ? "bg-[#b4f416] text-[#0a0a0a] shadow-[0_0_14px_rgba(180,244,22,0.45)] ring-1 ring-[#b4f416]"
+                      : "border border-[#b4f416]/30 bg-[#1a2210] text-[#d6fa72] hover:bg-[#232f14]"
+                  }`}
+                >
+                  <Zap className="h-3 w-3" />
+                  <span>Answer Now (Alt+A)</span>
+                </button>
+              )}
+              {activeTurn && (
+                <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                  {activeTurn.pipeline === "deepgram-groq"
+                    ? "Pipeline A · Deepgram + Groq"
+                    : "Pipeline B · Gemini Live"}
+                  {activeTurn.ttfwMs !== null
+                    ? ` · ⚡ ${formatSeconds(activeTurn.ttfwMs)}`
+                    : ""}
+                </span>
+              )}
+            </div>
           </div>
           <p className="text-xs sm:text-[13px] leading-relaxed text-slate-400 italic min-h-[20px]">
             {liveTranscript ||

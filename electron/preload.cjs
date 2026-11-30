@@ -55,6 +55,12 @@ try {
       ipcRenderer.on("crackpilot:window-closing", handler);
       return () => ipcRenderer.removeListener("crackpilot:window-closing", handler);
     },
+    onAnswerNow: (callback) => {
+      if (typeof callback !== "function") return () => {};
+      const handler = () => callback();
+      ipcRenderer.on("crackpilot:answer-now", handler);
+      return () => ipcRenderer.removeListener("crackpilot:answer-now", handler);
+    },
   });
   console.log("[Crackpilot Preload] window.crackpilotDesktop bridge exposed (v1.0.8).");
 } catch (err) {

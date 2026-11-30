@@ -1,3 +1,7 @@
+import {
+  DEEPGRAM_ENDPOINTING_MS,
+  DEEPGRAM_UTTERANCE_END_MS,
+} from "../src/lib/transcriptionPipeline.ts";
 import { sanitizePhoneticQuestion } from "./phoneticSanitizer.ts";
 
 export interface SttProfileContext {
@@ -605,8 +609,8 @@ export function buildDeepgramLiveWsUrl(
   params.set("smart_format", "true");
   params.set("punctuate", "true");
   params.set("interim_results", "true");
-  params.set("endpointing", "1200");
-  params.set("utterance_end_ms", "1800");
+  params.set("endpointing", String(DEEPGRAM_ENDPOINTING_MS));
+  params.set("utterance_end_ms", String(DEEPGRAM_UTTERANCE_END_MS));
   if (includeKeyterms) {
     const terms = extractDynamicTechKeyterms(profile, 75);
     for (const term of terms) {

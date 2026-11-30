@@ -77,6 +77,7 @@ import {
   type AccountStatus,
   type AccountType,
   type PaymentStatus,
+  type PlanTier,
   type PlanType,
   adjustAccountQuotas,
   buildAdminClearCookieHeader,
@@ -102,6 +103,13 @@ import {
   verifyAdminCredentials,
   verifyAdminSessionToken,
 } from "./server/adminStore.ts";
+import {
+  FREE_TRIAL_MAX_CAPTURES,
+  FREE_TRIAL_MAX_QUESTIONS,
+  FREE_TRIAL_MINUTES,
+  getOrInitUserTrialCredits,
+  upgradeUserCreditsToPro,
+} from "./server/trialCreditsStore.ts";
 import {
   authenticateAgentCredentials,
   authenticateDemoKey,
@@ -158,6 +166,7 @@ import {
   logFirestoreQa,
   pingFirestore,
   syncFirestoreRemainingSeconds,
+  syncFirestoreUserToken,
   updateFirestoreTargetProfile,
   updateFirestoreUserPayment,
   updateFirestoreUserStatus,
@@ -587,13 +596,72 @@ async function startServer() {
     const emailKey = (currentUser?.email || "").trim().toLowerCase();
     const pendingCredits = emailKey ? userPendingCredits.get(emailKey) ?? null : null;
     const acc = activeToken ? findAccountByToken(activeToken.token) : null;
+    const managedByEmail = emailKey ? findAccountByEmail(emailKey) : null;
+    const existingPaid =
+      managedByEmail && managedByEmail.paymentStatus === "Paid"
+        ? managedByEmail
+        : acc && acc.paymentStatus === "Paid"
+          ? acc
+          : null;
+    const credits = emailKey
+      ? getOrInitUserTrialCredits(emailKey, {
+          existingPaidAccount: existingPaid
+            ? {
+                remainingSeconds: existingPaid.remainingSeconds,
+                promptsUsed: existingPaid.promptsUsed,
+                promptLimit: existingPaid.promptLimit,
+                capturesUsed: existingPaid.capturesUsed,
+                captureLimit: existingPaid.captureLimit,
+              }
+            : null,
+        })
+      : null;
+
     res.json({
       user: currentUser,
       token: activeToken
         ? { ...activeToken, quota: acc ? buildQuotaSnapshot(acc) : undefined }
         : null,
+      credits,
       pendingCredits,
       profile: activeProfile,
+    });
+  });
+
+  app.get("/api/user/credits", (req, res) => {
+    const emailKey = String(req.query.email || currentUser?.email || "")
+      .trim()
+      .toLowerCase();
+    const tokenParam = String(req.query.token || activeToken?.token || "").trim();
+    const acc = tokenParam ? findAccountByToken(tokenParam) : null;
+    const managedByEmail = emailKey ? findAccountByEmail(emailKey) : null;
+    const existingPaid =
+      managedByEmail && managedByEmail.paymentStatus === "Paid"
+        ? managedByEmail
+        : acc && acc.paymentStatus === "Paid"
+          ? acc
+          : null;
+
+    const credits = emailKey
+      ? getOrInitUserTrialCredits(emailKey, {
+          existingPaidAccount: existingPaid
+            ? {
+                remainingSeconds: existingPaid.remainingSeconds,
+                promptsUsed: existingPaid.promptsUsed,
+                promptLimit: existingPaid.promptLimit,
+                capturesUsed: existingPaid.capturesUsed,
+                captureLimit: existingPaid.captureLimit,
+              }
+            : null,
+        })
+      : null;
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      credits,
+      quota: acc ? buildQuotaSnapshot(acc) : null,
+      serverNow: Date.now(),
     });
   });
 
@@ -654,6 +722,20 @@ async function startServer() {
       role: "user",
     };
 
+    // Initialize or sync recurring 5-min free trial (never downgrading existing paid users)
+    const credits = getOrInitUserTrialCredits(cleanEmail, {
+      existingPaidAccount:
+        managed && managed.paymentStatus === "Paid"
+          ? {
+              remainingSeconds: managed.remainingSeconds,
+              promptsUsed: managed.promptsUsed,
+              promptLimit: managed.promptLimit,
+              capturesUsed: managed.capturesUsed,
+              captureLimit: managed.captureLimit,
+            }
+          : null,
+    });
+
     // IMPORTANT: Never auto-generate or auto-populate an auth token on login.
     // Only return activeToken if the user explicitly generated one and it is still valid (<48h).
     if (activeToken && isTokenExpired48h(activeToken)) {
@@ -661,7 +743,7 @@ async function startServer() {
     }
     const validExistingToken =
       activeToken &&
-      (!managed || activeToken.token === managed.token)
+      (!managed || activeToken.token.toUpperCase() === managed.token.toUpperCase())
         ? {
             ...activeToken,
             quota: findAccountByToken(activeToken.token)
@@ -673,6 +755,7 @@ async function startServer() {
     res.json({
       ok: true,
       user: currentUser,
+      credits,
       token: validExistingToken,
     });
   });
@@ -686,7 +769,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Token Generation & Software Authentication Flow (strictly on-demand, integrated with AdminStore & Agent Demo Keys)
+  // Token Generation & Software Authentication Flow (strictly on-demand, integrated with Firestore, AdminStore & Trial Credits)
   app.get("/api/token/current", (_req, res) => {
     if (!activeToken || isTokenExpired48h(activeToken)) {
       activeToken = null;
@@ -702,19 +785,221 @@ async function startServer() {
     });
   });
 
-  app.post("/api/token/generate", async (_req, res) => {
+  // POST /api/token/sync — Upsert CP-... token into Firestore `users/{token}` without resetting usage
+  app.post("/api/token/sync", async (req, res) => {
+    const body = (req.body || {}) as {
+      token?: string;
+      email?: string;
+      userName?: string;
+      name?: string;
+      plan?: string;
+      planTier?: PlanTier;
+      remainingSeconds?: number;
+      promptLimit?: number;
+      screenshotLimit?: number;
+      captureLimit?: number;
+      targetProfile?: StoredProfile | null;
+    };
+
+    const cleanToken = (body.token || "").trim().toUpperCase();
+    if (!cleanToken) {
+      res.status(400).json({ ok: false, error: "Missing token." });
+      return;
+    }
+
+    const email = (body.email || currentUser?.email || "").trim().toLowerCase();
+    const userName = (
+      body.userName ||
+      body.name ||
+      currentUser?.name ||
+      "Candidate Session"
+    ).trim();
+    const screenshotLimit =
+      typeof body.screenshotLimit === "number"
+        ? body.screenshotLimit
+        : typeof body.captureLimit === "number"
+          ? body.captureLimit
+          : undefined;
+
+    if (isFirebaseConfigured()) {
+      const synced = await syncFirestoreUserToken({
+        token: cleanToken,
+        email,
+        userName,
+        plan: body.plan,
+        planTier: body.planTier,
+        remainingSeconds: body.remainingSeconds,
+        promptLimit: body.promptLimit,
+        screenshotLimit,
+        targetProfile: body.targetProfile ?? activeProfile,
+      });
+      if (synced) {
+        activeToken = {
+          token: synced.account.token,
+          createdAt: synced.account.createdAt,
+          expiresAt: synced.account.expiresAt,
+          authenticated: Boolean(
+            activeToken?.token.toUpperCase() === synced.account.token.toUpperCase() &&
+              activeToken.authenticated
+          ),
+          sessionActive: Boolean(
+            activeToken?.token.toUpperCase() === synced.account.token.toUpperCase() &&
+              activeToken.sessionActive
+          ),
+        };
+        res.json({
+          ok: true,
+          existed: synced.existed,
+          source: "firebase",
+          token: { ...activeToken, quota: synced.quota },
+          remainingSeconds: synced.quota.remainingSeconds,
+          promptsUsed: synced.quota.promptsUsed,
+          promptLimit: synced.quota.promptLimit,
+          capturesUsed: synced.quota.capturesUsed,
+          captureLimit: synced.quota.captureLimit,
+          isActive: synced.isActive,
+          quota: synced.quota,
+        });
+        return;
+      }
+    }
+
+    // Local fallback (never resets existing usage if token already exists)
+    const existing = findAccountByToken(cleanToken);
+    if (existing) {
+      const quota = buildQuotaSnapshot(existing);
+      activeToken = {
+        token: existing.token,
+        createdAt: existing.createdAt,
+        expiresAt: existing.expiresAt,
+        authenticated: Boolean(
+          activeToken?.token.toUpperCase() === existing.token.toUpperCase() &&
+            activeToken.authenticated
+        ),
+        sessionActive: Boolean(
+          activeToken?.token.toUpperCase() === existing.token.toUpperCase() &&
+            activeToken.sessionActive
+        ),
+      };
+      res.json({
+        ok: true,
+        existed: true,
+        source: "local",
+        token: { ...activeToken, quota },
+        remainingSeconds: quota.remainingSeconds,
+        promptsUsed: quota.promptsUsed,
+        promptLimit: quota.promptLimit,
+        capturesUsed: quota.capturesUsed,
+        captureLimit: quota.captureLimit,
+        isActive: existing.status === "Active",
+        quota,
+      });
+      return;
+    }
+
+    const userCredits = email ? getOrInitUserTrialCredits(email) : null;
+    const planLabel = String(body.plan || "").trim();
+    const resolvedTier: PlanTier =
+      body.planTier ||
+      userCredits?.planTier ||
+      (planLabel.toLowerCase().includes("pro") ? "pro" : "free_trial");
+
+    const created = registerRegularToken({
+      token: cleanToken,
+      label: userName,
+      email,
+      planTier: resolvedTier,
+      planType: resolvedTier === "pro" ? "Pro Plan" : "Free Trial",
+      paymentStatus: resolvedTier === "pro" ? "Paid" : "Pending",
+      remainingSeconds:
+        typeof body.remainingSeconds === "number"
+          ? body.remainingSeconds
+          : userCredits?.remainingSeconds ?? (resolvedTier === "free_trial" ? 300 : 14400),
+      promptLimit:
+        typeof body.promptLimit === "number"
+          ? body.promptLimit
+          : userCredits?.maxQuestions ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 80),
+      promptsUsed: userCredits?.usedQuestions ?? 0,
+      captureLimit:
+        typeof screenshotLimit === "number"
+          ? screenshotLimit
+          : userCredits?.maxCaptures ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 80),
+      capturesUsed: userCredits?.usedCaptures ?? 0,
+      nextRefillAt: userCredits?.nextRefillAt ?? null,
+    });
+    const quota = buildQuotaSnapshot(created);
+    activeToken = {
+      token: created.token,
+      createdAt: created.createdAt,
+      expiresAt: created.expiresAt,
+      authenticated: false,
+      sessionActive: false,
+    };
+    res.json({
+      ok: true,
+      existed: false,
+      source: "local",
+      token: { ...activeToken, quota },
+      remainingSeconds: quota.remainingSeconds,
+      promptsUsed: quota.promptsUsed,
+      promptLimit: quota.promptLimit,
+      capturesUsed: quota.capturesUsed,
+      captureLimit: quota.captureLimit,
+      isActive: created.status === "Active",
+      quota,
+    });
+  });
+
+  app.post("/api/token/generate", async (req, res) => {
+    const reqBody = (req.body || {}) as {
+      name?: string;
+      email?: string;
+    };
     const raw = `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
-    const emailKey = (currentUser?.email || "").trim().toLowerCase();
+    const emailKey = (reqBody.email || currentUser?.email || "").trim().toLowerCase();
+    const label = (reqBody.name || currentUser?.name || "Candidate Session").trim();
     const pending = emailKey ? userPendingCredits.get(emailKey) : undefined;
+    const userCredits = emailKey ? getOrInitUserTrialCredits(emailKey) : null;
+    const isPro = Boolean(pending?.paymentStatus === "Paid" || userCredits?.planTier === "pro");
+
     const acc = registerRegularToken({
       token: raw,
-      label: currentUser?.name || "Candidate Session",
-      email: currentUser?.email || "",
-      minutes: pending ? pending.minutes : 240,
-      captureLimit: pending ? pending.captures : 80,
-      promptLimit: pending ? pending.captures : 80,
-      planType: pending ? pending.planType : "Starter",
-      paymentStatus: pending ? pending.paymentStatus : "Pending",
+      label,
+      email: emailKey,
+      planTier: isPro ? "pro" : "free_trial",
+      planType: pending
+        ? pending.planType
+        : isPro
+          ? "Pro Plan"
+          : "Free Trial",
+      paymentStatus: pending
+        ? pending.paymentStatus
+        : isPro
+          ? "Paid"
+          : "Pending",
+      remainingSeconds: pending
+        ? pending.minutes * 60
+        : userCredits
+          ? userCredits.remainingSeconds
+          : FREE_TRIAL_MINUTES * 60,
+      minutes: pending
+        ? pending.minutes
+        : userCredits
+          ? userCredits.remainingMinutes
+          : FREE_TRIAL_MINUTES,
+      captureLimit: pending
+        ? pending.captures
+        : userCredits
+          ? userCredits.maxCaptures
+          : FREE_TRIAL_MAX_CAPTURES,
+      capturesUsed: pending ? 0 : userCredits?.usedCaptures ?? 0,
+      promptLimit: pending
+        ? pending.captures
+        : userCredits
+          ? userCredits.maxQuestions
+          : FREE_TRIAL_MAX_QUESTIONS,
+      promptsUsed: pending ? 0 : userCredits?.usedQuestions ?? 0,
+      nextRefillAt: isPro ? null : (userCredits?.nextRefillAt ?? null),
     });
     if (pending && emailKey) {
       userPendingCredits.delete(emailKey);
@@ -732,7 +1017,7 @@ async function startServer() {
     };
     const tokenPayload = { ...activeToken, quota };
     broadcastEvent({ type: "token_generated", token: tokenPayload });
-    res.json({ ok: true, token: tokenPayload });
+    res.json({ ok: true, token: tokenPayload, quota });
   });
 
   app.post("/api/token/verify", async (req, res) => {
@@ -815,7 +1100,9 @@ async function startServer() {
     }
 
     const managedAccount = findAccountByToken(submitted);
-    const matchesActive = Boolean(activeToken && submitted === activeToken.token);
+    const matchesActive = Boolean(
+      activeToken && submitted.toUpperCase() === activeToken.token.toUpperCase()
+    );
 
     if (!managedAccount && !matchesActive) {
       res.status(401).json({
@@ -827,14 +1114,21 @@ async function startServer() {
     const account =
       managedAccount ||
       registerRegularToken({
-        token: submitted,
+        token: submitted.toUpperCase(),
         label: currentUser?.name || "Candidate Session",
         email: currentUser?.email || "",
       });
 
     const quota = buildQuotaSnapshot(account);
     if (quota.blockedReason) {
-      res.status(403).json({ error: quota.blockedReason, quota });
+      res.status(403).json({
+        error: quota.blockedReason,
+        quota,
+        isActive: account.status === "Active",
+        remainingSeconds: quota.remainingSeconds,
+        promptsUsed: quota.promptsUsed,
+        promptLimit: quota.promptLimit,
+      });
       return;
     }
 
@@ -848,7 +1142,16 @@ async function startServer() {
     };
     const tokenPayload = { ...activeToken, quota };
     broadcastEvent({ type: "token_authenticated", token: tokenPayload });
-    res.json({ ok: true, token: tokenPayload, profile: activeProfile, quota });
+    res.json({
+      ok: true,
+      token: tokenPayload,
+      profile: activeProfile,
+      quota,
+      isActive: true,
+      remainingSeconds: quota.remainingSeconds,
+      promptsUsed: quota.promptsUsed,
+      promptLimit: quota.promptLimit,
+    });
   });
 
   // Live Quota Sync for Desktop Overlay (on Reconnect + periodic background sync)
@@ -2578,8 +2881,15 @@ async function startServer() {
       });
 
       // 3. Automatic Credit Sync:
-      //    If the user already generated a token, credit it directly.
+      //    Upgrade user's persistent credit tier to PRO PLAN immediately (clearing any free_trial 15-min cap).
+      //    If the user already generated a token, credit it directly (and upsert Firestore).
       //    If they have NOT generated a token yet, store credits on their account WITHOUT auto-generating a CP-... token!
+      const upgradedCredits = upgradeUserCreditsToPro({
+        email: buyerEmail,
+        addMinutes: order.durationMinutes,
+        addCaptures: order.captureQuota,
+      });
+
       const existingTokenValue = (body.token || order.token || activeToken?.token || "").trim();
       let tokenPayload: (StoredToken & { quota?: ReturnType<typeof buildQuotaSnapshot> }) | undefined;
       let quota: ReturnType<typeof buildQuotaSnapshot> | undefined;
@@ -2592,16 +2902,21 @@ async function startServer() {
           label: currentUser?.name || "Candidate Session",
           email: buyerEmail,
         });
+        if (isFirebaseConfigured()) {
+          void upsertFirestoreUser(creditedAccount, activeProfile);
+        }
         quota = buildQuotaSnapshot(creditedAccount);
         activeToken = {
           token: creditedAccount.token,
           createdAt: creditedAccount.createdAt,
           expiresAt: creditedAccount.expiresAt,
           authenticated: Boolean(
-            activeToken?.token === creditedAccount.token && activeToken.authenticated
+            activeToken?.token.toUpperCase() === creditedAccount.token.toUpperCase() &&
+              activeToken.authenticated
           ),
           sessionActive: Boolean(
-            activeToken?.token === creditedAccount.token && activeToken.sessionActive
+            activeToken?.token.toUpperCase() === creditedAccount.token.toUpperCase() &&
+              activeToken.sessionActive
           ),
         };
         tokenPayload = { ...activeToken, quota };
@@ -2615,7 +2930,7 @@ async function startServer() {
         userPendingCredits.set(buyerEmail, {
           minutes: (prev?.minutes ?? 0) + order.durationMinutes,
           captures: (prev?.captures ?? 0) + order.captureQuota,
-          planType: order.durationMinutes <= 30 ? "Starter" : "Pro Plan",
+          planType: "Pro Plan",
           paymentStatus: "Paid",
         });
       }
@@ -2625,6 +2940,7 @@ async function startServer() {
         verified: true,
         token: tokenPayload,
         quota,
+        credits: upgradedCredits,
         pendingCredits: userPendingCredits.get(buyerEmail) ?? null,
         invoice,
         invoices: listBillingInvoices(),

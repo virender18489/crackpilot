@@ -4,7 +4,15 @@ import {
   consumeAccountUsage,
   findAccountByToken,
   registerRegularToken,
+  type PlanTier,
+  type PlanType,
 } from "../server/adminStore.ts";
+import {
+  FREE_TRIAL_MAX_CAPTURES,
+  FREE_TRIAL_MAX_QUESTIONS,
+  FREE_TRIAL_MINUTES,
+  getOrInitUserTrialCredits,
+} from "../server/trialCreditsStore.ts";
 import type { TargetProfile } from "../src/types.ts";
 import {
   buildFirestoreQuotaSnapshot,
@@ -13,6 +21,7 @@ import {
   getFirestoreUserRecord,
   isFirebaseConfigured,
   syncFirestoreRemainingSeconds,
+  syncFirestoreUserToken,
   verifyFirestoreToken,
 } from "./_firebase.ts";
 
@@ -58,6 +67,174 @@ export default async function handler(
   const { url, action } = resolveAction(req);
   const method = (req.method || "GET").toUpperCase();
 
+  // POST /api/token/sync — Upsert CP-... token into Firestore `users/{token}` without resetting existing usage
+  if (action === "sync" && method === "POST") {
+    let body: {
+      token?: string;
+      email?: string;
+      userName?: string;
+      name?: string;
+      plan?: string;
+      planTier?: PlanTier;
+      remainingSeconds?: number;
+      promptLimit?: number;
+      screenshotLimit?: number;
+      captureLimit?: number;
+      targetProfile?: TargetProfile | null;
+    } = {};
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+      return;
+    }
+
+    const cleanToken = (body.token || "").trim().toUpperCase();
+    if (!cleanToken) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Missing token." }));
+      return;
+    }
+
+    const email = (body.email || "").trim().toLowerCase();
+    const userName = (body.userName || body.name || "Candidate Session").trim();
+    const screenshotLimit =
+      typeof body.screenshotLimit === "number"
+        ? body.screenshotLimit
+        : typeof body.captureLimit === "number"
+          ? body.captureLimit
+          : undefined;
+
+    if (isFirebaseConfigured()) {
+      const synced = await syncFirestoreUserToken({
+        token: cleanToken,
+        email,
+        userName,
+        plan: body.plan,
+        planTier: body.planTier,
+        remainingSeconds: body.remainingSeconds,
+        promptLimit: body.promptLimit,
+        screenshotLimit,
+        targetProfile: body.targetProfile ?? null,
+      });
+      if (synced) {
+        res.statusCode = 200;
+        res.end(
+          JSON.stringify({
+            ok: true,
+            existed: synced.existed,
+            source: "firebase",
+            token: {
+              token: synced.account.token,
+              createdAt: synced.account.createdAt,
+              expiresAt: synced.account.expiresAt,
+              authenticated: false,
+              sessionActive: false,
+              quota: synced.quota,
+            },
+            remainingSeconds: synced.quota.remainingSeconds,
+            promptsUsed: synced.quota.promptsUsed,
+            promptLimit: synced.quota.promptLimit,
+            capturesUsed: synced.quota.capturesUsed,
+            captureLimit: synced.quota.captureLimit,
+            isActive: synced.isActive,
+            quota: synced.quota,
+          })
+        );
+        return;
+      }
+    }
+
+    // Local store fallback (never resets existing usage if token already exists)
+    const existing = findAccountByToken(cleanToken);
+    if (existing) {
+      const quota = buildQuotaSnapshot(existing);
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          existed: true,
+          source: "local",
+          token: {
+            token: existing.token,
+            createdAt: existing.createdAt,
+            expiresAt: existing.expiresAt,
+            authenticated: false,
+            sessionActive: false,
+            quota,
+          },
+          remainingSeconds: quota.remainingSeconds,
+          promptsUsed: quota.promptsUsed,
+          promptLimit: quota.promptLimit,
+          capturesUsed: quota.capturesUsed,
+          captureLimit: quota.captureLimit,
+          isActive: existing.status === "Active",
+          quota,
+        })
+      );
+      return;
+    }
+
+    const userCredits = email ? getOrInitUserTrialCredits(email) : null;
+    const planLabel = String(body.plan || "").trim();
+    const resolvedTier: PlanTier =
+      body.planTier ||
+      userCredits?.planTier ||
+      (planLabel.toLowerCase().includes("pro") ? "pro" : "free_trial");
+    const resolvedPlanType: PlanType =
+      resolvedTier === "pro" ? "Pro Plan" : "Free Trial";
+
+    const created = registerRegularToken({
+      token: cleanToken,
+      label: userName,
+      email,
+      planTier: resolvedTier,
+      planType: resolvedPlanType,
+      paymentStatus: resolvedTier === "pro" ? "Paid" : "Pending",
+      remainingSeconds:
+        typeof body.remainingSeconds === "number"
+          ? body.remainingSeconds
+          : userCredits?.remainingSeconds ?? (resolvedTier === "free_trial" ? 300 : 14400),
+      promptLimit:
+        typeof body.promptLimit === "number"
+          ? body.promptLimit
+          : userCredits?.maxQuestions ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 80),
+      promptsUsed: userCredits?.usedQuestions ?? 0,
+      captureLimit:
+        typeof screenshotLimit === "number"
+          ? screenshotLimit
+          : userCredits?.maxCaptures ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 80),
+      capturesUsed: userCredits?.usedCaptures ?? 0,
+      nextRefillAt: userCredits?.nextRefillAt ?? null,
+    });
+    const quota = buildQuotaSnapshot(created);
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        existed: false,
+        source: "local",
+        token: {
+          token: created.token,
+          createdAt: created.createdAt,
+          expiresAt: created.expiresAt,
+          authenticated: false,
+          sessionActive: false,
+          quota,
+        },
+        remainingSeconds: quota.remainingSeconds,
+        promptsUsed: quota.promptsUsed,
+        promptLimit: quota.promptLimit,
+        capturesUsed: quota.capturesUsed,
+        captureLimit: quota.captureLimit,
+        isActive: created.status === "Active",
+        quota,
+      })
+    );
+    return;
+  }
+
   // POST /api/token/generate
   if (action === "generate" && method === "POST") {
     let body: {
@@ -65,6 +242,7 @@ export default async function handler(
       email?: string;
       minutes?: number;
       promptLimit?: number;
+      captureLimit?: number;
       targetProfile?: TargetProfile | null;
     } = {};
     try {
@@ -76,9 +254,26 @@ export default async function handler(
     const rawToken = generateCrackpilotTokenId();
     const label = (body.name || "Candidate Session").trim();
     const email = (body.email || "").trim().toLowerCase();
-    const minutes = Number(body.minutes) > 0 ? Number(body.minutes) : 240;
+    const userCredits = email ? getOrInitUserTrialCredits(email) : null;
+    const isPro = userCredits?.planTier === "pro";
+    const minutes =
+      Number(body.minutes) > 0
+        ? Number(body.minutes)
+        : userCredits
+          ? userCredits.remainingMinutes
+          : FREE_TRIAL_MINUTES;
     const promptLimit =
-      Number(body.promptLimit) > 0 ? Number(body.promptLimit) : 80;
+      Number(body.promptLimit) > 0
+        ? Number(body.promptLimit)
+        : userCredits
+          ? userCredits.maxQuestions
+          : FREE_TRIAL_MAX_QUESTIONS;
+    const captureLimit =
+      Number(body.captureLimit) > 0
+        ? Number(body.captureLimit)
+        : userCredits
+          ? userCredits.maxCaptures
+          : FREE_TRIAL_MAX_CAPTURES;
 
     if (isFirebaseConfigured()) {
       const acc = await createFirestoreAdminUser({
@@ -86,10 +281,10 @@ export default async function handler(
         label,
         email,
         accountType: "REGULAR",
-        planType: "Starter",
-        paymentStatus: "Pending",
-        minutes,
-        captureLimit: promptLimit,
+        planType: isPro ? "Pro Plan" : "Free Trial",
+        paymentStatus: isPro ? "Paid" : "Pending",
+        minutes: Math.max(1, minutes),
+        captureLimit,
         promptLimit,
         expiryHours: 48,
         targetProfile: body.targetProfile ?? null,
@@ -119,9 +314,16 @@ export default async function handler(
       token: rawToken,
       label,
       email,
+      planTier: isPro ? "pro" : "free_trial",
+      planType: isPro ? "Pro Plan" : "Free Trial",
+      paymentStatus: isPro ? "Paid" : "Pending",
+      remainingSeconds: userCredits ? userCredits.remainingSeconds : minutes * 60,
       minutes,
-      captureLimit: promptLimit,
+      captureLimit,
+      capturesUsed: userCredits?.usedCaptures ?? 0,
       promptLimit,
+      promptsUsed: userCredits?.usedQuestions ?? 0,
+      nextRefillAt: userCredits?.nextRefillAt ?? null,
     });
     const quota = buildQuotaSnapshot(fallbackAcc);
     res.statusCode = 200;

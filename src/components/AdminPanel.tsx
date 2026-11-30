@@ -25,7 +25,7 @@ import {
 } from "lucide-react";
 import { AdminAgentsSection } from "./AdminAgentsSection";
 import { apiUrl } from "../lib/api";
-import { probeBackendHealth } from "../lib/clientStore";
+import { probeApiAvailable, syncTokenToCloud } from "../lib/clientStore";
 import type {
   AccountStatus,
   AdminAccountRecord,
@@ -299,7 +299,7 @@ export function AdminPanel({
     let active = true;
     const init = async () => {
       setAuthLoading(true);
-      const healthy = await probeBackendHealth(true);
+      const healthy = await probeApiAvailable(true);
       if (!active) return;
 
       if (!healthy) {
@@ -484,6 +484,30 @@ export function AdminPanel({
       };
       const next = [record, ...readLocalAdminRecords()];
       writeLocalAdminRecords(next);
+      void syncTokenToCloud({
+        token: record.token,
+        createdAt: record.createdAt,
+        authenticated: false,
+        sessionActive: false,
+        quota: {
+          token: record.token,
+          label: record.label,
+          email: record.email,
+          accountType: "DEMO",
+          planTier: "free_trial",
+          planType: "Demo",
+          paymentStatus: "Pending",
+          status: "Active",
+          remainingSeconds: record.remainingSeconds,
+          remainingMinutes: mins,
+          capturesUsed: 0,
+          captureLimit: caps,
+          promptsUsed: 0,
+          promptLimit: caps,
+          expiresAt: record.expiresAt,
+          blockedReason: null,
+        },
+      });
       setGeneratedCreds({
         label: record.label,
         email: record.email,
@@ -590,6 +614,30 @@ export function AdminPanel({
       };
       const next = [record, ...readLocalAdminRecords()];
       writeLocalAdminRecords(next);
+      void syncTokenToCloud({
+        token: record.token,
+        createdAt: record.createdAt,
+        authenticated: false,
+        sessionActive: false,
+        quota: {
+          token: record.token,
+          label: record.label,
+          email: record.email,
+          accountType: record.accountType,
+          planTier: newUserPayment === "Paid" ? "pro" : "free_trial",
+          planType: record.planType,
+          paymentStatus: record.paymentStatus,
+          status: "Active",
+          remainingSeconds: record.remainingSeconds,
+          remainingMinutes: mins,
+          capturesUsed: 0,
+          captureLimit: caps,
+          promptsUsed: 0,
+          promptLimit: caps,
+          expiresAt: record.expiresAt,
+          blockedReason: null,
+        },
+      });
       setGeneratedCreds({
         label: record.label,
         email: record.email,
@@ -1100,7 +1148,7 @@ export function AdminPanel({
               </div>
               <p className="font-mono text-[11px] text-zinc-400">
                 Signed in as {adminSubject || OWNER_ADMIN_EMAIL}
-                {!backendAvailable ? " · Local Preview Sync" : ""}
+                {backendAvailable ? " · Firestore Sync" : " · Offline Fallback"}
               </p>
             </div>
           </div>

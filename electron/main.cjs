@@ -680,6 +680,19 @@ app.whenReady().then(async () => {
     logInfo("Registered global shortcut Alt+M for Behind (click-through) mode.");
   }
 
+  // Global Alt+A shortcut to immediately flush buffered live transcript ("Answer Now")
+  // without waiting for Deepgram UtteranceEnd (does not conflict with Alt+S screen capture).
+  const registeredAnswerNow = globalShortcut.register("Alt+A", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("crackpilot:answer-now");
+    }
+  });
+  if (!registeredAnswerNow) {
+    logError("Could not register global shortcut Alt+A (may be in use by another app).");
+  } else {
+    logInfo("Registered global shortcut Alt+A for instant Answer Now flush.");
+  }
+
   // === TEMPORARILY COMMENTED OUT: Alt+H global shortcut (uncomment when requested) ===
   // const registered = globalShortcut.register("Alt+H", () => {
   //   if (!mainWindow || mainWindow.isDestroyed()) {

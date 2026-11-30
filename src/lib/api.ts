@@ -27,6 +27,7 @@ export interface CrackpilotDesktopBridge {
   onBehindModeChanged?: (callback: (enabled: boolean) => void) => () => void;
   onWindowMinimized?: (callback: () => void) => () => void;
   onWindowClosing?: (callback: () => void) => () => void;
+  onAnswerNow?: (callback: () => void) => () => void;
 }
 
 declare global {

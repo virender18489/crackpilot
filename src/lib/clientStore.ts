@@ -12,6 +12,7 @@ import type {
   SessionTokenState,
   TargetProfile,
   UserAccount,
+  UserCreditSnapshot,
   UserReferralSummary,
 } from "../types";
 import {
@@ -43,6 +44,7 @@ const STORAGE_KEYS = {
   sessions: "crackpilot_session_history_v1",
   invoices: "crackpilot_billing_invoices_v1",
   deviceId: "crackpilot_device_fingerprint_v1",
+  credits: "crackpilot_user_credits_v1",
 } as const;
 
 // Strictly in-memory session tokens (never persisted in localStorage)
@@ -107,6 +109,7 @@ export interface SyncPayload {
   profile?: TargetProfile;
   knowledgeEntries?: KnowledgeEntry[];
   sessions?: InterviewSessionRecord[];
+  credits?: UserCreditSnapshot | null;
   question?: string;
 }
 
@@ -116,10 +119,111 @@ export type ApiJsonResult<T> =
 
 let cachedBackendHealth: boolean | null = null;
 let inflightHealthProbe: Promise<boolean> | null = null;
+let cachedApiAvailable: boolean | null = null;
+let inflightApiProbe: Promise<boolean> | null = null;
 
 export function resetBackendHealthCache(): void {
   cachedBackendHealth = null;
   inflightHealthProbe = null;
+  cachedApiAvailable = null;
+  inflightApiProbe = null;
+}
+
+export const FREE_TRIAL_MINUTES_CLIENT = 5;
+export const FREE_TRIAL_SECONDS_CLIENT = 5 * 60;
+export const FREE_TRIAL_MAX_QUESTIONS_CLIENT = 5;
+export const FREE_TRIAL_MAX_CAPTURES_CLIENT = 5;
+export const FREE_TRIAL_REFILL_COOLDOWN_MS_CLIENT = 15 * 60 * 1000;
+
+export function formatTrialCountdownMMSSClient(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.ceil(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function createInitialClientTrialCredits(email = ""): UserCreditSnapshot {
+  const nowIso = new Date().toISOString();
+  return {
+    email: email.trim().toLowerCase(),
+    planTier: "free_trial",
+    remainingMinutes: FREE_TRIAL_MINUTES_CLIENT,
+    remainingSeconds: FREE_TRIAL_SECONDS_CLIENT,
+    usedQuestions: 0,
+    maxQuestions: FREE_TRIAL_MAX_QUESTIONS_CLIENT,
+    usedCaptures: 0,
+    maxCaptures: FREE_TRIAL_MAX_CAPTURES_CLIENT,
+    nextRefillAt: null,
+    nextRefillRemainingSeconds: 0,
+    updatedAt: nowIso,
+  };
+}
+
+export function syncUserTrialCreditsClient(
+  credits: UserCreditSnapshot,
+  nowMs = Date.now()
+): UserCreditSnapshot {
+  if (credits.planTier === "pro") {
+    return {
+      ...credits,
+      remainingSeconds: Math.max(0, Math.round(credits.remainingSeconds)),
+      remainingMinutes: Math.max(0, Math.ceil(Math.max(0, credits.remainingSeconds) / 60)),
+      nextRefillAt: null,
+      nextRefillRemainingSeconds: 0,
+    };
+  }
+
+  let next = { ...credits };
+  if (typeof next.nextRefillAt === "number" && nowMs >= next.nextRefillAt) {
+    next = {
+      ...next,
+      planTier: "free_trial",
+      remainingMinutes: FREE_TRIAL_MINUTES_CLIENT,
+      remainingSeconds: FREE_TRIAL_SECONDS_CLIENT,
+      usedQuestions: 0,
+      maxQuestions: FREE_TRIAL_MAX_QUESTIONS_CLIENT,
+      usedCaptures: 0,
+      maxCaptures: FREE_TRIAL_MAX_CAPTURES_CLIENT,
+      nextRefillAt: null,
+      nextRefillRemainingSeconds: 0,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    return next;
+  }
+
+  const exhausted =
+    next.remainingSeconds <= 0 ||
+    next.usedQuestions >= next.maxQuestions ||
+    next.usedCaptures >= next.maxCaptures;
+
+  if (exhausted && next.nextRefillAt === null) {
+    next.nextRefillAt = nowMs + FREE_TRIAL_REFILL_COOLDOWN_MS_CLIENT;
+  }
+
+  const refillRemaining =
+    typeof next.nextRefillAt === "number" && next.nextRefillAt > nowMs
+      ? Math.max(0, Math.ceil((next.nextRefillAt - nowMs) / 1000))
+      : 0;
+
+  return {
+    ...next,
+    remainingMinutes:
+      refillRemaining > 0 && next.remainingSeconds <= 0
+        ? 0
+        : Math.max(0, Math.ceil(next.remainingSeconds / 60)),
+    nextRefillRemainingSeconds: refillRemaining,
+  };
+}
+
+export function getLocalUserCredits(): UserCreditSnapshot | null {
+  const saved = readStorage<UserCreditSnapshot>(STORAGE_KEYS.credits);
+  if (!saved) return null;
+  return syncUserTrialCreditsClient(saved);
+}
+
+export function saveLocalUserCredits(credits: UserCreditSnapshot | null): void {
+  writeStorage(STORAGE_KEYS.credits, credits);
+  broadcastLocalSync({ type: "credits_updated", credits });
 }
 
 function readStorage<T>(key: string): T | null {
@@ -352,6 +456,171 @@ export async function probeBackendHealth(force = false): Promise<boolean> {
   return inflightHealthProbe;
 }
 
+/**
+ * Probes GET /api/health to verify HTTP API routes are reachable (works on both
+ * Vercel Serverless Functions and local Express — does NOT require SSE support).
+ */
+export async function probeApiAvailable(force = false): Promise<boolean> {
+  if (!force && cachedApiAvailable !== null) {
+    return cachedApiAvailable;
+  }
+  if (!force && inflightApiProbe) {
+    return inflightApiProbe;
+  }
+
+  inflightApiProbe = tryApiJson<{ ok?: boolean }>("/api/health", {
+    cache: "no-store",
+  })
+    .then((res) => {
+      const available = Boolean(res.reachable && res.ok && res.data?.ok);
+      cachedApiAvailable = available;
+      return available;
+    })
+    .finally(() => {
+      inflightApiProbe = null;
+    });
+
+  return inflightApiProbe;
+}
+
+export async function fetchUserCredits(
+  email?: string,
+  token?: string
+): Promise<UserCreditSnapshot> {
+  const storedUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+  const resolvedEmail = (email ?? storedUser?.email ?? "").trim().toLowerCase();
+  const params = new URLSearchParams();
+  if (resolvedEmail) params.set("email", resolvedEmail);
+  if (token?.trim()) params.set("token", token.trim());
+  const qs = params.toString() ? `?${params.toString()}` : "";
+
+  const res = await tryApiJson<{
+    ok?: boolean;
+    credits?: UserCreditSnapshot;
+  }>(`/api/user/credits${qs}`, { cache: "no-store" });
+
+  if (res.reachable && res.ok && res.data.credits) {
+    const synced = syncUserTrialCreditsClient(res.data.credits);
+    writeStorage(STORAGE_KEYS.credits, synced);
+    return synced;
+  }
+
+  const local = getLocalUserCredits();
+  if (local && (!resolvedEmail || !local.email || local.email === resolvedEmail)) {
+    writeStorage(STORAGE_KEYS.credits, local);
+    return local;
+  }
+
+  const initial = createInitialClientTrialCredits(resolvedEmail);
+  writeStorage(STORAGE_KEYS.credits, initial);
+  return initial;
+}
+
+export async function syncTokenToCloud(
+  tokenState: SessionTokenState,
+  user?: UserAccount | null,
+  profile?: TargetProfile | null
+): Promise<{
+  ok: boolean;
+  token?: SessionTokenState;
+  quota?: AccountQuotaSnapshot;
+  existed?: boolean;
+  firestore?: boolean;
+  error?: string;
+}> {
+  const cleanToken = tokenState?.token?.trim();
+  if (!cleanToken) return { ok: false, error: "Missing token." };
+
+  const storedUser = user ?? readStorage<UserAccount>(STORAGE_KEYS.user);
+  const storedProfile = profile ?? readStorage<TargetProfile>(STORAGE_KEYS.profile);
+  const localCredits = getLocalUserCredits();
+
+  const planTier =
+    tokenState.quota?.planTier ||
+    (tokenState.quota?.paymentStatus === "Paid"
+      ? "pro"
+      : localCredits?.planTier || "free_trial");
+  const isPro = planTier === "pro";
+
+  const payload = {
+    token: cleanToken,
+    email: storedUser?.email || tokenState.quota?.email || "",
+    userName: storedUser?.name || tokenState.quota?.label || "Candidate Session",
+    plan: tokenState.quota?.planType || (isPro ? "Pro Plan" : "Free Trial"),
+    planTier,
+    remainingSeconds:
+      tokenState.quota?.remainingSeconds ??
+      localCredits?.remainingSeconds ??
+      FREE_TRIAL_SECONDS_CLIENT,
+    promptLimit:
+      tokenState.quota?.promptLimit ??
+      localCredits?.maxQuestions ??
+      FREE_TRIAL_MAX_QUESTIONS_CLIENT,
+    screenshotLimit:
+      tokenState.quota?.captureLimit ??
+      localCredits?.maxCaptures ??
+      FREE_TRIAL_MAX_CAPTURES_CLIENT,
+    targetProfile: storedProfile || null,
+  };
+
+  const res = await tryApiJson<{
+    ok?: boolean;
+    existed?: boolean;
+    firestore?: boolean;
+    quota?: AccountQuotaSnapshot;
+    token?: SessionTokenState;
+    error?: string;
+  }>("/api/token/sync", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.reachable || !res.ok || !res.data.ok) {
+    return {
+      ok: false,
+      error: res.reachable ? res.data.error || "Token sync failed." : "Offline",
+    };
+  }
+
+  const liveQuota = res.data.quota ?? res.data.token?.quota ?? tokenState.quota;
+  const mergedToken: SessionTokenState = {
+    ...tokenState,
+    ...(res.data.token || {}),
+    token: cleanToken,
+    ...(liveQuota ? { quota: liveQuota } : {}),
+  };
+
+  writeStorage(STORAGE_KEYS.token, mergedToken);
+  broadcastLocalSync({ type: "quota_updated", token: mergedToken });
+
+  if (liveQuota && storedUser?.email) {
+    const syncedCredits = syncUserTrialCreditsClient({
+      email: storedUser.email.trim().toLowerCase(),
+      planTier:
+        liveQuota.planTier || (liveQuota.paymentStatus === "Paid" ? "pro" : "free_trial"),
+      remainingMinutes: liveQuota.remainingMinutes,
+      remainingSeconds: liveQuota.remainingSeconds,
+      usedQuestions: liveQuota.promptsUsed,
+      maxQuestions: liveQuota.promptLimit,
+      usedCaptures: liveQuota.capturesUsed,
+      maxCaptures: liveQuota.captureLimit,
+      nextRefillAt: liveQuota.nextRefillAt ?? null,
+      nextRefillRemainingSeconds: liveQuota.nextRefillRemainingSeconds ?? 0,
+      updatedAt: new Date().toISOString(),
+    });
+    writeStorage(STORAGE_KEYS.credits, syncedCredits);
+  }
+
+  return {
+    ok: true,
+    token: mergedToken,
+    quota: liveQuota,
+    existed: res.data.existed,
+    firestore: res.data.firestore,
+  };
+}
+
 export async function hydrateWorkspaceState(
   defaultProfile: TargetProfile,
   options?: { skipAuthToken?: boolean }
@@ -359,6 +628,7 @@ export async function hydrateWorkspaceState(
   user: UserAccount | null;
   token: SessionTokenState | null;
   profile: TargetProfile;
+  credits: UserCreditSnapshot | null;
 }> {
   const skipAuthToken = Boolean(options?.skipAuthToken);
   const rawSavedLocalToken = skipAuthToken
@@ -376,6 +646,7 @@ export async function hydrateWorkspaceState(
     user?: UserAccount | null;
     token?: SessionTokenState | null;
     profile?: TargetProfile;
+    credits?: UserCreditSnapshot | null;
   }>("/api/auth/me");
 
   if (res.reachable && res.ok) {
@@ -396,21 +667,37 @@ export async function hydrateWorkspaceState(
     if (res.data.profile) {
       writeStorage(STORAGE_KEYS.profile, profile);
     }
-    return { user, token, profile };
+    const rawCredits =
+      res.data.credits ??
+      getLocalUserCredits() ??
+      (user ? createInitialClientTrialCredits(user.email) : null);
+    const credits = rawCredits ? syncUserTrialCreditsClient(rawCredits) : null;
+    if (credits) {
+      writeStorage(STORAGE_KEYS.credits, credits);
+    }
+    return { user, token, profile, credits };
   }
 
   const fallbackToken =
     !skipAuthToken && savedLocalToken
       ? { ...savedLocalToken, authenticated: false, sessionActive: false }
       : null;
+  const fallbackUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+  const fallbackCredits =
+    getLocalUserCredits() ??
+    (fallbackUser ? createInitialClientTrialCredits(fallbackUser.email) : null);
+  if (fallbackCredits) {
+    writeStorage(STORAGE_KEYS.credits, fallbackCredits);
+  }
 
   return {
-    user: readStorage<UserAccount>(STORAGE_KEYS.user),
+    user: fallbackUser,
     token: fallbackToken,
     profile: normalizeProfileRecord(
       readStorage<TargetProfile>(STORAGE_KEYS.profile),
       defaultProfile
     ),
+    credits: fallbackCredits,
   };
 }
 
@@ -428,6 +715,7 @@ export async function loginAccount(params: {
     user?: UserAccount;
     agentToken?: string;
     token?: SessionTokenState | null;
+    credits?: UserCreditSnapshot | null;
     error?: string;
   }>("/api/auth/login", {
     method: "POST",
@@ -451,6 +739,10 @@ export async function loginAccount(params: {
       setAgentBearerToken(null);
     }
     writeStorage(STORAGE_KEYS.user, res.data.user);
+    const credits = syncUserTrialCreditsClient(
+      res.data.credits ?? createInitialClientTrialCredits(res.data.user.email)
+    );
+    saveLocalUserCredits(credits);
     if (res.data.token && isSessionTokenValid48h(res.data.token)) {
       writeStorage(STORAGE_KEYS.token, res.data.token);
       broadcastLocalSync({ type: "token_generated", token: res.data.token });
@@ -466,6 +758,12 @@ export async function loginAccount(params: {
     role: "user",
   };
   writeStorage(STORAGE_KEYS.user, localUser);
+  const existingLocal = getLocalUserCredits();
+  const initialCredits =
+    existingLocal && existingLocal.email === cleanEmail.toLowerCase()
+      ? existingLocal
+      : createInitialClientTrialCredits(cleanEmail);
+  saveLocalUserCredits(initialCredits);
   console.info("[Crackpilot Auth] Created local session for:", cleanEmail);
   return localUser;
 }
@@ -478,6 +776,7 @@ export async function logoutAccount(): Promise<void> {
   });
   setAgentBearerToken(null);
   writeStorage(STORAGE_KEYS.user, null);
+  writeStorage(STORAGE_KEYS.credits, null);
 }
 
 export async function generateSessionToken(): Promise<SessionTokenState> {
@@ -746,28 +1045,35 @@ function mergeQuotaIntoStoredToken(
 
 function buildDefaultQuotaSnapshot(
   tokenValue: string,
-  remainingSeconds = 240 * 60
+  remainingSeconds = FREE_TRIAL_SECONDS_CLIENT
 ): AccountQuotaSnapshot {
   const clamped = Math.max(0, Math.round(remainingSeconds));
   const storedUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+  const storedCredits = getLocalUserCredits();
+  const isPro = storedCredits?.planTier === "pro";
   return {
     token: tokenValue,
     label: storedUser?.name || "Candidate",
     email: storedUser?.email || "",
     accountType: "REGULAR",
-    planType: "Pro Plan",
-    paymentStatus: "Paid",
-    status: clamped <= 0 ? "Expired" : "Active",
+    planTier: isPro ? "pro" : "free_trial",
+    planType: isPro ? "Pro Plan" : "Free Trial",
+    paymentStatus: isPro ? "Paid" : "Pending",
+    status: clamped <= 0 && isPro ? "Expired" : "Active",
     remainingSeconds: clamped,
     remainingMinutes: Math.ceil(clamped / 60),
-    capturesUsed: 0,
-    captureLimit: 80,
-    promptsUsed: 0,
-    promptLimit: 80,
+    capturesUsed: storedCredits?.usedCaptures ?? 0,
+    captureLimit: isPro ? storedCredits?.maxCaptures ?? 80 : FREE_TRIAL_MAX_CAPTURES_CLIENT,
+    promptsUsed: storedCredits?.usedQuestions ?? 0,
+    promptLimit: isPro ? storedCredits?.maxQuestions ?? 80 : FREE_TRIAL_MAX_QUESTIONS_CLIENT,
     expiresAt: null,
+    nextRefillAt: isPro ? null : storedCredits?.nextRefillAt ?? null,
+    nextRefillRemainingSeconds: isPro ? 0 : storedCredits?.nextRefillRemainingSeconds ?? 0,
     blockedReason:
       clamped <= 0
-        ? "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
+        ? isPro
+          ? "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
+          : "Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in 15:00 (or Upgrade in Billing & Credits for continuous hours)."
         : null,
   };
 }
@@ -780,18 +1086,38 @@ export function deductLocalRemainingSeconds(
   if (delta <= 0) return null;
   const stored = readStorage<SessionTokenState>(STORAGE_KEYS.token);
   if (!stored) return null;
-  if (stored.token && tokenValue && stored.token !== tokenValue) return null;
+  if (stored.token && tokenValue && stored.token.toUpperCase() !== tokenValue.toUpperCase()) {
+    return null;
+  }
   const baseQuota =
-    stored.quota ?? buildDefaultQuotaSnapshot(stored.token, 240 * 60);
+    stored.quota ?? buildDefaultQuotaSnapshot(stored.token, FREE_TRIAL_SECONDS_CLIENT);
   const nextRemaining = Math.max(0, baseQuota.remainingSeconds - delta);
+  const isTrial =
+    baseQuota.planTier === "free_trial" ||
+    (!baseQuota.planTier && baseQuota.paymentStatus !== "Paid");
+  const nowMs = Date.now();
+  const nextRefillAt =
+    isTrial && nextRemaining <= 0
+      ? baseQuota.nextRefillAt ?? nowMs + FREE_TRIAL_REFILL_COOLDOWN_MS_CLIENT
+      : baseQuota.nextRefillAt ?? null;
+  const nextRefillRemainingSeconds =
+    typeof nextRefillAt === "number" && nextRefillAt > nowMs
+      ? Math.max(0, Math.ceil((nextRefillAt - nowMs) / 1000))
+      : 0;
+
   const nextQuota: AccountQuotaSnapshot = {
     ...baseQuota,
+    planTier: isTrial ? "free_trial" : "pro",
     remainingSeconds: nextRemaining,
     remainingMinutes: Math.ceil(nextRemaining / 60),
-    status: nextRemaining <= 0 ? "Expired" : baseQuota.status,
+    status: nextRemaining <= 0 && !isTrial ? "Expired" : baseQuota.status,
+    nextRefillAt,
+    nextRefillRemainingSeconds,
     blockedReason:
       nextRemaining <= 0
-        ? "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
+        ? isTrial
+          ? `Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in ${formatTrialCountdownMMSSClient(nextRefillRemainingSeconds || 900)} (or Upgrade in Billing & Credits for continuous hours).`
+          : "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
         : baseQuota.blockedReason,
   };
   mergeQuotaIntoStoredToken(stored.token, nextQuota);
@@ -1363,6 +1689,7 @@ export interface VerifyRazorpayPaymentResponse {
   verified?: boolean;
   token?: SessionTokenState;
   quota?: AccountQuotaSnapshot;
+  credits?: UserCreditSnapshot;
   pendingCredits?: {
     minutes: number;
     captures: number;
@@ -1512,6 +1839,9 @@ export async function verifyRazorpayPayment(params: {
   if (res.data.token) {
     writeStorage(STORAGE_KEYS.token, res.data.token);
     broadcastLocalSync({ type: "quota_updated", token: res.data.token });
+  }
+  if (res.data.credits) {
+    saveLocalUserCredits(syncUserTrialCreditsClient(res.data.credits));
   }
   if (Array.isArray(res.data.invoices)) {
     writeStorage(STORAGE_KEYS.invoices, res.data.invoices);

@@ -4,7 +4,8 @@ export type RootView =
   | "dashboard"
   | "software"
   | "admin"
-  | "portal";
+  | "portal"
+  | "not_found";
 
 export type DashboardTab =
   | "overview"
@@ -65,11 +66,27 @@ export type UILanguage = "en" | "hi";
 
 export type AccountType = "REGULAR" | "DEMO";
 
-export type PlanType = "Demo" | "Starter" | "Pro Plan" | "Unlimited";
+export type PlanTier = "free_trial" | "pro";
+
+export type PlanType = "Free Trial" | "Demo" | "Starter" | "Pro Plan" | "Unlimited";
 
 export type PaymentStatus = "Pending" | "Paid";
 
 export type AccountStatus = "Active" | "Suspended" | "Expired";
+
+export interface UserCreditSnapshot {
+  email: string;
+  planTier: PlanTier;
+  remainingMinutes: number;
+  remainingSeconds: number;
+  usedQuestions: number;
+  maxQuestions: number;
+  usedCaptures: number;
+  maxCaptures: number;
+  nextRefillAt: number | null;
+  nextRefillRemainingSeconds?: number;
+  updatedAt: string;
+}
 
 export type DsaAssessmentType = "live_coding_interview" | "online_assessment";
 
@@ -145,6 +162,7 @@ export interface AccountQuotaSnapshot {
   label: string;
   email: string;
   accountType: AccountType;
+  planTier?: PlanTier;
   planType: PlanType;
   paymentStatus: PaymentStatus;
   status: AccountStatus;
@@ -155,6 +173,8 @@ export interface AccountQuotaSnapshot {
   promptsUsed: number;
   promptLimit: number;
   expiresAt: string | null;
+  nextRefillAt?: number | null;
+  nextRefillRemainingSeconds?: number;
   blockedReason: string | null;
   // Agent Partner 15-min demo key specific fields
   isAgentDemo?: boolean;
@@ -169,6 +189,7 @@ export interface AdminAccountRecord {
   label: string;
   email: string;
   accountType: AccountType;
+  planTier?: PlanTier;
   planType: PlanType;
   paymentStatus: PaymentStatus;
   status: AccountStatus;
@@ -180,6 +201,7 @@ export interface AdminAccountRecord {
   promptLimit: number;
   createdAt: string;
   expiresAt: string | null;
+  nextRefillAt?: number | null;
   lastActiveAt: string | null;
   notes?: string;
 }

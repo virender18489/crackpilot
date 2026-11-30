@@ -69,6 +69,7 @@ import {
   verifySessionToken,
 } from "../lib/clientStore";
 import {
+  DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   MicrophoneNoiseGate,
   SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
@@ -207,6 +208,8 @@ export function SoftwareOverlay({
     null
   );
   const [demoRefillCountdownSec, setDemoRefillCountdownSec] = useState<number>(0);
+  const [freeTrialRefillCountdownSec, setFreeTrialRefillCountdownSec] =
+    useState<number>(0);
 
   const [questionInput, setQuestionInput] = useState("");
   const [activeProblemContext, setActiveProblemContext] =
@@ -232,6 +235,7 @@ export function SoftwareOverlay({
   });
   const [micDiagError, setMicDiagError] = useState<string | null>(null);
   const [liveApiError, setLiveApiError] = useState<string | null>(null);
+  const [hasBufferedSpeech, setHasBufferedSpeech] = useState<boolean>(false);
 
   const [qaList, setQaList] = useState<QAItem[]>([
     {
@@ -301,6 +305,7 @@ export function SoftwareOverlay({
   const transcriptAccRef = useRef<TranscriptAccumulator>(
     new TranscriptAccumulator()
   );
+  const currentUtteranceBufferRef = useRef<string>("");
   const liveTranscriptRef = useRef<string>("");
   const interimTextRef = useRef<string>("");
   const liveQaCardIdRef = useRef<string | null>(null);
@@ -406,8 +411,35 @@ export function SoftwareOverlay({
         setDemoRefillCountdownSec(
           Math.max(0, Number(quota.questionRefillRemainingSeconds || 0))
         );
+        setFreeTrialRefillCountdownSec(0);
       } else {
         setDemoRefillCountdownSec(0);
+        const isFreeTrial =
+          quota.planTier === "free_trial" ||
+          (!quota.planTier && quota.paymentStatus !== "Paid");
+        if (isFreeTrial && typeof quota.nextRefillAt === "number") {
+          const left = Math.max(
+            0,
+            Math.ceil((quota.nextRefillAt - Date.now()) / 1000)
+          );
+          setFreeTrialRefillCountdownSec(left);
+          if (left > 0) {
+            isEngineRunningRef.current = false;
+            setIsEngineRunning(false);
+          }
+        } else if (
+          isFreeTrial &&
+          typeof quota.nextRefillRemainingSeconds === "number" &&
+          quota.nextRefillRemainingSeconds > 0
+        ) {
+          setFreeTrialRefillCountdownSec(
+            Math.max(0, Math.ceil(quota.nextRefillRemainingSeconds))
+          );
+          isEngineRunningRef.current = false;
+          setIsEngineRunning(false);
+        } else {
+          setFreeTrialRefillCountdownSec(0);
+        }
       }
       const curTok = tokenStateRef.current;
       if (
@@ -416,7 +448,9 @@ export function SoftwareOverlay({
           curTok.quota.remainingSeconds !== quota.remainingSeconds ||
           curTok.quota.capturesUsed !== quota.capturesUsed ||
           curTok.quota.promptsUsed !== quota.promptsUsed ||
-          curTok.quota.status !== quota.status)
+          curTok.quota.status !== quota.status ||
+          curTok.quota.nextRefillAt !== quota.nextRefillAt ||
+          curTok.quota.planTier !== quota.planTier)
       ) {
         const updatedTok = { ...curTok, quota };
         setActiveSessionToken(updatedTok);
@@ -447,23 +481,80 @@ export function SoftwareOverlay({
     return () => window.clearInterval(id);
   }, [demoRefillCountdownSec, applyQuotaSnapshot]);
 
+  // Live 1-second countdown for Free Trial 15-minute auto-refill (auto-unlocks 05:00 / 0/5 / 0/5 at 00:00)
+  useEffect(() => {
+    if (freeTrialRefillCountdownSec <= 0) return;
+    const id = window.setInterval(() => {
+      setFreeTrialRefillCountdownSec((prev) => {
+        if (prev <= 1) {
+          const tok = tokenStateRef.current?.token;
+          if (tok) {
+            void fetchTokenQuota(tok).then((res) => {
+              if (res.ok) {
+                applyQuotaSnapshot(res.quota);
+              } else {
+                const base = tokenStateRef.current?.quota;
+                if (base) {
+                  applyQuotaSnapshot({
+                    ...base,
+                    remainingSeconds: 300,
+                    remainingMinutes: 5,
+                    capturesUsed: 0,
+                    captureLimit: 5,
+                    promptsUsed: 0,
+                    promptLimit: 5,
+                    nextRefillAt: null,
+                    nextRefillRemainingSeconds: 0,
+                    blockedReason: null,
+                  });
+                }
+              }
+            });
+          } else {
+            setQuotaBlockedReason(null);
+            setTimerBaseSeconds(300);
+            setTimerSyncVersion((v) => v + 1);
+            setCapturesUsed(0);
+            setPromptsUsed(0);
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [freeTrialRefillCountdownSec, applyQuotaSnapshot]);
+
   useEffect(() => {
     if (isAuthenticated && activeSessionToken?.quota) {
-      setTimerBaseSeconds(activeSessionToken.quota.remainingSeconds);
+      const q = activeSessionToken.quota;
+      setTimerBaseSeconds(q.remainingSeconds);
       setTimerSyncVersion((v) => v + 1);
-      setPromptsUsed(activeSessionToken.quota.promptsUsed);
-      setMaxPrompts(activeSessionToken.quota.promptLimit);
-      setCapturesUsed(activeSessionToken.quota.capturesUsed);
-      setCaptureLimit(activeSessionToken.quota.captureLimit);
-      setQuotaBlockedReason(activeSessionToken.quota.blockedReason);
+      setPromptsUsed(q.promptsUsed);
+      setMaxPrompts(q.promptLimit);
+      setCapturesUsed(q.capturesUsed);
+      setCaptureLimit(q.captureLimit);
+      setQuotaBlockedReason(q.blockedReason);
       setDemoRefillCountdownSec(
-        activeSessionToken.quota.isAgentDemo
-          ? Math.max(
-              0,
-              Number(activeSessionToken.quota.questionRefillRemainingSeconds || 0)
-            )
+        q.isAgentDemo
+          ? Math.max(0, Number(q.questionRefillRemainingSeconds || 0))
           : 0
       );
+      const isFreeTrial =
+        !q.isAgentDemo &&
+        (q.planTier === "free_trial" ||
+          (!q.planTier && q.paymentStatus !== "Paid"));
+      if (isFreeTrial && typeof q.nextRefillAt === "number") {
+        setFreeTrialRefillCountdownSec(
+          Math.max(0, Math.ceil((q.nextRefillAt - Date.now()) / 1000))
+        );
+      } else if (isFreeTrial && q.nextRefillRemainingSeconds) {
+        setFreeTrialRefillCountdownSec(
+          Math.max(0, Math.ceil(q.nextRefillRemainingSeconds))
+        );
+      } else {
+        setFreeTrialRefillCountdownSec(0);
+      }
     }
   }, [isAuthenticated, activeSessionToken?.quota]);
 
@@ -840,12 +931,35 @@ export function SoftwareOverlay({
 
   // Called only when isolated SessionTimerDisplay hits 00:00
   const handleTimeExhausted = useCallback(() => {
-    setQuotaBlockedReason(
-      "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
-    );
     isEngineRunningRef.current = false;
     setIsEngineRunning(false);
-  }, []);
+    const curTok = tokenStateRef.current;
+    const isFreeTrial =
+      !curTok?.quota?.isAgentDemo &&
+      (curTok?.quota?.planTier === "free_trial" ||
+        (!curTok?.quota?.planTier && curTok?.quota?.paymentStatus !== "Paid"));
+
+    if (isFreeTrial) {
+      setFreeTrialRefillCountdownSec(15 * 60);
+      setQuotaBlockedReason(
+        "Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in 15:00 (or Upgrade in Billing & Credits for continuous hours)."
+      );
+    } else {
+      setQuotaBlockedReason(
+        "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
+      );
+    }
+
+    if (curTok?.token) {
+      const elapsedToFlush = Math.max(1, unsyncedSecondsRef.current);
+      unsyncedSecondsRef.current = 0;
+      void syncTokenElapsedSeconds(curTok.token, elapsedToFlush).then((res) => {
+        if (res.ok) {
+          applyQuotaSnapshot(res.quota);
+        }
+      });
+    }
+  }, [applyQuotaSnapshot]);
 
   // Background 20s quota sync with AdminStore (ONLY deducts elapsed seconds when Start actually ran)
   useEffect(() => {
@@ -1523,8 +1637,10 @@ export function SoftwareOverlay({
     setMonitorAudio(false);
     committedTextRef.current = [];
     transcriptAccRef.current.reset();
+    currentUtteranceBufferRef.current = "";
     interimTextRef.current = "";
     liveTranscriptRef.current = "";
+    setHasBufferedSpeech(false);
     liveQaCardIdRef.current = null;
     analyserRef.current = null;
 
@@ -1646,7 +1762,9 @@ export function SoftwareOverlay({
     }
     const merged = tempAcc.getCommittedText();
     committedTextRef.current = [...tempAcc.getCommittedSegments()];
+    currentUtteranceBufferRef.current = merged;
     liveTranscriptRef.current = merged;
+    setHasBufferedSpeech(Boolean(merged || interimTextRef.current));
     return merged;
   }, []);
 
@@ -1699,8 +1817,10 @@ export function SoftwareOverlay({
       return;
     }
 
-    // Flush & reset all transcript buffers cleanly
+    // Flush & clear `currentUtteranceBuffer` immediately BEFORE calling the LLM so
+    // duplicate answers can never fire from a trailing UtteranceEnd or double trigger.
     transcriptAccRef.current.flushAndReset();
+    currentUtteranceBufferRef.current = "";
     const targetCardId = liveQaCardIdRef.current;
     liveQaCardIdRef.current = null;
     incompleteWaitExtendedRef.current = false;
@@ -1710,6 +1830,7 @@ export function SoftwareOverlay({
     committedTextRef.current = [];
     liveTranscriptRef.current = "";
     interimTextRef.current = "";
+    setHasBufferedSpeech(false);
     speechSessionStartedAtRef.current = 0;
     speechActiveRef.current = false;
 
@@ -1849,7 +1970,9 @@ export function SoftwareOverlay({
     [commitPendingAnswerIfReady, rebuildLiveTranscript]
   );
 
-  // Instant flush trigger (Alt+X) — works anytime during a short or 4-10 minute explanation
+  // Manual instant flush trigger ("Answer Now" / Alt+A & Fast / Alt+X) — immediately
+  // combines `currentUtteranceBuffer` + any active `interimTranscript`, sends it to
+  // `/api/incoming-question` without waiting for `UtteranceEnd`, and clears both buffers.
   const handleAnswerNow = useCallback(
     (fastMode = false) => {
       if (pauseTriggerTimerRef.current !== null) {
@@ -1860,11 +1983,31 @@ export function SoftwareOverlay({
         flushPcmUtteranceRef.current({ isFinalFlush: true, fastMode });
         return;
       }
-      pendingFinalizeRef.current = { fastMode };
+      pendingFinalizeRef.current = { fastMode, forceFinalize: true };
       commitPendingAnswerIfReady();
     },
     [commitPendingAnswerIfReady]
   );
+
+  // Prominent "Answer Now (Alt+A)" button & global Alt+A hotkey handler
+  const handleInstantAnswerNow = useCallback(() => {
+    if (
+      !isConnectedRef.current ||
+      !isEngineRunningRef.current ||
+      glitchActiveRef.current
+    ) {
+      return;
+    }
+    if (
+      transcriptAccRef.current.hasContent() ||
+      currentUtteranceBufferRef.current ||
+      liveTranscriptRef.current ||
+      interimTextRef.current ||
+      speechPcmRef.current.length > 0
+    ) {
+      handleAnswerNow(false);
+    }
+  }, [handleAnswerNow]);
 
   // Real-Time Continuous Deepgram Nova-3 WebSocket PCM Streaming
   // Captures native hardware audio (44.1kHz/48kHz), cleanly downmixes + resamples to exact 16,000 Hz
@@ -1924,9 +2067,11 @@ export function SoftwareOverlay({
         preRollPcmRef.current = [];
         speechPcmRef.current = [];
         transcriptAccRef.current.reset();
+        currentUtteranceBufferRef.current = "";
         committedTextRef.current = [];
         liveTranscriptRef.current = "";
         interimTextRef.current = "";
+        setHasBufferedSpeech(false);
 
         const startWebSpeechBackup = () => {
           if (
@@ -1992,10 +2137,13 @@ export function SoftwareOverlay({
               committedTextRef.current = [
                 ...transcriptAccRef.current.getCommittedSegments(),
               ];
+              currentUtteranceBufferRef.current =
+                transcriptAccRef.current.getCurrentUtteranceBuffer();
               liveTranscriptRef.current =
-                transcriptAccRef.current.getCommittedText();
+                transcriptAccRef.current.getCurrentUtteranceBuffer();
               interimTextRef.current =
                 transcriptAccRef.current.getInterimText();
+              setHasBufferedSpeech(transcriptAccRef.current.hasContent());
 
               const display = transcriptAccRef.current.getDisplayText();
 
@@ -2158,6 +2306,8 @@ export function SoftwareOverlay({
               if (dgKeepAliveRef.current !== null) {
                 window.clearInterval(dgKeepAliveRef.current);
               }
+              // KeepAlive heartbeat every 5 seconds while audio stream is active so
+              // silent periods during an interview never drop the Deepgram WebSocket.
               dgKeepAliveRef.current = window.setInterval(() => {
                 if (dgWsRef.current && dgWsRef.current.readyState === WebSocket.OPEN) {
                   try {
@@ -2166,7 +2316,7 @@ export function SoftwareOverlay({
                     // Ignore
                   }
                 }
-              }, 8000);
+              }, DEEPGRAM_KEEPALIVE_INTERVAL_MS);
             };
 
             ws.onmessage = (event) => {
@@ -2187,23 +2337,23 @@ export function SoftwareOverlay({
                   Date.now()
                 );
 
-                // Sync mirror refs cleanly from single-source-of-truth TranscriptAccumulator
-                // Never spawn a Q card prematurely before Question & Intent Gate validation.
+                // Sync mirror refs cleanly from single-source-of-truth TranscriptAccumulator.
+                // `currentUtteranceBufferRef` accumulates all `is_final: true` chunks and
+                // is only flushed on Deepgram `UtteranceEnd` or manual Force Answer (Alt+X).
                 committedTextRef.current = [
                   ...transcriptAccRef.current.getCommittedSegments(),
                 ];
+                currentUtteranceBufferRef.current =
+                  transcriptAccRef.current.getCurrentUtteranceBuffer();
                 liveTranscriptRef.current =
-                  transcriptAccRef.current.getCommittedText();
+                  transcriptAccRef.current.getCurrentUtteranceBuffer();
                 interimTextRef.current =
                   transcriptAccRef.current.getInterimText();
+                setHasBufferedSpeech(transcriptAccRef.current.hasContent());
 
                 if (result.didUpdate && result.displayText) {
                   incompleteWaitExtendedRef.current = false;
                 }
-
-                const trailingIncompleteNow = hasTrailingIncompleteWord(
-                  result.displayText
-                );
 
                 if (result.shouldFinalizeNow) {
                   if (pauseTriggerTimerRef.current !== null) {
@@ -2212,7 +2362,7 @@ export function SoftwareOverlay({
                   }
                   pendingFinalizeRef.current = {
                     fastMode: false,
-                    forceFinalize: trailingIncompleteNow,
+                    forceFinalize: true,
                   };
                   commitPendingAnswerIfReady();
                 } else if (result.silenceTimerActionMs === -1) {
@@ -2228,7 +2378,7 @@ export function SoftwareOverlay({
                     if (transcriptAccRef.current.hasContent()) {
                       pendingFinalizeRef.current = {
                         fastMode: false,
-                        forceFinalize: trailingIncompleteNow,
+                        forceFinalize: true,
                       };
                       commitPendingAnswerIfReady();
                     }
@@ -2916,7 +3066,6 @@ export function SoftwareOverlay({
         }
 
         setCapturesUsed((c) => Math.min(captureLimit, c + 1));
-        setPromptsUsed((c) => Math.min(maxPrompts, c + 1));
 
         const cur = profileRef.current;
         const isDsa = Boolean(cur.dsaModeEnabled);
@@ -3013,7 +3162,6 @@ export function SoftwareOverlay({
           }
 
           setCapturesUsed((c) => Math.min(captureLimit, c + 1));
-          setPromptsUsed((c) => Math.min(maxPrompts, c + 1));
 
           const qaId = `vid-${Date.now()}`;
           setQaList((prev) => [
@@ -3058,7 +3206,13 @@ export function SoftwareOverlay({
       return;
     }
 
-    if (liveTranscriptRef.current || interimTextRef.current || speechPcmRef.current.length > 0) {
+    if (
+      transcriptAccRef.current.hasContent() ||
+      currentUtteranceBufferRef.current ||
+      liveTranscriptRef.current ||
+      interimTextRef.current ||
+      speechPcmRef.current.length > 0
+    ) {
       handleAnswerNow(true);
       return;
     }
@@ -3356,10 +3510,14 @@ export function SoftwareOverlay({
     const unsubBehind = bridge.onBehindModeChanged?.((enabled) => {
       setIsBehindMode(Boolean(enabled));
     });
+    const unsubAnswerNow = bridge.onAnswerNow?.(() => {
+      handleInstantAnswerNow();
+    });
     return () => {
       unsubBehind?.();
+      unsubAnswerNow?.();
     };
-  }, []);
+  }, [handleInstantAnswerNow]);
 
   const handleFontIncreaseCycle = useCallback(() => {
     setFontSizePx((prev) => (prev >= 26 ? 12 : prev + 2));
@@ -3426,13 +3584,23 @@ export function SoftwareOverlay({
       }
 
       if (!isEngineRunningRef.current) {
-        if (key === "x" || key === "s" || key === "v" || key === "r" || key === "t") {
+        if (
+          key === "a" ||
+          key === "x" ||
+          key === "s" ||
+          key === "v" ||
+          key === "r" ||
+          key === "t"
+        ) {
           e.preventDefault();
         }
         return;
       }
 
-      if (key === "t") {
+      if (key === "a" && !window.crackpilotDesktop?.isElectron) {
+        e.preventDefault();
+        handleInstantAnswerNow();
+      } else if (key === "t") {
         e.preventDefault();
         handleToggleAutoScroll();
       } else if (key === "x") {
@@ -3458,6 +3626,7 @@ export function SoftwareOverlay({
     handleDisconnect,
     handleFastTrigger,
     handleFontIncreaseCycle,
+    handleInstantAnswerNow,
     handleReconnect,
     handleToggleAutoScroll,
     handleToggleBehindMode,
@@ -4128,17 +4297,53 @@ export function SoftwareOverlay({
                 </button>
               </form>
 
-              {quotaBlockedReason && (
-                <div className="rounded-lg border border-rose-500/45 bg-rose-950/75 px-3.5 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
-                  <span>{quotaBlockedReason}</span>
-                  <button
-                    type="button"
-                    onClick={() => void handleReconnect()}
-                    className="shrink-0 rounded bg-rose-500/25 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500/40 cursor-pointer"
+              {(quotaBlockedReason || freeTrialRefillCountdownSec > 0) && (
+                freeTrialRefillCountdownSec > 0 ? (
+                  <div
+                    data-testid="free-trial-cooldown-card"
+                    className="rounded-lg border border-[#b4f416]/45 bg-[#12180c] px-3.5 py-2.5 text-xs text-zinc-100 flex flex-wrap items-center justify-between gap-2.5"
                   >
-                    Sync Quota (Alt+R)
-                  </button>
-                </div>
+                    <span className="leading-relaxed">
+                      <strong className="text-[#b4f416]">
+                        Free 5-Min Demo Complete
+                      </strong>{" "}
+                      — Next 5 free minutes unlock automatically in{" "}
+                      <span className="font-mono font-bold text-[#b4f416] tabular-nums">
+                        {String(Math.floor(freeTrialRefillCountdownSec / 60)).padStart(2, "0")}
+                        :
+                        {String(freeTrialRefillCountdownSec % 60).padStart(2, "0")}
+                      </span>{" "}
+                      (or Upgrade in Billing &amp; Credits for continuous hours).
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={onGoDashboard}
+                        className="rounded bg-[#b4f416] px-2.5 py-1 text-[11px] font-bold text-[#0a0a0a] hover:bg-[#c6f527] cursor-pointer"
+                      >
+                        Upgrade Plan
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleReconnect()}
+                        className="rounded border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/[0.12] cursor-pointer"
+                      >
+                        Sync Quota (Alt+R)
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-rose-500/45 bg-rose-950/75 px-3.5 py-2 text-xs text-rose-200 flex items-center justify-between gap-2">
+                    <span>{quotaBlockedReason}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleReconnect()}
+                      className="shrink-0 rounded bg-rose-500/25 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500/40 cursor-pointer"
+                    >
+                      Sync Quota (Alt+R)
+                    </button>
+                  </div>
+                )
               )}
 
               {/* Compact Status Line */}
@@ -4421,6 +4626,26 @@ export function SoftwareOverlay({
                 >
                   <ScrollText className="h-3.5 w-3.5" />
                   <span>Scroll: {autoScroll ? "ON" : "OFF"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleInstantAnswerNow}
+                  disabled={!isEngineRunning}
+                  title={SOFTWARE_SHORTCUT_MAP["answer-now"].tooltip}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition-all cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                    hasBufferedSpeech
+                      ? "bg-[#b4f416] text-[#0a0a0a] shadow-[0_0_16px_rgba(180,244,22,0.5)] ring-1 ring-[#b4f416]"
+                      : "border border-[#b4f416]/35 bg-[#1a2210] text-[#d6fa72] hover:bg-[#232f14]"
+                  }`}
+                >
+                  {hasBufferedSpeech && (
+                    <span className="h-2 w-2 rounded-full bg-[#0a0a0a] animate-pulse" />
+                  )}
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>
+                    Answer Now ({SOFTWARE_SHORTCUT_MAP["answer-now"].comboLabel})
+                  </span>
                 </button>
 
                 <button

@@ -4,6 +4,7 @@ import { Dashboard } from "./components/Dashboard";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { LandingPage } from "./components/LandingPage";
 import { LoginView } from "./components/LoginView";
+import { NotFoundPage } from "./components/NotFoundPage";
 import {
   ReferralPortal,
   type PortalSubView,
@@ -13,10 +14,12 @@ import { AGENT_SIDEBAR_TABS } from "./constants/agentTiers";
 import { apiUrl, isDesktopApp } from "./lib/api";
 import {
   clearOverlayAuthStorage,
+  fetchUserCredits,
   getPendingCheckoutPlan,
   hydrateWorkspaceState,
   isSessionTokenValid48h,
   logoutAccount,
+  probeApiAvailable,
   probeBackendHealth,
   savePendingCheckoutPlan,
   subscribeLocalSync,
@@ -29,6 +32,7 @@ import type {
   SessionTokenState,
   TargetProfile,
   UserAccount,
+  UserCreditSnapshot,
 } from "./types";
 
 import {
@@ -69,7 +73,10 @@ function isPortalPath(pathname: string): boolean {
     pathname === "/portal" ||
     pathname === "/portal/login" ||
     pathname === "/employee" ||
-    pathname.startsWith("/employee/") ||
+    pathname === "/employee/dashboard" ||
+    pathname === "/employee/add-user" ||
+    pathname === "/employee/wallet" ||
+    pathname === "/employee/password" ||
     pathname === "/admin/dashboard"
   );
 }
@@ -87,6 +94,13 @@ function getPortalSubViewFromLocation(): PortalSubView {
     return "employee_dashboard";
   }
   return "login";
+}
+
+function getCurrentAttemptedUrl(): string {
+  if (typeof window === "undefined") return "/";
+  const path = window.location?.pathname || "/";
+  const search = window.location?.search || "";
+  return `${path}${search}`;
 }
 
 function getViewFromLocation(): RootView {
@@ -121,7 +135,10 @@ function getViewFromLocation(): RootView {
       return "dashboard";
     if (pathname === "/login" || mode === "login") return "login";
     if (isDesktopApp()) return "software";
-    return "landing";
+    if (pathname === "" || pathname === "/" || pathname === "/index.html") {
+      return "landing";
+    }
+    return "not_found";
   } catch {
     return isDesktopApp() ? "software" : "landing";
   }
@@ -178,6 +195,7 @@ export default function App() {
   );
   const [user, setUser] = useState<UserAccount | null>(null);
   const [tokenState, setTokenState] = useState<SessionTokenState | null>(null);
+  const [userCredits, setUserCredits] = useState<UserCreditSnapshot | null>(null);
   const [pendingCredits, setPendingCredits] = useState<{
     minutes: number;
     captures: number;
@@ -188,10 +206,16 @@ export default function App() {
   const [pendingCheckoutPlan, setPendingCheckoutPlan] =
     useState<CheckoutPlanPayload | null>(() => getPendingCheckoutPlan());
 
+  const [attemptedUrl, setAttemptedUrl] = useState<string>(getCurrentAttemptedUrl);
+  const [pendingScrollSection, setPendingScrollSection] = useState<string | null>(
+    null
+  );
+
   // Keep view synced with browser Back/Forward navigation
   useEffect(() => {
     const onPopState = () => {
       const nextView = getViewFromLocation();
+      setAttemptedUrl(getCurrentAttemptedUrl());
       setView(nextView);
       setDashboardTab(getInitialDashboardTab());
       if (nextView === "portal") {
@@ -201,6 +225,20 @@ export default function App() {
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
+
+  // Scroll smoothly to requested landing section after returning from 404 or other views
+  useEffect(() => {
+    if (view !== "landing" || !pendingScrollSection) return;
+    const sectionId = pendingScrollSection;
+    setPendingScrollSection(null);
+    const frameId = window.requestAnimationFrame(() => {
+      const el = document.getElementById(sectionId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    });
+    return () => window.cancelAnimationFrame(frameId);
+  }, [view, pendingScrollSection]);
 
   // Hydrate workspace state silently on startup, NEVER auto-generating or auto-authenticating tokens
   useEffect(() => {
@@ -234,20 +272,22 @@ export default function App() {
           setTokenState(null);
         }
         if (state.profile) setProfile(sanitizeProfile(state.profile));
+        if (state.credits) setUserCredits(state.credits);
       })
       .catch((err) => {
         console.error("[Crackpilot App] Workspace hydration failed:", err);
       });
 
-    // Also hydrate pendingCredits from /api/auth/me if backend is available
+    // Also hydrate pendingCredits & userCredits from /api/auth/me if API is available
     if (!startsInSoftware) {
-      void probeBackendHealth().then((healthy) => {
-        if (!active || !healthy) return;
+      void probeApiAvailable().then((available) => {
+        if (!active || !available) return;
         void fetch(apiUrl("/api/auth/me"), { cache: "no-store" })
           .then((r) => (r.ok ? r.json() : null))
           .then(
             (
               d: {
+                credits?: UserCreditSnapshot | null;
                 pendingCredits?: {
                   minutes: number;
                   captures: number;
@@ -257,6 +297,9 @@ export default function App() {
               } | null
             ) => {
               if (!active || !d) return;
+              if (d.credits) {
+                setUserCredits(d.credits);
+              }
               if (d.pendingCredits) {
                 setPendingCredits(d.pendingCredits);
               }
@@ -271,6 +314,9 @@ export default function App() {
         setTokenState(
           msg.token && isSessionTokenValid48h(msg.token) ? msg.token : null
         );
+      }
+      if (msg.credits !== undefined) {
+        setUserCredits(msg.credits);
       }
       if (msg.profile) setProfile(sanitizeProfile(msg.profile));
     });
@@ -334,14 +380,22 @@ export default function App() {
   }, []);
 
   const navigateClean = (nextView: RootView, nextPath = "/") => {
-    if (
-      typeof window !== "undefined" &&
-      window.location.pathname !== nextPath &&
-      !isDesktopApp()
-    ) {
-      window.history.replaceState({}, "", nextPath);
+    if (typeof window !== "undefined" && !isDesktopApp()) {
+      const currentFull = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (currentFull !== nextPath) {
+        window.history.pushState({}, "", nextPath);
+      }
     }
     setView(nextView);
+  };
+
+  const navigateToLandingSection = (sectionId: string) => {
+    const targetUrl = `/#${sectionId}`;
+    if (typeof window !== "undefined" && !isDesktopApp()) {
+      window.history.pushState({}, "", targetUrl);
+    }
+    setPendingScrollSection(sectionId);
+    setView("landing");
   };
 
   const handleDashboardTabChange = (nextTab: DashboardTab) => {
@@ -376,6 +430,7 @@ export default function App() {
   const handleLogout = async () => {
     await logoutAccount();
     setUser(null);
+    setUserCredits(null);
     setPendingCredits(null);
     navigateClean("landing", "/");
   };
@@ -389,6 +444,8 @@ export default function App() {
           activeTab="agent"
           onTabChange={handleDashboardTabChange}
           tokenState={tokenState}
+          userCredits={userCredits}
+          onUserCreditsChange={setUserCredits}
           pendingCredits={pendingCredits}
           onPendingCreditsChange={setPendingCredits}
           profile={profile}
@@ -458,6 +515,9 @@ export default function App() {
         onBackHome={() => navigateClean("landing", "/")}
         onLoginSuccess={(loggedInUser) => {
           setUser(loggedInUser);
+          void fetchUserCredits(loggedInUser.email, tokenState?.token).then(
+            setUserCredits
+          );
           if (loggedInUser.role === "agent") {
             setDashboardTab("agent");
             navigateClean("dashboard", "/dashboard/agent");
@@ -487,6 +547,8 @@ export default function App() {
         activeTab={resolvedTab}
         onTabChange={handleDashboardTabChange}
         tokenState={tokenState}
+        userCredits={userCredits}
+        onUserCreditsChange={setUserCredits}
         pendingCredits={pendingCredits}
         onPendingCreditsChange={setPendingCredits}
         profile={profile}
@@ -504,10 +566,35 @@ export default function App() {
     );
   }
 
+  if (view === "not_found") {
+    return (
+      <NotFoundPage
+        attemptedUrl={attemptedUrl}
+        isLoggedIn={Boolean(user)}
+        onGoHome={() => {
+          navigateClean("landing", "/");
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        onNavigateSection={navigateToLandingSection}
+        onGoLogin={() => navigateClean("login", "/login")}
+        onGoDashboard={() => {
+          if (user?.role === "agent") {
+            setDashboardTab("agent");
+            navigateClean("dashboard", "/dashboard/agent");
+          } else {
+            setDashboardTab("overview");
+            navigateClean("dashboard", "/dashboard");
+          }
+        }}
+        onOpenPartners={() => openPortalPath("/portal/login")}
+      />
+    );
+  }
+
   return (
     <LandingPage
       isLoggedIn={Boolean(user)}
-      onGoLogin={() => setView("login")}
+      onGoLogin={() => navigateClean("login", "/login")}
       onGoDashboard={() => {
         if (user?.role === "agent") {
           setDashboardTab("agent");

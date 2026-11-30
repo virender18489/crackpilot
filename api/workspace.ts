@@ -3,7 +3,12 @@ import type { IncomingMessage, ServerResponse } from "http";
 import {
   buildQuotaSnapshot,
   creditPurchasedPlan,
+  findAccountByToken,
 } from "../server/adminStore.ts";
+import {
+  getOrInitUserTrialCredits,
+  upgradeUserCreditsToPro,
+} from "../server/trialCreditsStore.ts";
 import {
   analyzeDsaProblem,
   buildDsaAnalysisSummaryMarkdown,
@@ -142,9 +147,61 @@ export default async function handler(
       id: "usr-" + crypto.randomBytes(4).toString("hex"),
       name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
       email: cleanEmail,
+      role: "user" as const,
     };
+    const credits = getOrInitUserTrialCredits(cleanEmail);
     res.statusCode = 200;
-    res.end(JSON.stringify({ ok: true, user }));
+    res.end(JSON.stringify({ ok: true, user, credits, token: null }));
+    return;
+  }
+
+  // 2b. /api/user/credits (GET)
+  if (route === "user/credits" && method === "GET") {
+    const email = (url.searchParams.get("email") || "").trim().toLowerCase();
+    const token = (url.searchParams.get("token") || "").trim();
+    let quota = null;
+    if (token) {
+      const localAcc = findAccountByToken(token);
+      if (localAcc) {
+        quota = buildQuotaSnapshot(localAcc);
+      }
+    }
+    const credits = email
+      ? getOrInitUserTrialCredits(email)
+      : null;
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        credits,
+        quota,
+        serverNow: Date.now(),
+      })
+    );
+    return;
+  }
+
+  // 2c. /api/user/support (POST)
+  if (route === "user/support" && method === "POST") {
+    const body = await readJsonBody<{
+      email?: string;
+      subject?: string;
+      message?: string;
+    }>(req);
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        ticket: {
+          id: `tkt-${crypto.randomBytes(4).toString("hex")}`,
+          userEmail: (body.email || "").trim(),
+          subject: (body.subject || "Support Inquiry").trim(),
+          message: (body.message || "").trim(),
+          status: "Open",
+          createdAt: new Date().toISOString(),
+        },
+      })
+    );
     return;
   }
 
@@ -404,11 +461,26 @@ export default async function handler(
         order.token ||
         `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
 
+      const buyerEmail = (
+        (typeof body.email === "string" ? body.email : "") ||
+        order.email ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+      const upgradedCredits = buyerEmail
+        ? upgradeUserCreditsToPro({
+            email: buyerEmail,
+            addMinutes: order.durationMinutes,
+            addCaptures: order.captureQuota,
+          })
+        : null;
+
       const credited = creditPurchasedPlan({
         token: targetToken,
         minutes: order.durationMinutes,
         captures: order.captureQuota,
-        email: typeof body.email === "string" ? body.email : order.email,
+        email: buyerEmail,
       });
       if (isFirebaseConfigured()) {
         await upsertFirestoreUser(credited);
@@ -428,6 +500,7 @@ export default async function handler(
             quota,
           },
           quota,
+          credits: upgradedCredits,
           invoice,
           invoices: listBillingInvoices(),
         })
