@@ -9,5 +9,6 @@ logs/
 .DS_Store
 .env*
 !.env.example
+package-lock.json
 server/data/*.json
 data/*.json
