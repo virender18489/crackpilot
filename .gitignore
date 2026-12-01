@@ -4,12 +4,10 @@ dist/
 release/
 coverage/
 logs/
+.vercel/
 *.log
 .DS_Store
 .env*
 !.env.example
 server/data/*.json
 data/*.json
-
-.vercel
-.env*
