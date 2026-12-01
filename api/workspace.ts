@@ -1,5 +1,7 @@
 import crypto from "crypto";
+import fs from "fs";
 import type { IncomingMessage, ServerResponse } from "http";
+import { MAX_KNOWLEDGE_ENTRIES } from "../server/knowledgeMatcher.ts";
 import {
   buildQuotaSnapshot,
   creditPurchasedPlan,
@@ -78,7 +80,7 @@ export default async function handler(
 ) {
   applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Cache-Control", "no-store");
@@ -154,7 +156,29 @@ export default async function handler(
     }
   }
 
-  // 2. /api/auth/login (POST)
+  // 2. /api/auth/me, /api/auth/logout, /api/auth/login
+  if (route === "auth/me" && method === "GET") {
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        user: null,
+        token: null,
+        credits: null,
+        pendingCredits: null,
+        profile: null,
+      })
+    );
+    return;
+  }
+
+  if (route === "auth/logout" && method === "POST") {
+    res.statusCode = 200;
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  // 2b. /api/auth/login (POST)
   if (route === "auth/login" && method === "POST") {
     const body = await readJsonBody<{ email?: string; name?: string }>(req);
     const cleanEmail = (body.email || "candidate@crackpilot.app").trim();
@@ -579,6 +603,133 @@ export default async function handler(
             err instanceof Error ? err.message : "Could not verify payment.",
         })
       );
+      return;
+    }
+  }
+
+  // 7. /api/knowledge (GET/PUT/POST/DELETE) — Vercel parity for Knowledge Engine
+  if (route === "knowledge" || route.startsWith("knowledge/")) {
+    const storePath = "/tmp/crackpilot-data/knowledge-engine.json";
+    type KnowledgeItem = {
+      id: string;
+      question: string;
+      answer: string;
+      category: string;
+      active: boolean;
+      tokenKey?: string;
+      createdAt: string;
+      updatedAt: string;
+    };
+    const loadEntries = (): KnowledgeItem[] => {
+      try {
+        if (!fs.existsSync(storePath)) return [];
+        const parsed = JSON.parse(fs.readFileSync(storePath, "utf8"));
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    const saveEntries = (entries: KnowledgeItem[]) => {
+      try {
+        fs.mkdirSync("/tmp/crackpilot-data", { recursive: true });
+        fs.writeFileSync(storePath, JSON.stringify(entries), "utf8");
+      } catch {
+        // Ignore ephemeral fs error
+      }
+    };
+
+    const tokenKey = (url.searchParams.get("token") || "").trim();
+    if (route === "knowledge" && method === "GET") {
+      const all = loadEntries();
+      const entries = tokenKey
+        ? all.filter((e) => !e.tokenKey || e.tokenKey === tokenKey)
+        : all;
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, entries, limit: MAX_KNOWLEDGE_ENTRIES }));
+      return;
+    }
+
+    if (route === "knowledge" && method === "PUT") {
+      const body = await readJsonBody<{
+        tokenKey?: string;
+        items?: Array<{ id?: string; question?: string; answer?: string; active?: boolean }>;
+      }>(req);
+      if (!Array.isArray(body.items)) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "items array is required." }));
+        return;
+      }
+      const cleaned = body.items
+        .map((it) => ({
+          id: typeof it?.id === "string" && it.id.trim() ? it.id.trim() : "",
+          question: String(it?.question || "").trim(),
+          answer: String(it?.answer || "").trim(),
+          active: it?.active !== false,
+        }))
+        .filter((it) => it.question && it.answer)
+        .slice(0, MAX_KNOWLEDGE_ENTRIES);
+      const now = new Date().toISOString();
+      const tk = typeof body.tokenKey === "string" && body.tokenKey.trim() ? body.tokenKey.trim() : undefined;
+      const nextScoped: KnowledgeItem[] = cleaned.map((it) => ({
+        id: it.id || `ke-${crypto.randomBytes(4).toString("hex")}`,
+        question: it.question,
+        answer: it.answer,
+        category: "Technical",
+        active: it.active,
+        tokenKey: tk,
+        createdAt: now,
+        updatedAt: now,
+      }));
+      const all = loadEntries();
+      const merged = tk
+        ? [...nextScoped, ...all.filter((e) => e.tokenKey && e.tokenKey !== tk)]
+        : nextScoped;
+      saveEntries(merged);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, savedCount: nextScoped.length, entries: nextScoped, limit: MAX_KNOWLEDGE_ENTRIES }));
+      return;
+    }
+
+    if (route === "knowledge" && method === "POST") {
+      const body = await readJsonBody<{
+        question?: string;
+        answer?: string;
+        category?: string;
+        active?: boolean;
+        tokenKey?: string;
+      }>(req);
+      const q = String(body.question || "").trim();
+      const a = String(body.answer || "").trim();
+      if (!q || !a) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "Both question and prepared answer are required." }));
+        return;
+      }
+      const now = new Date().toISOString();
+      const entry: KnowledgeItem = {
+        id: `ke-${crypto.randomBytes(4).toString("hex")}`,
+        question: q,
+        answer: a,
+        category: typeof body.category === "string" && body.category.trim() ? body.category.trim() : "Technical",
+        active: body.active !== false,
+        tokenKey: typeof body.tokenKey === "string" && body.tokenKey.trim() ? body.tokenKey.trim() : undefined,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const next = [entry, ...loadEntries()].slice(0, MAX_KNOWLEDGE_ENTRIES);
+      saveEntries(next);
+      res.statusCode = 201;
+      res.end(JSON.stringify({ ok: true, entry, entries: next }));
+      return;
+    }
+
+    const id = route.replace(/^knowledge\//, "").trim();
+    if (id && method === "DELETE") {
+      const all = loadEntries();
+      const filtered = all.filter((e) => e.id !== id);
+      saveEntries(filtered);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, entries: filtered }));
       return;
     }
   }

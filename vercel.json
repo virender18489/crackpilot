@@ -37,6 +37,14 @@
       "destination": "/api/workspace?__path=profile"
     },
     {
+      "source": "/api/knowledge",
+      "destination": "/api/workspace?__path=knowledge"
+    },
+    {
+      "source": "/api/knowledge/:path*",
+      "destination": "/api/workspace?__path=knowledge/:path*"
+    },
+    {
       "source": "/api/auth/:path*",
       "destination": "/api/workspace?__path=auth/:path*"
     },
