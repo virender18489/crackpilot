@@ -22,6 +22,7 @@ export const DEEPGRAM_ENDPOINTING_MS = 350;
 export const DEEPGRAM_UTTERANCE_END_MS = 2000;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
 export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 2000;
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 180; // Sub-500ms trigger once a complete question reaches speech_final
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
 /** Default microphone distance noise-gate thresholds (dBFS). */
@@ -486,7 +487,8 @@ export class TranscriptAccumulator {
    */
   public ingestDeepgramEvent(
     msg: DeepgramStreamMessage,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    opts?: { fastCompleteTrigger?: boolean }
   ): IngestTranscriptResult {
     const prevDisplay = this.getDisplayText();
 
@@ -530,12 +532,34 @@ export class TranscriptAccumulator {
         };
       }
 
-      // Buffer all `is_final: true` chunks in `currentUtteranceBuffer` without firing
-      // `/api/incoming-question` on brief mid-question pauses (`endpointing: 350`).
-      // Only Deepgram `UtteranceEnd` (after `utterance_end_ms: 2000`) or manual Force Answer
-      // flushes the accumulated utterance and triggers the LLM.
+      // Buffer `is_final: true` chunks in `currentUtteranceBuffer` across mid-sentence pauses.
+      // When `speech_final: true` arrives on a trailing-incomplete fragment, extend wait (+2.2s).
+      // When `fastCompleteTrigger` is enabled for live Q&A and the question is syntactically complete,
+      // arm the 180ms fast-turn timer so total post-speech TTFW stays within 300-500ms.
       if (speechFinal && this.hasContent()) {
         this.speechFinalAtMs = nowMs;
+        if (hasTrailingIncompleteWord(nextDisplay)) {
+          return {
+            displayText: nextDisplay,
+            didUpdate,
+            shouldFinalizeNow: false,
+            silenceTimerActionMs:
+              this.silenceTriggerMs + INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+          };
+        }
+        if (opts?.fastCompleteTrigger) {
+          const wordCount = nextDisplay.split(/\s+/).filter(Boolean).length;
+          const looksComplete =
+            /[?]$/.test(nextDisplay) || wordCount >= 4;
+          if (looksComplete) {
+            return {
+              displayText: nextDisplay,
+              didUpdate,
+              shouldFinalizeNow: false,
+              silenceTimerActionMs: FAST_COMPLETE_QUESTION_TRIGGER_MS,
+            };
+          }
+        }
       } else if (transcript) {
         this.speechFinalAtMs = null;
       }

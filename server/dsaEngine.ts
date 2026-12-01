@@ -353,13 +353,15 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       profileLines.push(`Core Skills & Domain Focus: ${skills}`);
     }
     if (resumeText) {
+      const resumeCap = params.fastMode ? 1200 : 3200;
       profileLines.push(
-        `Candidate Resume Context (reference naturally only when relevant):\n${resumeText.slice(0, 4500)}`
+        `Candidate Resume Context (reference naturally only when relevant):\n${resumeText.slice(0, resumeCap)}`
       );
     }
     if (jdText) {
+      const jdCap = params.fastMode ? 900 : 2400;
       profileLines.push(
-        `Target Job Description:\n${jdText.slice(0, 3500)}`
+        `Target Job Description:\n${jdText.slice(0, jdCap)}`
       );
     }
   }
@@ -449,8 +451,8 @@ function getGeminiClient(): GoogleGenAI {
 
 const GEMINI_FALLBACK_MODELS = [
   "gemini-2.5-flash",
-  "gemini-4-hydrogen",
-  "gemini-3.1-flash-lite",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
 ] as const;
 
 function isFallbackEligibleError(err: unknown): boolean {

@@ -26,6 +26,12 @@ import { HUMAN_STYLE_TEMPERATURE } from "../src/lib/humanStyle.ts";
 import { shouldBackendIgnoreTranscript } from "../src/lib/questionFilter.ts";
 import type { ActiveProblemContext } from "../src/types.ts";
 import {
+  appLog,
+  applySecurityHeaders,
+  checkRateLimit,
+  getClientIpFromReq,
+} from "../server/securityOps.ts";
+import {
   checkAndIncrementFirestoreUsage,
   isFirebaseConfigured,
   logFirestoreQa,
@@ -158,6 +164,7 @@ export default async function handler(
   req: IncomingMessage,
   res: ServerResponse
 ) {
+  applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
@@ -172,6 +179,17 @@ export default async function handler(
     res.statusCode = 405;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ error: "Method not allowed." }));
+    return;
+  }
+
+  const ip = getClientIpFromReq(req);
+  const rl = checkRateLimit({ key: `answer:${ip}`, limit: 60, windowMs: 60_000 });
+  if (!rl.allowed) {
+    appLog("warn", "security", "Answer API rate limit exceeded", { ip });
+    res.statusCode = 429;
+    res.setHeader("Retry-After", String(rl.retryAfterSec));
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: "Rate limit exceeded. Slow down requests." }));
     return;
   }
 
@@ -254,6 +272,7 @@ export default async function handler(
   }
 
   const startedAt = Date.now();
+  let firstChunkLogged = false;
   let accumulatedAnswer = "";
   let loggedEngine = normalizedImage ? "vision" : "ai";
   let qaLogged = false;
@@ -285,6 +304,13 @@ export default async function handler(
           ? payload.text
           : "";
     if (piece) {
+      if (!firstChunkLogged) {
+        firstChunkLogged = true;
+        appLog("info", "latency", "Answer first token emitted", {
+          latencyMs: Date.now() - startedAt,
+          engine: loggedEngine,
+        });
+      }
       accumulatedAnswer += piece;
     }
     if (payload.done === true) {
@@ -409,7 +435,8 @@ export default async function handler(
         topP: 0.9,
         frequencyPenalty: 0.45,
         presencePenalty: 0.3,
-        maxTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
+        maxTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
+        preferFastModel: Boolean(body.fastMode),
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
         },

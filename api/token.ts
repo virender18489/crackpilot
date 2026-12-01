@@ -11,8 +11,15 @@ import {
   FREE_TRIAL_MAX_CAPTURES,
   FREE_TRIAL_MAX_QUESTIONS,
   FREE_TRIAL_MINUTES,
+  FREE_TRIAL_SECONDS,
   getOrInitUserTrialCredits,
 } from "../server/trialCreditsStore.ts";
+import {
+  appLog,
+  applySecurityHeaders,
+  checkRateLimit,
+  getClientIpFromReq,
+} from "../server/securityOps.ts";
 import type { TargetProfile } from "../src/types.ts";
 import {
   buildFirestoreQuotaSnapshot,
@@ -52,6 +59,7 @@ export default async function handler(
   req: IncomingMessage,
   res: ServerResponse
 ) {
+  applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
@@ -66,6 +74,18 @@ export default async function handler(
 
   const { url, action } = resolveAction(req);
   const method = (req.method || "GET").toUpperCase();
+  const ip = getClientIpFromReq(req);
+
+  if (method === "POST") {
+    const rl = checkRateLimit({ key: `token-post:${ip}`, limit: 40, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      appLog("warn", "security", "Token API rate limit exceeded", { ip, action });
+      res.statusCode = 429;
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.end(JSON.stringify({ ok: false, error: "Too many token requests. Please wait." }));
+      return;
+    }
+  }
 
   // POST /api/token/sync — Upsert CP-... token into Firestore `users/{token}` without resetting existing usage
   if (action === "sync" && method === "POST") {
@@ -99,23 +119,28 @@ export default async function handler(
 
     const email = (body.email || "").trim().toLowerCase();
     const userName = (body.userName || body.name || "Candidate Session").trim();
-    const screenshotLimit =
-      typeof body.screenshotLimit === "number"
-        ? body.screenshotLimit
-        : typeof body.captureLimit === "number"
-          ? body.captureLimit
-          : undefined;
 
     if (isFirebaseConfigured()) {
+      const existingFb = await getFirestoreUserRecord(cleanToken);
+      const userCredits = email ? getOrInitUserTrialCredits(email) : null;
+      // Never allow untrusted client payloads to mint Pro/unlimited quotas via /api/token/sync
       const synced = await syncFirestoreUserToken({
         token: cleanToken,
         email,
         userName,
-        plan: body.plan,
-        planTier: body.planTier,
-        remainingSeconds: body.remainingSeconds,
-        promptLimit: body.promptLimit,
-        screenshotLimit,
+        plan: existingFb?.account.planType || "Free Trial",
+        planTier:
+          existingFb?.account.planTier ||
+          (userCredits?.planTier === "pro" ? "pro" : "free_trial"),
+        remainingSeconds:
+          existingFb?.account.remainingSeconds ??
+          Math.min(FREE_TRIAL_SECONDS, userCredits?.remainingSeconds ?? FREE_TRIAL_SECONDS),
+        promptLimit:
+          existingFb?.account.promptLimit ??
+          Math.min(FREE_TRIAL_MAX_QUESTIONS, userCredits?.maxQuestions ?? FREE_TRIAL_MAX_QUESTIONS),
+        screenshotLimit:
+          existingFb?.account.captureLimit ??
+          Math.min(FREE_TRIAL_MAX_CAPTURES, userCredits?.maxCaptures ?? FREE_TRIAL_MAX_CAPTURES),
         targetProfile: body.targetProfile ?? null,
       });
       if (synced) {
@@ -177,11 +202,8 @@ export default async function handler(
     }
 
     const userCredits = email ? getOrInitUserTrialCredits(email) : null;
-    const planLabel = String(body.plan || "").trim();
-    const resolvedTier: PlanTier =
-      body.planTier ||
-      userCredits?.planTier ||
-      (planLabel.toLowerCase().includes("pro") ? "pro" : "free_trial");
+    // Security guard: newly synced tokens default strictly to Free Trial limits unless already upgraded via verified payment/Admin
+    const resolvedTier: PlanTier = userCredits?.planTier === "pro" ? "pro" : "free_trial";
     const resolvedPlanType: PlanType =
       resolvedTier === "pro" ? "Pro Plan" : "Free Trial";
 
@@ -192,19 +214,10 @@ export default async function handler(
       planTier: resolvedTier,
       planType: resolvedPlanType,
       paymentStatus: resolvedTier === "pro" ? "Paid" : "Pending",
-      remainingSeconds:
-        typeof body.remainingSeconds === "number"
-          ? body.remainingSeconds
-          : userCredits?.remainingSeconds ?? (resolvedTier === "free_trial" ? 300 : 14400),
-      promptLimit:
-        typeof body.promptLimit === "number"
-          ? body.promptLimit
-          : userCredits?.maxQuestions ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 80),
+      remainingSeconds: userCredits?.remainingSeconds ?? FREE_TRIAL_SECONDS,
+      promptLimit: userCredits?.maxQuestions ?? FREE_TRIAL_MAX_QUESTIONS,
       promptsUsed: userCredits?.usedQuestions ?? 0,
-      captureLimit:
-        typeof screenshotLimit === "number"
-          ? screenshotLimit
-          : userCredits?.maxCaptures ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 80),
+      captureLimit: userCredits?.maxCaptures ?? FREE_TRIAL_MAX_CAPTURES,
       capturesUsed: userCredits?.usedCaptures ?? 0,
       nextRefillAt: userCredits?.nextRefillAt ?? null,
     });

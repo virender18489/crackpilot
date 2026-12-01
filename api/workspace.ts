@@ -26,6 +26,13 @@ import type {
   TargetProfile,
 } from "../src/types.ts";
 import {
+  appLog,
+  applySecurityHeaders,
+  checkRateLimit,
+  getClientIpFromReq,
+} from "../server/securityOps.ts";
+import { findAgentDemoKey, authenticateDemoKey } from "../server/agentStore.ts";
+import {
   checkAndIncrementFirestoreUsage,
   getFirestoreUserRecord,
   isFirebaseConfigured,
@@ -69,6 +76,7 @@ export default async function handler(
   req: IncomingMessage,
   res: ServerResponse
 ) {
+  applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
@@ -83,6 +91,18 @@ export default async function handler(
 
   const { url, route } = resolveRoutePath(req);
   const method = (req.method || "GET").toUpperCase();
+  const ip = getClientIpFromReq(req);
+
+  if (method === "POST" && (route === "auth/login" || route === "session/start")) {
+    const rl = checkRateLimit({ key: `ws-${route}:${ip}`, limit: 30, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      appLog("warn", "security", "Workspace auth rate limit exceeded", { ip, route });
+      res.statusCode = 429;
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.end(JSON.stringify({ ok: false, error: "Too many attempts. Please wait." }));
+      return;
+    }
+  }
 
   // 1. /api/profile (GET/POST)
   if (route === "profile") {
@@ -243,15 +263,59 @@ export default async function handler(
       );
       return;
     }
+    if (!submitted) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Session token is required." }));
+      return;
+    }
+    if (submitted.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(submitted)) {
+      const demoAuth = authenticateDemoKey(submitted, `ip-${ip}`);
+      if (!demoAuth.ok) {
+        res.statusCode = demoAuth.status;
+        res.end(JSON.stringify({ ok: false, error: demoAuth.error }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          token: {
+            token: demoAuth.demoKey.token,
+            createdAt: demoAuth.demoKey.createdAt,
+            expiresAt: demoAuth.quota.expiresAt,
+            authenticated: true,
+            sessionActive: true,
+            quota: demoAuth.quota,
+          },
+        })
+      );
+      return;
+    }
+    const localAcc = findAccountByToken(submitted);
+    if (!localAcc || localAcc.status !== "Active") {
+      res.statusCode = localAcc ? 403 : 401;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: localAcc
+            ? `Token is ${localAcc.status}. Contact support.`
+            : "Invalid or expired session token.",
+        })
+      );
+      return;
+    }
+    const localQuota = buildQuotaSnapshot(localAcc);
     res.statusCode = 200;
     res.end(
       JSON.stringify({
         ok: true,
         token: {
-          token: submitted,
-          createdAt: new Date().toISOString(),
+          token: localAcc.token,
+          createdAt: localAcc.createdAt,
+          expiresAt: localAcc.expiresAt,
           authenticated: true,
           sessionActive: true,
+          quota: localQuota,
         },
       })
     );

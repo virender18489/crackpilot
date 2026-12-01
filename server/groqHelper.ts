@@ -161,6 +161,7 @@ export interface StreamGroqChatParams {
   frequencyPenalty?: number;
   presencePenalty?: number;
   maxTokens?: number;
+  preferFastModel?: boolean;
   signal?: AbortSignal;
   onMeta?: (model: string) => void;
   onDelta: (text: string) => void;
@@ -201,8 +202,15 @@ export async function streamGroqChatCompletion(
     warmCached.length > 0
       ? warmCached
       : PREFERRED_GROQ_MODELS.filter((m) => (deadModelsUntil.get(m) || 0) <= now);
-  const modelsToTry: string[] =
+  const rawModelsToTry: string[] =
     fastOrder.length > 0 ? [...fastOrder] : await getGroqCandidateModels(params.apiKey);
+  const modelsToTry: string[] = params.preferFastModel
+    ? [...rawModelsToTry].sort((a, b) => {
+        const aFast = a.includes("8b-instant") ? -1 : 0;
+        const bFast = b.includes("8b-instant") ? -1 : 0;
+        return aFast - bFast;
+      })
+    : rawModelsToTry;
 
   let lastError: Error = new Error("Groq chat completion unavailable.");
 
@@ -227,7 +235,7 @@ export async function streamGroqChatCompletion(
     }
 
     const connectController = new AbortController();
-    const connectTimer = setTimeout(() => connectController.abort(), 6000);
+    const connectTimer = setTimeout(() => connectController.abort(), 3500);
     const onExternalAbort = () => connectController.abort();
     if (params.signal) {
       if (params.signal.aborted) {

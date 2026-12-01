@@ -24,6 +24,12 @@ import {
   type PlanType,
 } from "../server/adminStore.ts";
 import {
+  appLog,
+  applyStrictAdminCors,
+  checkRateLimit,
+  getClientIpFromReq,
+} from "../server/securityOps.ts";
+import {
   adjustFirestoreUserQuotas,
   buildFirestoreQuotaSnapshot,
   createFirestoreAdminUser,
@@ -35,28 +41,7 @@ import {
 } from "./_firebase.ts";
 
 function applyAdminCors(req: IncomingMessage, res: ServerResponse): boolean {
-  const origin = req.headers.origin;
-  if (origin) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-  }
-  res.setHeader(
-    "Access-Control-Allow-Methods",
-    "GET,POST,PATCH,DELETE,OPTIONS"
-  );
-  res.setHeader(
-    "Access-Control-Allow-Headers",
-    "Content-Type,Authorization,X-Requested-With"
-  );
-  res.setHeader("Content-Type", "application/json");
-  res.setHeader("Cache-Control", "no-store");
-
-  if (req.method === "OPTIONS") {
-    res.statusCode = 204;
-    res.end();
-    return true;
-  }
-  return false;
+  return applyStrictAdminCors(req, res);
 }
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
@@ -171,6 +156,15 @@ export default async function handler(
 
     if (action === "login" && method === "POST") {
       if (!checkCsrfHeader(req, res)) return;
+      const ip = getClientIpFromReq(req);
+      const rl = checkRateLimit({ key: `admin-login:${ip}`, limit: 15, windowMs: 5 * 60_000 });
+      if (!rl.allowed) {
+        appLog("warn", "security", "Admin login rate limit exceeded", { ip });
+        res.statusCode = 429;
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        res.end(JSON.stringify({ error: "Too many login attempts. Try again later." }));
+        return;
+      }
       let body: { identifier?: string; email?: string; password?: string } = {};
       try {
         body = await readJsonBody(req);
@@ -184,6 +178,7 @@ export default async function handler(
         String(body.password || "")
       );
       if (!verified.valid) {
+        appLog("warn", "security", "Failed admin login attempt", { ip });
         res.statusCode = 401;
         res.end(
           JSON.stringify({
@@ -207,6 +202,14 @@ export default async function handler(
 
     if (action === "setup" && method === "POST") {
       if (!checkCsrfHeader(req, res)) return;
+      const ip = getClientIpFromReq(req);
+      const rl = checkRateLimit({ key: `admin-setup:${ip}`, limit: 10, windowMs: 10 * 60_000 });
+      if (!rl.allowed) {
+        res.statusCode = 429;
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        res.end(JSON.stringify({ error: "Too many setup attempts." }));
+        return;
+      }
       let body: { identifier?: string; email?: string; password?: string } = {};
       try {
         body = await readJsonBody(req);

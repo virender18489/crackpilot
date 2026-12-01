@@ -107,6 +107,7 @@ import {
   FREE_TRIAL_MAX_CAPTURES,
   FREE_TRIAL_MAX_QUESTIONS,
   FREE_TRIAL_MINUTES,
+  FREE_TRIAL_SECONDS,
   getOrInitUserTrialCredits,
   upgradeUserCreditsToPro,
 } from "./server/trialCreditsStore.ts";
@@ -155,6 +156,14 @@ import {
 } from "./server/referralPortalStore.ts";
 import { getPlanPricing } from "./src/utils/pricing.ts";
 import {
+  appLog,
+  applySecurityHeaders,
+  checkRateLimit,
+  getLatencySummary,
+  getRecentLogs,
+  isTrustedAdminOrigin,
+} from "./server/securityOps.ts";
+import {
   adjustFirestoreUserQuotas,
   buildFirestoreQuotaSnapshot,
   checkAndIncrementFirestoreUsage,
@@ -177,7 +186,7 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === "production";
 
 interface StoredProfile {
@@ -419,7 +428,7 @@ async function transcribeWithGemini(
     .filter(Boolean)
     .join("\n\n");
 
-  const models = ["gemini-3.5-transcribe", "gemini-2.5-flash"] as const;
+  const models = ["gemini-2.5-flash", "gemini-2.0-flash"] as const;
   let lastErr: unknown;
   for (const model of models) {
     try {
@@ -443,12 +452,36 @@ async function transcribeWithGemini(
 
 async function startServer() {
   const app = express();
+  app.disable("x-powered-by");
+  app.use((req, res, next) => {
+    applySecurityHeaders(req, res);
+    next();
+  });
   app.use(express.json({ limit: "20mb" }));
 
   // Allow the packaged Electron Desktop (.exe) app to call non-admin backend APIs & SSE.
-  // Never emit wildcard CORS on authenticated /api/admin/* routes.
+  // Never emit wildcard CORS on authenticated /api/admin/* routes, and never reflect untrusted origins.
   app.use("/api", (req, res, next) => {
-    if (req.path.startsWith("/admin")) {
+    if (req.path.startsWith("/admin") || req.path.startsWith("/logs")) {
+      const origin = req.get("origin");
+      if (origin) {
+        if (!isTrustedAdminOrigin(req, origin)) {
+          res.status(403).json({ error: "Cross-origin admin access blocked." });
+          return;
+        }
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Access-Control-Allow-Credentials", "true");
+        res.setHeader("Vary", "Origin");
+      }
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type,Authorization,X-Requested-With"
+      );
+      if (req.method === "OPTIONS") {
+        res.status(204).end();
+        return;
+      }
       next();
       return;
     }
@@ -666,6 +699,14 @@ async function startServer() {
   });
 
   app.post("/api/auth/login", (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `auth-login:${ip}`, limit: 25, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      appLog("warn", "security", "User login rate limit exceeded", { ip });
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: "Too many login attempts. Please try again later." });
+      return;
+    }
     const { email, name, password } = req.body as {
       email?: string;
       name?: string;
@@ -814,23 +855,28 @@ async function startServer() {
       currentUser?.name ||
       "Candidate Session"
     ).trim();
-    const screenshotLimit =
-      typeof body.screenshotLimit === "number"
-        ? body.screenshotLimit
-        : typeof body.captureLimit === "number"
-          ? body.captureLimit
-          : undefined;
 
     if (isFirebaseConfigured()) {
+      const existingFb = await getFirestoreUserRecord(cleanToken);
+      const userCredits = email ? getOrInitUserTrialCredits(email) : null;
+      // Never trust client-supplied planTier or quota overrides when creating unverified tokens
       const synced = await syncFirestoreUserToken({
         token: cleanToken,
         email,
         userName,
-        plan: body.plan,
-        planTier: body.planTier,
-        remainingSeconds: body.remainingSeconds,
-        promptLimit: body.promptLimit,
-        screenshotLimit,
+        plan: existingFb?.account.planType || "Free Trial",
+        planTier:
+          existingFb?.account.planTier ||
+          (userCredits?.planTier === "pro" ? "pro" : "free_trial"),
+        remainingSeconds:
+          existingFb?.account.remainingSeconds ??
+          Math.min(FREE_TRIAL_SECONDS, userCredits?.remainingSeconds ?? FREE_TRIAL_SECONDS),
+        promptLimit:
+          existingFb?.account.promptLimit ??
+          Math.min(FREE_TRIAL_MAX_QUESTIONS, userCredits?.maxQuestions ?? FREE_TRIAL_MAX_QUESTIONS),
+        screenshotLimit:
+          existingFb?.account.captureLimit ??
+          Math.min(FREE_TRIAL_MAX_CAPTURES, userCredits?.maxCaptures ?? FREE_TRIAL_MAX_CAPTURES),
         targetProfile: body.targetProfile ?? activeProfile,
       });
       if (synced) {
@@ -898,11 +944,8 @@ async function startServer() {
     }
 
     const userCredits = email ? getOrInitUserTrialCredits(email) : null;
-    const planLabel = String(body.plan || "").trim();
-    const resolvedTier: PlanTier =
-      body.planTier ||
-      userCredits?.planTier ||
-      (planLabel.toLowerCase().includes("pro") ? "pro" : "free_trial");
+    // Enforce server-side Free Trial bounds on unverified sync (paid plans require Razorpay or Admin)
+    const resolvedTier: PlanTier = userCredits?.planTier === "pro" ? "pro" : "free_trial";
 
     const created = registerRegularToken({
       token: cleanToken,
@@ -911,19 +954,10 @@ async function startServer() {
       planTier: resolvedTier,
       planType: resolvedTier === "pro" ? "Pro Plan" : "Free Trial",
       paymentStatus: resolvedTier === "pro" ? "Paid" : "Pending",
-      remainingSeconds:
-        typeof body.remainingSeconds === "number"
-          ? body.remainingSeconds
-          : userCredits?.remainingSeconds ?? (resolvedTier === "free_trial" ? 300 : 14400),
-      promptLimit:
-        typeof body.promptLimit === "number"
-          ? body.promptLimit
-          : userCredits?.maxQuestions ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 80),
+      remainingSeconds: userCredits?.remainingSeconds ?? 300,
+      promptLimit: userCredits?.maxQuestions ?? FREE_TRIAL_MAX_QUESTIONS,
       promptsUsed: userCredits?.usedQuestions ?? 0,
-      captureLimit:
-        typeof screenshotLimit === "number"
-          ? screenshotLimit
-          : userCredits?.maxCaptures ?? (resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 80),
+      captureLimit: userCredits?.maxCaptures ?? FREE_TRIAL_MAX_CAPTURES,
       capturesUsed: userCredits?.usedCaptures ?? 0,
       nextRefillAt: userCredits?.nextRefillAt ?? null,
     });
@@ -1302,6 +1336,13 @@ async function startServer() {
 
   app.post("/api/admin/auth/setup", (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `admin-setup:${ip}`, limit: 10, windowMs: 10 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ error: "Too many setup attempts." });
+      return;
+    }
     const { identifier, password } = req.body as {
       identifier?: string;
       password?: string;
@@ -1311,17 +1352,27 @@ async function startServer() {
       password: String(password || ""),
     });
     if (!claim.ok) {
+      appLog("warn", "security", "Admin setup attempt rejected", { ip, status: claim.status });
       res.status(claim.status).json({ error: claim.error });
       return;
     }
     const jwt = signAdminSessionToken(claim.email);
     res.setHeader("Set-Cookie", buildAdminSetCookieHeader(jwt));
     res.setHeader("Cache-Control", "no-store");
+    appLog("info", "auth", "Admin first-run setup claimed", { ip });
     res.json({ ok: true, authenticated: true, subject: claim.email });
   });
 
   app.post("/api/admin/auth/login", (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `admin-login:${ip}`, limit: 15, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      appLog("warn", "security", "Admin login rate limit exceeded", { ip });
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ error: "Too many login attempts. Try again later." });
+      return;
+    }
     const { identifier, password } = req.body as {
       identifier?: string;
       password?: string;
@@ -1331,12 +1382,14 @@ async function startServer() {
       String(password || "")
     );
     if (!result.valid) {
+      appLog("warn", "security", "Invalid admin login attempt", { ip });
       res.status(401).json({ error: "Invalid Super-Admin email/username or password." });
       return;
     }
     const jwt = signAdminSessionToken(result.subject);
     res.setHeader("Set-Cookie", buildAdminSetCookieHeader(jwt));
     res.setHeader("Cache-Control", "no-store");
+    appLog("info", "auth", "Admin login succeeded", { ip });
     res.json({ ok: true, authenticated: true, subject: result.subject });
   });
 
@@ -1788,6 +1841,13 @@ async function startServer() {
   };
 
   app.post("/api/agent/login", (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `agent-login:${ip}`, limit: 20, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: "Too many login attempts. Please wait." });
+      return;
+    }
     const { email, password } = (req.body || {}) as {
       email?: string;
       password?: string;
@@ -2086,12 +2146,18 @@ async function startServer() {
   };
 
   app.post("/api/portal/login", (req, res) => {
+    const ipAddress = getClientIp(req);
+    const rl = checkRateLimit({ key: `portal-login:${ipAddress}`, limit: 20, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: "Too many login attempts. Please wait." });
+      return;
+    }
     const { role, email, password } = (req.body || {}) as {
       role?: "employee" | "admin";
       email?: string;
       password?: string;
     };
-    const ipAddress = getClientIp(req);
     if (role === "admin") {
       const check = verifyAdminCredentials(String(email || ""), String(password || ""));
       if (!check.valid) {
@@ -2612,8 +2678,9 @@ async function startServer() {
     res.json({ ok: true, entries: knowledgeEntries });
   });
 
-  // Pricing Checkout Credit Allocation (30 Mins -> 40 Hours discrete plan steps)
-  app.post("/api/checkout/apply", (req, res) => {
+  // Admin-Only Direct Credit Allocation (unauthenticated clients must complete verified Razorpay payment)
+  app.post("/api/checkout/apply", requireAdminAuth, (req, res) => {
+    if (!verifyAdminCsrf(req, res)) return;
     const {
       durationMinutes,
       captureQuota,
@@ -2817,6 +2884,13 @@ async function startServer() {
   });
 
   app.post("/api/razorpay/verify-payment", (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `rzp-verify:${ip}`, limit: 25, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: "Too many payment verification requests." });
+      return;
+    }
     try {
       const body = (req.body || {}) as {
         razorpay_order_id?: string;
@@ -3100,7 +3174,7 @@ async function startServer() {
     res.write(
       `data: ${JSON.stringify({
         type: "connected",
-        token: activeToken,
+        token: null,
         profile: activeProfile,
         activeProblemContext,
         knowledgeEntries,
@@ -3311,6 +3385,14 @@ async function startServer() {
     req: express.Request,
     res: express.Response
   ) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `answer:${ip}`, limit: 60, windowMs: 60_000 });
+    if (!rl.allowed) {
+      appLog("warn", "security", "Answer stream rate limit exceeded", { ip });
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ error: "Too many requests. Please wait a moment." });
+      return;
+    }
     const bodyObj = (req.body || {}) as {
       broadcastOnly?: boolean;
       source?: string;
@@ -3463,6 +3545,7 @@ async function startServer() {
     res.flushHeaders();
 
     const startedAt = Date.now();
+    let firstChunkLogged = false;
     let accumulatedAnswer = "";
     let loggedEngine = "ai";
     let qaLogged = false;
@@ -3479,6 +3562,13 @@ async function startServer() {
             ? payload.text
             : "";
       if (piece) {
+        if (!firstChunkLogged) {
+          firstChunkLogged = true;
+          appLog("info", "latency", "Live answer first token emitted", {
+            latencyMs: Date.now() - startedAt,
+            engine: loggedEngine,
+          });
+        }
         accumulatedAnswer += piece;
       }
       if (payload.done === true && !qaLogged && isFirebaseConfigured()) {
@@ -3628,7 +3718,8 @@ async function startServer() {
           topP: 0.9,
           frequencyPenalty: 0.45,
           presencePenalty: 0.3,
-          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
+          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
+          preferFastModel: Boolean(fastMode),
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
           },
@@ -4433,8 +4524,29 @@ async function startServer() {
     res.send(raw);
   });
 
-  // Developer export: serves the exact updated source files ZIP for pushing to GitHub
-  app.get("/api/export-github-update.zip", (_req, res) => {
+  // Admin-Only Structured Runtime Logs & API Latency Diagnostics
+  app.get("/api/logs", requireAdminAuth, (req, res) => {
+    const category = String(req.query.category || "all");
+    const level = String(req.query.level || "all");
+    const limit = Number(req.query.limit || 100);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      latency: getLatencySummary(),
+      logs: getRecentLogs({ category, level, limit }),
+    });
+  });
+
+  app.get("/api/logs/latency", requireAdminAuth, (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true,
+      ...getLatencySummary(),
+    });
+  });
+
+  // Developer export: admin-authenticated source archive export
+  app.get("/api/export-github-update.zip", requireAdminAuth, (_req, res) => {
     const zipPath = path.resolve(__dirname, "public", "crackpilot-github-update.zip");
     if (!fs.existsSync(zipPath)) {
       res.status(404).json({ error: "Update archive not found." });

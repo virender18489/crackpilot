@@ -26,11 +26,13 @@ Good: "The Virtual DOM is a light copy of the real page that lives in memory. Wh
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =
-  /^\s*(?:["“]+)?(?:(?:as an ai(?:\s+language\s+model)?[^.!?\n]*[.!?]?\s*)|(?:(?:sure|certainly|absolutely|of course|definitely|great question|good question|that'?s a great question|i'?m here to help|happy to help|here(?:'s| is)(?: a)?(?: quick| brief| simple)?(?: explanation| answer| breakdown| overview)?(?: of[^:\n]*)?)[!.,:\-—]*\s*))/i;
+  /^\s*(?:["“]+)?(?:(?:as an ai(?:\s+language\s+model)?[^.!?\n]*[.!?]?\s*)|(?:(?:sure|certainly|absolutely|of course|definitely|great question|good question|that'?s a great question|i'?m here to help|happy to help|here(?:'s| is)(?:\s+(?:a|the))?(?:\s+(?:quick|brief|simple))?(?:\s+(?:explanation|answer|breakdown|overview))?(?:\s+(?:of|to)[^:\n]*)?)[!.,:\-—]*\s*))/i;
 
-// Potential prefix match used by the streaming cleaner to decide whether to hold the first few characters
+// Potential prefix match used by the streaming cleaner to decide whether to hold the first few characters.
+// Strictly targets actual filler prefixes (2+ chars or "I'm") so normal answers starting with
+// "In ", "It ", "A ", "State ", "Data ", "Hooks ", "React " stream on token #1 with 0ms hold.
 const POSSIBLE_FILLER_START_RE =
-  /^\s*(?:["“]+)?(?:s(?:u(?:r(?:e)?)?)?|c(?:e(?:r(?:t(?:a(?:i(?:n(?:l(?:y)?)?)?)?)?)?)?)?|a(?:b(?:s(?:o(?:l(?:u(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|s(?:\s+a(?:n(?:\s+a(?:i)?)?)?)?)?|o(?:f(?:\s+c(?:o(?:u(?:r(?:s(?:e)?)?)?)?)?)?)?|g(?:r(?:e(?:a(?:t)?)?)?|o(?:o(?:d)?)?)?|d(?:e(?:f(?:i(?:n(?:i(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?)?|i(?:'?m)?|h(?:a(?:p(?:p(?:y)?)?)?|e(?:r(?:e)?)?)?)/i;
+  /^\s*(?:["“]+)?(?:su(?:r(?:e)?)?|ce(?:r(?:t(?:a(?:i(?:n(?:l(?:y)?)?)?)?)?)?)?|ab(?:s(?:o(?:l(?:u(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|as(?:\s+(?:an?(?:\s+ai?)?)?)?|of(?:\s+(?:co(?:u(?:r(?:s(?:e)?)?)?)?)?)?|gr(?:e(?:a(?:t(?:\s+qu\w*)?)?)?)?|go(?:o(?:d(?:\s+qu\w*)?)?)?|de(?:f(?:i(?:n(?:i(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|i'|i'm|ha(?:p(?:p(?:y(?:\s+to)?)?)?)?|he(?:r(?:e(?:'s|\s+is)?)?)?|th(?:a(?:t(?:'s\s+a)?)?)?)$/i;
 
 // Unicode emoji & pictograph symbols
 const EMOJI_RE = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu;
@@ -312,21 +314,25 @@ export function createHumanResponseStreamCleaner(
         const trimmedStart = openingBuffer.replace(/^\s+/, "");
         if (!trimmedStart) return;
 
-        // If buffer starts with a complete filler phrase, strip it and resolve immediately
+        // If buffer starts with a complete filler phrase, strip it and resolve only once non-filler content follows
         if (OPENING_FILLER_RE.test(openingBuffer)) {
           const stripped = stripOpeningFillers(openingBuffer);
-          // Wait for a bit of real content after stripping so chained fillers like "Sure! Great question! ..." are also removed
-          if (stripped.length >= 16 || !POSSIBLE_FILLER_START_RE.test(stripped)) {
+          if (
+            stripped.length >= 16 ||
+            (stripped.length > 0 && !POSSIBLE_FILLER_START_RE.test(stripped))
+          ) {
             openingResolved = true;
             openingBuffer = "";
-            if (stripped) processAfterOpening(stripped, false);
+            processAfterOpening(stripped, false);
+          } else {
+            openingBuffer = stripped;
           }
           return;
         }
 
         // If buffer cannot possibly be one of the filler openers, emit immediately (0ms delay!)
         const looksLikePartialFiller =
-          trimmedStart.length < 36 &&
+          trimmedStart.length < 24 &&
           !/[.!?\n]/.test(trimmedStart) &&
           POSSIBLE_FILLER_START_RE.test(trimmedStart);
 

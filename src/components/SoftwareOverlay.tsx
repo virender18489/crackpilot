@@ -2045,9 +2045,9 @@ export function SoftwareOverlay({
         analyser.connect(gain);
         gain.connect(ctx.destination);
 
-        // ~85-93ms low-latency PCM frames (4096 @ 48kHz/44.1kHz, 2048 @ <=24kHz)
+        // ~42ms low-latency PCM frames (2048 @ 48kHz/44.1kHz, 1024 @ <=24kHz)
         // Accept 2 input channels so stereo loopback is downmixed cleanly without dropping either ear
-        const bufferSize = ctx.sampleRate >= 32000 ? 4096 : 2048;
+        const bufferSize = ctx.sampleRate >= 32000 ? 2048 : 1024;
         const processor = ctx.createScriptProcessor(bufferSize, 2, 1);
         const silentSink = ctx.createGain();
         silentSink.gain.value = 0.0;
@@ -2334,7 +2334,8 @@ export function SoftwareOverlay({
 
                 const result = transcriptAccRef.current.ingestDeepgramEvent(
                   msg,
-                  Date.now()
+                  Date.now(),
+                  { fastCompleteTrigger: true }
                 );
 
                 // Sync mirror refs cleanly from single-source-of-truth TranscriptAccumulator.
@@ -2422,9 +2423,9 @@ export function SoftwareOverlay({
 
         void openDeepgramLiveSocket(0);
 
-        // Emergency WAV fallback (1.6s silence pause, ONLY used if Deepgram WS is unavailable)
-        const FALLBACK_PAUSE_MS = SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
-        const FALLBACK_MAX_UTTERANCE_MS = 4_000;
+        // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
+        const FALLBACK_PAUSE_MS = 750;
+        const FALLBACK_MAX_UTTERANCE_MS = 2_500;
 
         const maxPreRollFrames = Math.max(
           1,
@@ -3679,6 +3680,7 @@ export function SoftwareOverlay({
         const utter = new SpeechSynthesisUtterance(plain);
         utter.lang =
           profileRef.current.answerLanguage === "Hindi" ? "hi-IN" : "en-IN";
+        utter.rate = 1.05;
         utter.onend = () => setSpeakingId(null);
         utter.onerror = () => setSpeakingId(null);
         window.speechSynthesis.speak(utter);

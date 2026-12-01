@@ -126,8 +126,8 @@ export async function startPcm16Capture(
   }
 
   const sourceNode = audioCtx.createMediaStreamSource(audioOnlyStream);
-  // 2048 frames @ 16kHz = ~128ms chunks (or ~42ms @ 48kHz) — ultra-low latency without flooding WS
-  const bufferSize = audioCtx.sampleRate >= 44100 ? 4096 : 2048;
+  // ~42ms frames @ 48kHz (or ~64ms @ 16kHz) — ultra-low latency without flooding WS
+  const bufferSize = audioCtx.sampleRate >= 44100 ? 2048 : 1024;
   const processorNode = audioCtx.createScriptProcessor(bufferSize, 1, 1);
 
   // Silent gain node so ScriptProcessorNode stays active without playing feedback echo

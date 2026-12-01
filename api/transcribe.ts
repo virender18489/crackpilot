@@ -129,7 +129,7 @@ async function transcribeWithGeminiFallback(
     .filter(Boolean)
     .join("\n\n");
 
-  const models = ["gemini-3.5-transcribe", "gemini-2.5-flash"] as const;
+  const models = ["gemini-2.5-flash", "gemini-2.0-flash"] as const;
   let lastErr: unknown;
   for (const model of models) {
     try {

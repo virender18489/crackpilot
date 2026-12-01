@@ -165,8 +165,14 @@ export function registerOrVerifyUserLogin(params: {
     return { ok: true, user: existing };
   }
 
-  // First login/signup for this email: store scrypt hash of provided password (or fallback if omitted in legacy call)
-  const initialPassword = rawPassword || "crackpilot123";
+  // First login/signup for this email: require an explicit password (never fall back to a hardcoded default)
+  if (!rawPassword || rawPassword.length < 6) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Password of at least 6 characters is required to register or sign in.",
+    };
+  }
   const now = new Date().toISOString();
   const record: StoredWorkspaceCredential = {
     email: key,
@@ -174,7 +180,7 @@ export function registerOrVerifyUserLogin(params: {
       (params.name && params.name.trim()) ||
       key.split("@")[0] ||
       "Candidate",
-    passwordHash: hashPassword(initialPassword),
+    passwordHash: hashPassword(rawPassword),
     createdAt: now,
     updatedAt: now,
   };

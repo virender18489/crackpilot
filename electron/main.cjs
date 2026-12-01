@@ -337,6 +337,25 @@ function createWindow() {
     logError("Renderer process gone:", details);
   });
 
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: "deny" };
+  });
+
+  win.webContents.on("will-navigate", (event, navUrl) => {
+    if (
+      typeof navUrl === "string" &&
+      !navUrl.startsWith("data:") &&
+      !/^https:\/\/crackpilot\.vercel\.app(\/|$)/i.test(navUrl) &&
+      !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(navUrl)
+    ) {
+      logError("Blocked navigation to untrusted URL:", navUrl);
+      event.preventDefault();
+    }
+  });
+
   void loadLiveVercelUrl();
 
   // Enforce fresh authentication gate on every .exe launch (never auto-login from saved storage)
@@ -623,11 +642,40 @@ app.whenReady().then(async () => {
     "clipboard-sanitized-write",
   ]);
 
+  const isTrustedAppOrigin = (rawUrl) => {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === "file:") return true;
+      if (
+        (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") &&
+        (parsed.protocol === "http:" || parsed.protocol === "https:")
+      ) {
+        return true;
+      }
+      if (parsed.origin === "https://crackpilot.vercel.app") return true;
+      const configured = (process.env.CRACKPILOT_APP_URL || "").trim();
+      if (configured) {
+        try {
+          if (parsed.origin === new URL(configured).origin) return true;
+        } catch {
+          // Ignore invalid env URL
+        }
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
   session.defaultSession.setPermissionRequestHandler(
-    (_webContents, permission, callback) => {
-      const granted = allowedPermissions.has(permission);
+    (webContents, permission, callback) => {
+      const originUrl = webContents?.getURL?.() || "";
+      const granted = allowedPermissions.has(permission) && isTrustedAppOrigin(originUrl);
       if (granted) {
         logInfo("Auto-approved permission request:", permission);
+      } else {
+        logError("Blocked untrusted permission request:", permission, originUrl);
       }
       callback(granted);
     }
@@ -635,8 +683,8 @@ app.whenReady().then(async () => {
 
   if (typeof session.defaultSession.setPermissionCheckHandler === "function") {
     session.defaultSession.setPermissionCheckHandler(
-      (_webContents, permission) => {
-        return allowedPermissions.has(permission);
+      (_webContents, permission, requestingOrigin) => {
+        return allowedPermissions.has(permission) && isTrustedAppOrigin(requestingOrigin || "https://crackpilot.vercel.app");
       }
     );
   }

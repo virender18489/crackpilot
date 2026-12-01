@@ -546,7 +546,7 @@ export function LiveAudioQAEngine({ compact = false }: LiveAudioQAEngineProps) {
             </span>
           </div>
           <p className="mt-1 font-mono text-[11px] text-slate-400">
-            Deepgram Nova-3 (900ms / 1200ms) → Groq Llama 3.3 70B
+            Deepgram Nova-3 (350ms + 180ms fast-turn) → Groq Llama 3
           </p>
           {avgAMs !== null && (
             <p className="mt-1.5 font-mono text-[11px] text-[#c6f527] tabular-nums">
@@ -578,7 +578,7 @@ export function LiveAudioQAEngine({ compact = false }: LiveAudioQAEngineProps) {
             </span>
           </div>
           <p className="mt-1 font-mono text-[11px] text-slate-400">
-            Google Gemini Live API (gemini-3.8-live · Built-in VAD)
+            Google Gemini Live API (gemini-2.5-flash · Built-in VAD)
           </p>
           {avgBMs !== null && (
             <p className="mt-1.5 font-mono text-[11px] text-sky-300 tabular-nums">

@@ -1,0 +1,11 @@
+{
+  "name": "crackpilot-ops",
+  "displayName": "Crackpilot Engineering & SecOps Team",
+  "version": "1.0.0",
+  "description": "Five specialized engineering agents (Developer, Code Reviewer, Security/Pentester, QA/Smoke Tester, and Git/CI-CD Release Manager) for Crackpilot.",
+  "suggestedPrompts": [
+    "Run full QA, smoke tests, and security penetration checks on Crackpilot",
+    "Audit audio and API latency to keep live Q&A under 300-500ms",
+    "Check git status, untracked files, CI/CD, and prepare a permission-gated deploy"
+  ]
+}

@@ -52,7 +52,7 @@ export interface LiveQaContextProvider {
   getKnowledgeEntries?: () => MatchableKnowledgeEntry[];
 }
 
-const GEMINI_LIVE_MODEL = "gemini-3.8-live";
+const GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025";
 
 function readCleanKey(name: string, placeholder?: string): string {
   const val = process.env[name]?.trim() || "";
@@ -414,7 +414,8 @@ export function attachLiveQaWebSocketServer(
               topP: 0.9,
               frequencyPenalty: 0.45,
               presencePenalty: 0.3,
-              maxTokens: comparisonMode ? 420 : 280,
+              maxTokens: comparisonMode ? 420 : 240,
+              preferFastModel: true,
               messages: [
                 { role: "system", content: systemPrompt },
                 ...conversationHistory.slice(-4),
@@ -572,7 +573,9 @@ export function attachLiveQaWebSocketServer(
             channel?: { alternatives?: Array<{ transcript?: string }> };
           };
 
-          const result = transcriptAcc.ingestDeepgramEvent(msg, Date.now());
+          const result = transcriptAcc.ingestDeepgramEvent(msg, Date.now(), {
+            fastCompleteTrigger: true,
+          });
 
           if (result.didUpdate && result.displayText) {
             sendJson(clientWs, {
@@ -800,10 +803,10 @@ export function attachLiveQaWebSocketServer(
 
                 liveCleaner?.push(deltaText);
 
-                // If generationComplete already arrived, extend debounce window so trailing transcription words never drop
+                // If generationComplete already arrived, short debounce so trailing transcription words flush within <200ms
                 if (generationDoneFlag) {
                   clearGenTimer();
-                  generationCompleteTimer = setTimeout(finishCurrentTurn, 650);
+                  generationCompleteTimer = setTimeout(finishCurrentTurn, 180);
                 }
               }
 
@@ -819,7 +822,7 @@ export function attachLiveQaWebSocketServer(
               if (content.generationComplete && currentTurnId) {
                 generationDoneFlag = true;
                 clearGenTimer();
-                generationCompleteTimer = setTimeout(finishCurrentTurn, 650);
+                generationCompleteTimer = setTimeout(finishCurrentTurn, 180);
               }
 
               if (content.turnComplete) {
