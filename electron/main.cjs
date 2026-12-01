@@ -10,7 +10,18 @@ const {
 const fs = require("fs");
 const path = require("path");
 
-const APP_VERSION = "1.0.8";
+const pkgVersion = (() => {
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return typeof parsed.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : "1.0.11";
+  } catch {
+    return "1.0.11";
+  }
+})();
+const APP_VERSION = app.getVersion() || pkgVersion;
 const PRODUCTION_OVERLAY_URL = "https://crackpilot.vercel.app/?mode=software";
 let mainWindow = null;
 let isBehindMode = false;
@@ -230,7 +241,7 @@ function createWindow() {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
-    const recoveryHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Crackpilot Recovery</title></head><body style="margin:0;height:100vh;width:100vw;display:flex;align-items:center;justify-content:center;background:#080d18;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;"><div style="max-width:420px;width:90%;background:#0d1424;border:1px solid rgba(100,116,139,0.4);border-radius:12px;padding:24px;box-sizing:border-box;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;background:#405fe8;color:#fff;font-weight:700;font-size:13px;">C</span><strong style="font-size:15px;">Crackpilot v${APP_VERSION}</strong></div><p style="margin:0 0 10px;font-size:13px;color:#cbd5e1;">Could not render the live overlay from Vercel.</p><p style="margin:0 0 16px;font-size:11px;font-family:monospace;color:#fda4af;background:rgba(244,63,94,0.12);border:1px solid rgba(244,63,94,0.35);border-radius:8px;padding:8px 10px;word-break:break-word;">${safeReason}</p><button onclick="window.crackpilotDesktop && window.crackpilotDesktop.reloadLiveApp ? window.crackpilotDesktop.reloadLiveApp() : (window.location.href='${safeUrl}')" style="width:100%;padding:10px 14px;border:none;border-radius:8px;background:#405fe8;color:#fff;font-size:13px;font-weight:600;cursor:pointer;">Retry Live Connection</button></div></body></html>`;
+    const recoveryHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Crackpilot Recovery</title></head><body style="margin:0;height:100vh;width:100vw;display:flex;align-items:center;justify-content:center;background:#050709;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;"><div style="max-width:420px;width:90%;background:#0d1424;border:1px solid rgba(100,116,139,0.4);border-radius:12px;padding:24px;box-sizing:border-box;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;"><span style="display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:6px;background:#c6f527;color:#050709;font-weight:800;font-size:13px;">C</span><strong style="font-size:15px;">Crackpilot v${APP_VERSION}</strong></div><p style="margin:0 0 10px;font-size:13px;color:#cbd5e1;">Could not render the live overlay from Vercel.</p><p style="margin:0 0 16px;font-size:11px;font-family:monospace;color:#fda4af;background:rgba(244,63,94,0.12);border:1px solid rgba(244,63,94,0.35);border-radius:8px;padding:8px 10px;word-break:break-word;">${safeReason}</p><button onclick="window.crackpilotDesktop && window.crackpilotDesktop.reloadLiveApp ? window.crackpilotDesktop.reloadLiveApp() : (window.location.href='${safeUrl}')" style="width:100%;padding:10px 14px;border:none;border-radius:8px;background:#c6f527;color:#050709;font-size:13px;font-weight:700;cursor:pointer;">Retry Live Connection</button></div></body></html>`;
     void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(recoveryHtml)}`);
   };
 

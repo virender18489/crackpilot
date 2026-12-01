@@ -6,7 +6,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  Headphones,
   KeyRound,
   LayoutDashboard,
   Mic,
@@ -29,7 +28,6 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  AudioLevelMeter,
   QACardItem,
   SessionTimerDisplay,
 } from "./HudTelemetryWidgets";
@@ -826,9 +824,13 @@ export function SoftwareOverlay({
     });
   }, [isSessionLive, activeSessionToken?.token, applyQuotaSnapshot]);
 
-  // Real-time Server & AI Key Diagnostics (/api/health -> boolean readiness flags)
+  // Real-time Server & AI Key Diagnostics + Cold-Start Pre-Warm (/api/health + /api/incoming-question)
   const checkServerDiagnostics = useCallback(async () => {
     try {
+      void fetch(apiUrl("/api/incoming-question"), {
+        method: "GET",
+        cache: "no-store",
+      }).catch(() => {});
       const resp = await fetch(apiUrl("/api/health"), {
         method: "GET",
         cache: "no-store",
@@ -2424,8 +2426,9 @@ export function SoftwareOverlay({
         void openDeepgramLiveSocket(0);
 
         // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
-        const FALLBACK_PAUSE_MS = 750;
-        const FALLBACK_MAX_UTTERANCE_MS = 2_500;
+        // Wait 1.35s of silence before finalizing so brief mid-question pauses never cut off.
+        const FALLBACK_PAUSE_MS = 1350;
+        const FALLBACK_MAX_UTTERANCE_MS = 3_200;
 
         const maxPreRollFrames = Math.max(
           1,
@@ -3791,14 +3794,14 @@ export function SoftwareOverlay({
         <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 overflow-hidden whitespace-nowrap border-b border-slate-700/60 bg-[#0d1220]/95 px-3">
           {/* Left Brand + Drag Zone */}
           <div className="app-drag flex flex-1 h-full items-center gap-2.5 min-w-0 pl-1">
-            <span className="flex h-5 w-5 items-center justify-center rounded bg-[#405fe8] text-[11px] font-bold text-white shrink-0">
+            <span className="flex h-5 w-5 items-center justify-center rounded bg-[#c6f527] text-[11px] font-extrabold text-[#050709] shrink-0">
               C
             </span>
             <span className="text-xs font-semibold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
               Crackpilot
             </span>
             <span className="inline-flex items-center gap-1 rounded bg-slate-800/90 border border-slate-700/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#b4f416] whitespace-nowrap shrink-0">
-              <span>v1.0.8</span>
+              <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
               <span className="text-slate-500">•</span>
               <span className="text-emerald-300 font-normal">live</span>
             </span>
@@ -4033,7 +4036,7 @@ export function SoftwareOverlay({
                       );
                     }
                   }}
-                  className="rounded-md bg-[#405fe8] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#3552d6] cursor-pointer"
+                  className="rounded-md bg-[#c6f527] px-2.5 py-1 text-[11px] font-bold text-[#050709] hover:bg-[#b5e41c] cursor-pointer"
                 >
                   Save URL
                 </button>
@@ -4083,7 +4086,7 @@ export function SoftwareOverlay({
               className="w-full max-w-md rounded-xl border border-slate-700/70 bg-[#0d1424]/95 p-6 space-y-5 shadow-2xl"
             >
               <div className="flex items-center gap-3">
-                <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#405fe8]/20 border border-[#405fe8]/40 text-sky-400">
+                <span className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#c6f527]/15 border border-[#c6f527]/40 text-[#c6f527]">
                   <KeyRound className="h-5 w-5" />
                 </span>
                 <div>
@@ -4092,7 +4095,7 @@ export function SoftwareOverlay({
                       Authenticate Crackpilot
                     </h2>
                     <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-[#b4f416]">
-                      <span>v1.0.8</span>
+                      <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
                       <span className="text-slate-500">•</span>
                       <span className="text-emerald-300">live</span>
                     </span>
@@ -4126,7 +4129,7 @@ export function SoftwareOverlay({
               <button
                 type="submit"
                 disabled={verifyingToken}
-                className="w-full rounded-lg bg-[#405fe8] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#3552d6] transition-colors cursor-pointer disabled:opacity-60"
+                className="w-full rounded-lg bg-[#c6f527] px-4 py-2.5 text-sm font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer disabled:opacity-60"
               >
                 {verifyingToken ? "Authenticating..." : "Authenticate Software"}
               </button>
@@ -4293,7 +4296,7 @@ export function SoftwareOverlay({
                   type="submit"
                   disabled={!questionInput.trim()}
                   title={SOFTWARE_SHORTCUT_MAP["send-question"].tooltip}
-                  className="shrink-0 rounded-lg bg-[#5b74d8] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#4e67cc] transition-colors disabled:opacity-45 cursor-pointer"
+                  className="shrink-0 rounded-lg bg-[#c6f527] px-5 py-2.5 text-sm font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors disabled:opacity-45 cursor-pointer"
                 >
                   Send
                 </button>
@@ -4385,203 +4388,6 @@ export function SoftwareOverlay({
                         Refilling 16 questions in {demoRefillCountdownSec}s...
                       </span>
                     )}
-
-                  {/* Real-Time Diagnostic Indicator (replaces legacy file:///api URL) */}
-                  {(() => {
-                    const activeDiagError =
-                      micDiagError || liveApiError || serverDiag.error;
-                    const isHealthy =
-                      !activeDiagError &&
-                      serverDiag.checked &&
-                      serverDiag.reachable &&
-                      serverDiag.llmReady &&
-                      serverDiag.sttReady;
-                    const readyLabel =
-                      serverDiag.groq && serverDiag.deepgram
-                        ? "Connected: Vercel + Mic Ready (Groq/Deepgram)"
-                        : "Connected: Vercel + Mic Ready";
-                    return (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLiveApiError(null);
-                          void checkServerDiagnostics();
-                        }}
-                        title={`Server: ${serverDisplayUrl} — Click to re-check Mic & Server diagnostics`}
-                        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                          activeDiagError
-                            ? "border-rose-500/60 bg-rose-950/60 text-rose-200 hover:border-rose-400"
-                            : isHealthy
-                              ? "border-emerald-500/50 bg-emerald-950/45 text-emerald-300 hover:border-emerald-400"
-                              : "border-slate-700/80 bg-[#0c1424]/90 text-slate-300 hover:border-sky-400/50"
-                        }`}
-                      >
-                        <span
-                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            activeDiagError
-                              ? "bg-rose-400 animate-pulse"
-                              : isHealthy
-                                ? "bg-[#b4f416]"
-                                : "bg-amber-400 animate-pulse"
-                          }`}
-                        />
-                        <span className="truncate">
-                          {activeDiagError
-                            ? activeDiagError
-                            : isHealthy
-                              ? readyLabel
-                              : "Checking Server..."}
-                        </span>
-                      </button>
-                    );
-                  })()}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {/* Explicit Audio Source Switcher: Call + Mic, Mic (close voice + noise gate), or System (0% room noise) */}
-                  <div className="flex flex-col items-end gap-0.5">
-                    <div className="inline-flex items-center overflow-hidden rounded-md border border-slate-700/80 bg-[#0c1424]/90 p-0.5 text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedAudioInput("call-both");
-                          selectedAudioInputRef.current = "call-both";
-                          if (isEngineRunningRef.current) {
-                            void startSelectedAudioSource("call-both");
-                          }
-                        }}
-                        title="Call + Mic: Captures Zoom/Meet/Teams audio + close laptop/speaker voice (room noise gate active)"
-                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
-                          selectedAudioInput === "call-both"
-                            ? "bg-[#b4f416]/20 text-[#d9ff66]"
-                            : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        <Headphones className="h-3 w-3" />
-                        <span>Call + Mic</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const targetMic =
-                            selectedAudioInput === "system-loopback" ||
-                            selectedAudioInput === "call-both"
-                              ? "default"
-                              : selectedAudioInput;
-                          setSelectedAudioInput(targetMic);
-                          selectedAudioInputRef.current = targetMic;
-                          if (isEngineRunningRef.current) {
-                            void startSelectedAudioSource(targetMic);
-                          }
-                        }}
-                        title="Mic: Captures close laptop/speaker voice (room noise gate active)"
-                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
-                          selectedAudioInput !== "system-loopback" &&
-                          selectedAudioInput !== "call-both"
-                            ? "bg-[#b4f416]/20 text-[#d9ff66]"
-                            : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        <Mic className="h-3 w-3" />
-                        <span>Mic</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedAudioInput("system-loopback");
-                          selectedAudioInputRef.current = "system-loopback";
-                          if (isEngineRunningRef.current) {
-                            void startSelectedAudioSource("system-loopback");
-                          }
-                        }}
-                        title="System: Captures ONLY Zoom/Meet/Teams interviewer audio (0% room noise)"
-                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium transition-colors cursor-pointer ${
-                          selectedAudioInput === "system-loopback"
-                            ? "bg-sky-500/25 text-sky-200"
-                            : "text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        <Headphones className="h-3 w-3" />
-                        <span>System</span>
-                      </button>
-                    </div>
-                    <span className="text-[10px] text-slate-400/90 leading-tight">
-                      {selectedAudioInput === "system-loopback" ? (
-                        <>
-                          <strong className="text-sky-300 font-medium">System</strong> = Captures ONLY Zoom/Meet/Teams interviewer audio (0% room noise)
-                        </>
-                      ) : selectedAudioInput === "call-both" ? (
-                        <>
-                          <strong className="text-[#d9ff66] font-medium">Call + Mic</strong> = Zoom/Meet audio + close laptop/speaker voice (noise gate ON)
-                        </>
-                      ) : (
-                        <>
-                          <strong className="text-[#d9ff66] font-medium">Mic</strong> = Captures close laptop/speaker voice (noise gate ON)
-                        </>
-                      )}
-                    </span>
-                  </div>
-
-                  {/* Live Mic / Audio Level Meter + Hardware Mic Selector */}
-                  <div className="inline-flex items-center gap-2 rounded-md border border-slate-700/80 bg-[#0c1424]/90 px-2 py-0.5">
-                    <AudioLevelMeter
-                      analyserRef={analyserRef}
-                      audioCtxRef={audioCtxRef}
-                      isListening={isListening}
-                      label={
-                        isListening
-                          ? selectedAudioInput === "call-both"
-                            ? "Call + Mic Live"
-                            : listenMode === "tab"
-                              ? "Loopback Live"
-                              : "Mic Live"
-                          : "Audio Standby"
-                      }
-                    />
-                    {selectedAudioInput !== "system-loopback" &&
-                      selectedAudioInput !== "call-both" && (
-                        <select
-                          aria-label="Select Microphone Input Device"
-                          value={selectedAudioInput}
-                          onChange={(e) => {
-                            const nextId = e.target.value;
-                            setSelectedAudioInput(nextId);
-                            selectedAudioInputRef.current = nextId;
-                            if (isEngineRunningRef.current) {
-                              void startSelectedAudioSource(nextId);
-                            }
-                          }}
-                          className="max-w-[140px] truncate bg-transparent text-[11px] text-slate-200 focus:outline-none cursor-pointer"
-                        >
-                          <option value="default" className="bg-[#0d1424] text-slate-100">
-                            Default Mic
-                          </option>
-                          {audioInputs.map((dev) => (
-                            <option
-                              key={dev.deviceId}
-                              value={dev.deviceId}
-                              className="bg-[#0d1424] text-slate-100"
-                            >
-                              {dev.label}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setMonitorAudio((v) => !v)}
-                    title="Hear captured audio through speakers/headphones"
-                    className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white cursor-pointer"
-                  >
-                    {monitorAudio ? (
-                      <Volume2 className="h-3.5 w-3.5 text-emerald-400" />
-                    ) : (
-                      <VolumeX className="h-3.5 w-3.5 text-slate-400" />
-                    )}
-                    <span>Monitor: {monitorAudio ? "ON" : "OFF"}</span>
-                  </button>
                 </div>
               </div>
 
@@ -4664,7 +4470,7 @@ export function SoftwareOverlay({
                   type="button"
                   onClick={() => void handleCaptureScreen("alt_s")}
                   title={SOFTWARE_SHORTCUT_MAP["screen-capture"].tooltip}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#405fe8] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3552d6] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#c6f527] px-3 py-1.5 text-xs font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer"
                 >
                   <Camera className="h-3.5 w-3.5" />
                   <span>

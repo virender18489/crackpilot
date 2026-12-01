@@ -22,7 +22,7 @@ export const DEEPGRAM_ENDPOINTING_MS = 350;
 export const DEEPGRAM_UTTERANCE_END_MS = 2000;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
 export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
-export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 180; // Sub-500ms trigger once a complete question reaches speech_final
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 950; // 350ms endpointing + 950ms = ~1.3s silence tolerance so brief mid-question pauses never cut off
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
 /** Default microphone distance noise-gate thresholds (dBFS). */
@@ -533,12 +533,16 @@ export class TranscriptAccumulator {
       }
 
       // Buffer `is_final: true` chunks in `currentUtteranceBuffer` across mid-sentence pauses.
-      // When `speech_final: true` arrives on a trailing-incomplete fragment, extend wait (+2.2s).
-      // When `fastCompleteTrigger` is enabled for live Q&A and the question is syntactically complete,
-      // arm the 180ms fast-turn timer so total post-speech TTFW stays within 300-500ms.
+      // When `speech_final: true` arrives on a trailing-incomplete fragment or comma, extend wait (+2.2s).
+      // For complete punctuated sentences, wait FAST_COMPLETE_QUESTION_TRIGGER_MS (950ms post-speech_final,
+      // ~1.3s real silence); for unpunctuated clauses wait SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS (1.6s)
+      // so natural mid-question thinking pauses NEVER cut off the speaker.
       if (speechFinal && this.hasContent()) {
         this.speechFinalAtMs = nowMs;
-        if (hasTrailingIncompleteWord(nextDisplay)) {
+        if (
+          hasTrailingIncompleteWord(nextDisplay) ||
+          /[,;:\u2014-]$/.test(nextDisplay.trim())
+        ) {
           return {
             displayText: nextDisplay,
             didUpdate,
@@ -549,14 +553,21 @@ export class TranscriptAccumulator {
         }
         if (opts?.fastCompleteTrigger) {
           const wordCount = nextDisplay.split(/\s+/).filter(Boolean).length;
-          const looksComplete =
-            /[?]$/.test(nextDisplay) || wordCount >= 4;
-          if (looksComplete) {
+          const endsWithTerminalPunct = /[?!.]$/.test(nextDisplay.trim());
+          if (endsWithTerminalPunct && wordCount >= 4) {
             return {
               displayText: nextDisplay,
               didUpdate,
               shouldFinalizeNow: false,
               silenceTimerActionMs: FAST_COMPLETE_QUESTION_TRIGGER_MS,
+            };
+          }
+          if (wordCount >= 4) {
+            return {
+              displayText: nextDisplay,
+              didUpdate,
+              shouldFinalizeNow: false,
+              silenceTimerActionMs: this.silenceTriggerMs,
             };
           }
         }

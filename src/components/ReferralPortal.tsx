@@ -774,7 +774,7 @@ export function ReferralPortal({
   // =========================================================================
   // 1. DUAL-ROLE LOGIN SCREEN (Crackpilot Management — #0b0e17 / #131826 / #5b46f6)
   // =========================================================================
-  if (subView === "login" || (!portalRole && subView !== "admin_dashboard")) {
+  if (subView === "login" || !portalRole) {
     return (
       <div className="min-h-screen bg-[#0b0e17] text-slate-100 flex flex-col justify-between px-4 py-8">
         <div className="mx-auto w-full max-w-5xl flex items-center justify-between">

@@ -33,13 +33,32 @@ import {
   checkRateLimit,
   getClientIpFromReq,
 } from "../server/securityOps.ts";
-import { findAgentDemoKey, authenticateDemoKey } from "../server/agentStore.ts";
 import {
+  authenticateAgentCredentials,
+  authenticateDemoKey,
+  findAgentByEmail,
+  findAgentDemoKey,
+  revokeAgentSessionToken,
+  updateAgentPassword,
+  verifyAgentSessionToken,
+} from "../server/agentStore.ts";
+import {
+  buildWorkspaceClearCookieHeader,
+  buildWorkspaceSetCookieHeader,
+  getWorkspaceCookieName,
+  parseWorkspaceCookieHeader,
+  registerOrVerifyUserLogin,
+  updateWorkspaceUserPassword,
+  verifyWorkspaceSessionToken,
+} from "../server/userAuthStore.ts";
+import {
+  authenticateOrRegisterFirestoreWorkspaceUser,
   checkAndIncrementFirestoreUsage,
   getFirestoreUserRecord,
   isFirebaseConfigured,
   logFirestoreQa,
   updateFirestoreTargetProfile,
+  updateFirestoreWorkspacePassword,
   upsertFirestoreUser,
   verifyFirestoreToken,
 } from "./_firebase.ts";
@@ -74,12 +93,30 @@ function resolveRoutePath(req: IncomingMessage): { url: URL; route: string } {
   return { url, route: raw.replace(/^\/+|\/+$/g, "") };
 }
 
+function isHttpsRequest(req: IncomingMessage): boolean {
+  const proto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  if (proto.includes("https")) return true;
+  return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+}
+
+function getAuthenticatedWorkspaceUser(req: IncomingMessage) {
+  const cookies = parseWorkspaceCookieHeader(req.headers.cookie);
+  return verifyWorkspaceSessionToken(cookies[getWorkspaceCookieName()]);
+}
+
 export default async function handler(
   req: IncomingMessage,
   res: ServerResponse
 ) {
   applySecurityHeaders(req, res);
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (reqOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
+    res.setHeader("Vary", "Origin");
+  } else {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
   res.setHeader("Content-Type", "application/json");
@@ -156,15 +193,33 @@ export default async function handler(
     }
   }
 
-  // 2. /api/auth/me, /api/auth/logout, /api/auth/login
+  // 2. /api/auth/me, /api/auth/logout, /api/auth/login, /api/auth/update-password
   if (route === "auth/me" && method === "GET") {
+    const verifiedSession = getAuthenticatedWorkspaceUser(req);
+    if (!verifiedSession.valid || !verifiedSession.user) {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          authenticated: false,
+          user: null,
+          token: null,
+          credits: null,
+          pendingCredits: null,
+          profile: null,
+        })
+      );
+      return;
+    }
+    const credits = getOrInitUserTrialCredits(verifiedSession.user.email);
     res.statusCode = 200;
     res.end(
       JSON.stringify({
         ok: true,
-        user: null,
+        authenticated: true,
+        user: verifiedSession.user,
         token: null,
-        credits: null,
+        credits,
         pendingCredits: null,
         profile: null,
       })
@@ -173,29 +228,188 @@ export default async function handler(
   }
 
   if (route === "auth/logout" && method === "POST") {
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    if (bearer) revokeAgentSessionToken(bearer);
+    res.setHeader("Set-Cookie", buildWorkspaceClearCookieHeader(isHttpsRequest(req)));
     res.statusCode = 200;
     res.end(JSON.stringify({ ok: true }));
     return;
   }
 
-  // 2b. /api/auth/login (POST)
+  // 2b. /api/auth/login (POST) — strict password verification + HttpOnly signed cookie
   if (route === "auth/login" && method === "POST") {
-    const body = await readJsonBody<{ email?: string; name?: string }>(req);
-    const cleanEmail = (body.email || "candidate@crackpilot.app").trim();
-    const cleanName = (
-      body.name ||
-      cleanEmail.split("@")[0] ||
-      "Candidate"
-    ).trim();
-    const user = {
-      id: "usr-" + crypto.randomBytes(4).toString("hex"),
-      name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
-      email: cleanEmail,
-      role: "user" as const,
-    };
-    const credits = getOrInitUserTrialCredits(cleanEmail);
+    const body = await readJsonBody<{
+      email?: string;
+      name?: string;
+      password?: string;
+      mode?: "signin" | "signup";
+    }>(req);
+    const cleanEmail = (body.email || "").trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Valid email address is required." }));
+      return;
+    }
+    const authMode = body.mode === "signup" ? "signup" : "signin";
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!password) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Password is required." }));
+      return;
+    }
+
+    const existingAgent = findAgentByEmail(cleanEmail);
+    if (existingAgent && authMode === "signin") {
+      const auth = authenticateAgentCredentials(cleanEmail, password);
+      if (!auth.ok) {
+        res.statusCode = auth.status;
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
+      const agentUser = {
+        id: auth.agent.id,
+        name: auth.agent.name,
+        email: auth.agent.email,
+        role: "agent" as const,
+      };
+      res.setHeader(
+        "Set-Cookie",
+        buildWorkspaceSetCookieHeader(agentUser, isHttpsRequest(req))
+      );
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          authenticated: true,
+          user: agentUser,
+          agentToken: auth.agentToken,
+          token: null,
+        })
+      );
+      return;
+    }
+
+    let verifiedUser: { id: string; name: string; email: string; role: "user" } | null = null;
+    if (isFirebaseConfigured()) {
+      const fbRes = await authenticateOrRegisterFirestoreWorkspaceUser({
+        email: cleanEmail,
+        name: body.name,
+        password,
+        mode: authMode,
+      });
+      if (fbRes.handled) {
+        if (!fbRes.ok) {
+          res.statusCode = fbRes.status;
+          res.end(JSON.stringify({ ok: false, error: fbRes.error }));
+          return;
+        }
+        verifiedUser = fbRes.user;
+      }
+    }
+
+    if (!verifiedUser) {
+      const localRes = registerOrVerifyUserLogin({
+        email: cleanEmail,
+        name: body.name,
+        password,
+        mode: authMode,
+      });
+      if (!localRes.ok) {
+        res.statusCode = localRes.status;
+        res.end(JSON.stringify({ ok: false, error: localRes.error }));
+        return;
+      }
+      verifiedUser = {
+        id: "usr-" + crypto.createHash("sha256").update(cleanEmail).digest("hex").slice(0, 8),
+        name: localRes.user.name,
+        email: localRes.user.email,
+        role: "user",
+      };
+    }
+
+    res.setHeader(
+      "Set-Cookie",
+      buildWorkspaceSetCookieHeader(verifiedUser, isHttpsRequest(req))
+    );
+    const credits = getOrInitUserTrialCredits(verifiedUser.email);
     res.statusCode = 200;
-    res.end(JSON.stringify({ ok: true, user, credits, token: null }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        authenticated: true,
+        user: verifiedUser,
+        credits,
+        token: null,
+      })
+    );
+    return;
+  }
+
+  // 2b-ii. /api/auth/update-password & /api/user/password
+  if ((route === "auth/update-password" || route === "user/password") && method === "POST") {
+    const body = await readJsonBody<{
+      oldPassword?: string;
+      newPassword?: string;
+      confirmNewPassword?: string;
+    }>(req);
+    const oldPassword = typeof body.oldPassword === "string" ? body.oldPassword : "";
+    const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+    const confirmNewPassword =
+      typeof body.confirmNewPassword === "string" ? body.confirmNewPassword : "";
+
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const agentAccount = bearer ? verifyAgentSessionToken(bearer) : null;
+    if (agentAccount) {
+      if (newPassword !== confirmNewPassword) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "New password and confirm password do not match." }));
+        return;
+      }
+      const agentRes = updateAgentPassword({
+        agentId: agentAccount.id,
+        currentPassword: oldPassword,
+        newPassword,
+      });
+      res.statusCode = agentRes.ok ? 200 : 400;
+      res.end(JSON.stringify(agentRes.ok ? { ok: true, message: "Password updated successfully!" } : { ok: false, error: agentRes.error }));
+      return;
+    }
+
+    const verifiedSession = getAuthenticatedWorkspaceUser(req);
+    if (!verifiedSession.valid || !verifiedSession.user) {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, error: "Please sign in to update your password." }));
+      return;
+    }
+
+    if (isFirebaseConfigured()) {
+      const fbPass = await updateFirestoreWorkspacePassword({
+        email: verifiedSession.user.email,
+        oldPassword,
+        newPassword,
+        confirmNewPassword,
+      });
+      if (fbPass.handled) {
+        res.statusCode = fbPass.ok ? 200 : fbPass.status;
+        res.end(JSON.stringify(fbPass.ok ? { ok: true, message: fbPass.message } : { ok: false, error: fbPass.error }));
+        return;
+      }
+    }
+
+    const localPass = updateWorkspaceUserPassword({
+      email: verifiedSession.user.email,
+      oldPassword,
+      newPassword,
+      confirmNewPassword,
+    });
+    res.statusCode = localPass.ok ? 200 : localPass.status;
+    res.end(JSON.stringify(localPass.ok ? { ok: true, message: localPass.message } : { ok: false, error: localPass.error }));
     return;
   }
 

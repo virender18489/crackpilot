@@ -357,6 +357,7 @@ export async function tryApiJson<T>(
   try {
     const resp = await fetch(targetUrl, {
       ...init,
+      credentials: init?.credentials ?? "include",
       signal: init?.signal ?? controller.signal,
     });
     const contentType = (resp.headers.get("content-type") || "").toLowerCase();
@@ -643,19 +644,32 @@ export async function hydrateWorkspaceState(
   }
 
   const res = await tryApiJson<{
+    authenticated?: boolean;
     user?: UserAccount | null;
     token?: SessionTokenState | null;
     profile?: TargetProfile;
     credits?: UserCreditSnapshot | null;
+    pendingCredits?: {
+      minutes: number;
+      captures: number;
+      planType: string;
+      paymentStatus: string;
+    } | null;
   }>("/api/auth/me");
 
   if (res.reachable && res.ok) {
-    const user = res.data.user ?? readStorage<UserAccount>(STORAGE_KEYS.user);
+    // Strictly require server-verified signed session cookie — NEVER trust unverified localStorage user state.
+    const serverUser = res.data.authenticated === true && res.data.user ? res.data.user : null;
+    if (!serverUser) {
+      writeStorage(STORAGE_KEYS.user, null);
+    } else {
+      writeStorage(STORAGE_KEYS.user, serverUser);
+    }
     const serverToken =
       res.data.token && isSessionTokenValid48h(res.data.token)
         ? res.data.token
         : null;
-    const rawToken = skipAuthToken ? null : serverToken ?? savedLocalToken ?? null;
+    const rawToken = skipAuthToken ? null : serverUser ? serverToken ?? savedLocalToken ?? null : null;
     // Never auto-authenticate the software overlay from stale storage/boot snapshots
     const token = rawToken
       ? { ...rawToken, authenticated: false, sessionActive: false }
@@ -667,37 +681,26 @@ export async function hydrateWorkspaceState(
     if (res.data.profile) {
       writeStorage(STORAGE_KEYS.profile, profile);
     }
-    const rawCredits =
-      res.data.credits ??
-      getLocalUserCredits() ??
-      (user ? createInitialClientTrialCredits(user.email) : null);
+    const rawCredits = serverUser
+      ? res.data.credits ??
+        getLocalUserCredits() ??
+        createInitialClientTrialCredits(serverUser.email)
+      : null;
     const credits = rawCredits ? syncUserTrialCreditsClient(rawCredits) : null;
     if (credits) {
       writeStorage(STORAGE_KEYS.credits, credits);
     }
-    return { user, token, profile, credits };
-  }
-
-  const fallbackToken =
-    !skipAuthToken && savedLocalToken
-      ? { ...savedLocalToken, authenticated: false, sessionActive: false }
-      : null;
-  const fallbackUser = readStorage<UserAccount>(STORAGE_KEYS.user);
-  const fallbackCredits =
-    getLocalUserCredits() ??
-    (fallbackUser ? createInitialClientTrialCredits(fallbackUser.email) : null);
-  if (fallbackCredits) {
-    writeStorage(STORAGE_KEYS.credits, fallbackCredits);
+    return { user: serverUser, token, profile, credits };
   }
 
   return {
-    user: fallbackUser,
-    token: fallbackToken,
+    user: null,
+    token: null,
     profile: normalizeProfileRecord(
       readStorage<TargetProfile>(STORAGE_KEYS.profile),
       defaultProfile
     ),
-    credits: fallbackCredits,
+    credits: null,
   };
 }
 
@@ -705,10 +708,9 @@ export async function loginAccount(params: {
   email: string;
   name?: string;
   password?: string;
+  mode?: "signin" | "signup";
 }): Promise<UserAccount> {
   const cleanEmail = params.email.trim();
-  const cleanName = (params.name?.trim() || cleanEmail.split("@")[0] || "Candidate").trim();
-  const formattedName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
 
   const res = await tryApiJson<{
     ok?: boolean;
@@ -724,48 +726,34 @@ export async function loginAccount(params: {
       email: cleanEmail,
       name: params.name?.trim(),
       password: params.password,
+      mode: params.mode || "signin",
     }),
   });
 
-  if (res.reachable) {
-    if (!res.ok || !res.data.user) {
-      const msg = res.data.error || "Sign in failed.";
-      console.error("[Crackpilot Auth] /api/auth/login rejected:", res.status, msg);
-      throw new Error(msg);
-    }
-    if (res.data.agentToken) {
-      setAgentBearerToken(res.data.agentToken);
-    } else {
-      setAgentBearerToken(null);
-    }
-    writeStorage(STORAGE_KEYS.user, res.data.user);
-    const credits = syncUserTrialCreditsClient(
-      res.data.credits ?? createInitialClientTrialCredits(res.data.user.email)
-    );
-    saveLocalUserCredits(credits);
-    if (res.data.token && isSessionTokenValid48h(res.data.token)) {
-      writeStorage(STORAGE_KEYS.token, res.data.token);
-      broadcastLocalSync({ type: "token_generated", token: res.data.token });
-    }
-    return res.data.user;
+  if (!res.reachable) {
+    throw new Error("Authentication server is unreachable. Please check your connection and try again.");
   }
 
-  // Static deployment (e.g. Vercel) seamless local account session fallback
-  const localUser: UserAccount = {
-    id: `usr-${randomHex(8).toLowerCase()}`,
-    name: formattedName,
-    email: cleanEmail,
-    role: "user",
-  };
-  writeStorage(STORAGE_KEYS.user, localUser);
-  const existingLocal = getLocalUserCredits();
-  const initialCredits =
-    existingLocal && existingLocal.email === cleanEmail.toLowerCase()
-      ? existingLocal
-      : createInitialClientTrialCredits(cleanEmail);
-  saveLocalUserCredits(initialCredits);
-  console.info("[Crackpilot Auth] Created local session for:", cleanEmail);
-  return localUser;
+  if (!res.ok || !res.data.user) {
+    const msg = res.data.error || "Sign in failed.";
+    console.error("[Crackpilot Auth] /api/auth/login rejected:", res.status, msg);
+    throw new Error(msg);
+  }
+  if (res.data.agentToken) {
+    setAgentBearerToken(res.data.agentToken);
+  } else {
+    setAgentBearerToken(null);
+  }
+  writeStorage(STORAGE_KEYS.user, res.data.user);
+  const credits = syncUserTrialCreditsClient(
+    res.data.credits ?? createInitialClientTrialCredits(res.data.user.email)
+  );
+  saveLocalUserCredits(credits);
+  if (res.data.token && isSessionTokenValid48h(res.data.token)) {
+    writeStorage(STORAGE_KEYS.token, res.data.token);
+    broadcastLocalSync({ type: "token_generated", token: res.data.token });
+  }
+  return res.data.user;
 }
 
 export async function logoutAccount(): Promise<void> {

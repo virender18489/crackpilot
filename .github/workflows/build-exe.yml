@@ -24,6 +24,16 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Sync package version from Git tag
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v(\d+\.\d+\.\d+.*)$') {
+            $ver = $Matches[1]
+            npm version $ver --no-git-tag-version --allow-same-version
+            Write-Host "Stamped package.json version to $ver"
+          }
+
       - name: Build Windows Installer (.exe)
         run: npm run dist -- --publish never
         env:

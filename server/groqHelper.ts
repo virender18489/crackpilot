@@ -10,11 +10,10 @@ export const GROQ_CHAT_COMPLETIONS_URL =
 export const DEFAULT_GROQ_CHAT_MODEL = "qwen/qwen3.8-27b";
 
 export const PREFERRED_GROQ_MODELS = [
-  "llama-3.1-8b-instant",
   "qwen/qwen3.8-27b",
-  "llama-3.3-70b-versatile",
   "openai/gpt-oss-20b",
   "openai/gpt-oss-120b",
+  "llama-3.3-70b-versatile",
 ] as const;
 
 const NON_CHAT_MODEL_PATTERN =
@@ -294,6 +293,14 @@ export async function streamGroqChatCompletion(
     });
 
     while (true) {
+      if (params.signal?.aborted) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors
+        }
+        throw new DOMException("Aborted", "AbortError");
+      }
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });

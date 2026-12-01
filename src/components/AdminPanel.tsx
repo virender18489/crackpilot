@@ -310,10 +310,6 @@ export function AdminPanel({
           window.setTimeout(() => onRedirectDashboard(), 700);
           return;
         }
-        if (currentUser && isOwnerUserEmail(currentUser.email)) {
-          setAuthenticated(true);
-          setAdminSubject(currentUser.email);
-        }
         setAuthLoading(false);
         return;
       }

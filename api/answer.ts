@@ -12,6 +12,7 @@ import {
 import {
   createQuoteStripEmitter,
   streamGroqChatCompletion,
+  warmGroqConnection,
 } from "../server/groqHelper.ts";
 import {
   type MatchableKnowledgeEntry,
@@ -35,6 +36,7 @@ import {
   checkAndIncrementFirestoreUsage,
   isFirebaseConfigured,
   logFirestoreQa,
+  prepareFirestoreUsageGate,
 } from "./_firebase.ts";
 
 interface AnswerBody {
@@ -166,12 +168,23 @@ export default async function handler(
 ) {
   applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
 
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
     res.end();
+    return;
+  }
+
+  if (req.method === "GET") {
+    const groqKey = readCleanKey("GROQ_API_KEY");
+    if (groqKey) {
+      await warmGroqConnection(groqKey);
+    }
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ ok: true, warmed: Boolean(groqKey) }));
     return;
   }
 
@@ -240,15 +253,15 @@ export default async function handler(
   }
 
   const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
-  if (
+  const requiresFirestoreGate = Boolean(
     effectiveToken &&
-    !effectiveToken.toUpperCase().startsWith("DEMO-") &&
-    isFirebaseConfigured()
-  ) {
-    const usageResult = await checkAndIncrementFirestoreUsage(
-      effectiveToken,
-      normalizedImage ? "capture" : "answer"
-    );
+      !effectiveToken.toUpperCase().startsWith("DEMO-") &&
+      isFirebaseConfigured()
+  );
+
+  // Vision / screen-capture calls verify & increment capture quota before invoking multimodal inference.
+  if (normalizedImage && requiresFirestoreGate) {
+    const usageResult = await checkAndIncrementFirestoreUsage(effectiveToken, "capture");
     if (!usageResult.allowed) {
       res.statusCode = usageResult.status;
       res.setHeader("Content-Type", "application/json");
@@ -262,20 +275,34 @@ export default async function handler(
     }
   }
 
-  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-  res.setHeader("Cache-Control", "no-cache, no-transform");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.setHeader("Content-Encoding", "none");
-  if (typeof (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders === "function") {
-    (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders?.();
-  }
-
   const startedAt = Date.now();
   let firstChunkLogged = false;
   let accumulatedAnswer = "";
   let loggedEngine = normalizedImage ? "vision" : "ai";
   let qaLogged = false;
+  let headersOpened = false;
+  let quotaAllowed = !requiresFirestoreGate || Boolean(normalizedImage);
+  let quotaDenied = false;
+  let commitUsagePromise: Promise<void> | null = null;
+  const bufferedEvents: Array<Record<string, unknown>> = [];
+  const llmAbortController = new AbortController();
+
+  const openSseHeaders = () => {
+    if (headersOpened) return;
+    headersOpened = true;
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.setHeader("Content-Encoding", "none");
+    if (typeof (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders === "function") {
+      (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders?.();
+    }
+  };
+
+  if (quotaAllowed) {
+    openSseHeaders();
+  }
 
   const flushQaLog = () => {
     if (qaLogged || !isFirebaseConfigured()) return;
@@ -292,7 +319,7 @@ export default async function handler(
     });
   };
 
-  const sendEvent = (payload: Record<string, unknown>) => {
+  const writeSsePayload = (payload: Record<string, unknown>) => {
     const meta = payload.meta as { engine?: string } | undefined;
     if (meta?.engine) {
       loggedEngine = String(meta.engine);
@@ -319,6 +346,59 @@ export default async function handler(
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
+  const quotaGatePromise = !normalizedImage && requiresFirestoreGate
+    ? prepareFirestoreUsageGate(effectiveToken, "answer").then((gate) => {
+        if (!gate.allowed) {
+          quotaDenied = true;
+          llmAbortController.abort();
+          return gate;
+        }
+        quotaAllowed = true;
+        openSseHeaders();
+        commitUsagePromise = gate.commitIncrement();
+        while (bufferedEvents.length > 0) {
+          const next = bufferedEvents.shift();
+          if (next) writeSsePayload(next);
+        }
+        return gate;
+      })
+    : null;
+
+  const sendEvent = (payload: Record<string, unknown>) => {
+    if (quotaDenied) return;
+    if (!quotaAllowed) {
+      bufferedEvents.push(payload);
+      return;
+    }
+    openSseHeaders();
+    writeSsePayload(payload);
+  };
+
+  const finishSseResponse = async () => {
+    if (quotaGatePromise) {
+      const gate = await quotaGatePromise;
+      if (!gate.allowed) {
+        if (!headersOpened) {
+          res.statusCode = gate.status;
+          res.setHeader("Content-Type", "application/json");
+          res.end(
+            JSON.stringify({
+              error: gate.reason,
+              quota: gate.quota,
+            })
+          );
+        } else {
+          res.end();
+        }
+        return;
+      }
+    }
+    if (commitUsagePromise) {
+      await commitUsagePromise;
+    }
+    res.end();
+  };
+
   // MULTIMODAL VISION ROUTE: Never send screenshot payloads to a text-only LLM
   if (normalizedImage) {
     await streamScreenVisionSSE({
@@ -328,7 +408,7 @@ export default async function handler(
       sendEvent,
     });
     flushQaLog();
-    res.end();
+    await finishSseResponse();
     return;
   }
 
@@ -349,7 +429,7 @@ export default async function handler(
       text: knowledgeMatch.entry.answer,
     });
     sendEvent({ done: true });
-    res.end();
+    await finishSseResponse();
     return;
   }
 
@@ -423,7 +503,7 @@ export default async function handler(
   let streamedAnyChunk = false;
 
   // Pipeline A (Priority 1): Groq with dynamic active chat model lookup
-  if (groqKey) {
+  if (groqKey && !quotaDenied) {
     try {
       const { emittedChars } = await streamGroqChatCompletion({
         apiKey: groqKey,
@@ -437,6 +517,7 @@ export default async function handler(
         presencePenalty: 0.3,
         maxTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
         preferFastModel: Boolean(body.fastMode) || (!isCodeReq && !useDsaFollowUp),
+        signal: llmAbortController.signal,
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
         },
@@ -448,24 +529,33 @@ export default async function handler(
 
       if (emittedChars > 0) {
         sendEvent({ done: true });
-        res.end();
+        await finishSseResponse();
         return;
       }
     } catch (groqErr) {
+      if (quotaDenied) {
+        await finishSseResponse();
+        return;
+      }
       console.warn(
         "[/api/answer] Groq failed, silently falling back to next provider:",
         groqErr instanceof Error ? groqErr.message : String(groqErr)
       );
       if (streamedAnyChunk) {
         sendEvent({ done: true });
-        res.end();
+        await finishSseResponse();
         return;
       }
     }
   }
 
+  if (quotaDenied) {
+    await finishSseResponse();
+    return;
+  }
+
   // Priority 2: OpenAI (if configured)
-  if (openaiKey && openaiKey.startsWith("sk-")) {
+  if (openaiKey && openaiKey.startsWith("sk-") && !quotaDenied) {
     try {
       const emittedChars = await streamOpenAICompatible({
         url: "https://api.openai.com/v1/chat/completions",
@@ -481,7 +571,7 @@ export default async function handler(
       });
       if (emittedChars > 0) {
         sendEvent({ done: true });
-        res.end();
+        await finishSseResponse();
         return;
       }
     } catch (openaiErr) {
@@ -491,14 +581,14 @@ export default async function handler(
       );
       if (streamedAnyChunk) {
         sendEvent({ done: true });
-        res.end();
+        await finishSseResponse();
         return;
       }
     }
   }
 
   // Pipeline B (Mandatory Silent Fallback): Gemini
-  if (geminiKey) {
+  if (geminiKey && !quotaDenied) {
     try {
       const { model, stream } = await generateContentStreamResilient({
         contents: userPrompt,
@@ -516,13 +606,14 @@ export default async function handler(
         sendEvent({ chunk: cleanText, text: cleanText });
       });
       for await (const chunk of stream) {
+        if (quotaDenied) break;
         if (chunk.text) {
           geminiQuoteStripper.push(chunk.text);
         }
       }
       geminiQuoteStripper.flush();
       sendEvent({ done: true });
-      res.end();
+      await finishSseResponse();
       return;
     } catch (geminiErr) {
       console.error(
@@ -534,7 +625,7 @@ export default async function handler(
 
   if (streamedAnyChunk) {
     sendEvent({ done: true });
-    res.end();
+    await finishSseResponse();
     return;
   }
 
@@ -543,5 +634,5 @@ export default async function handler(
       ? "No AI provider key is configured on the server. Add GROQ_API_KEY or GEMINI_API_KEY and try again."
       : "AI answer service is temporarily busy. Please resend your question.",
   });
-  res.end();
+  await finishSseResponse();
 }

@@ -60,8 +60,13 @@ import {
 } from "./server/workspaceDataStore.ts";
 import {
   recordUserAuthActivity,
+  buildWorkspaceClearCookieHeader,
+  buildWorkspaceSetCookieHeader,
+  getWorkspaceCookieName,
+  parseWorkspaceCookieHeader,
   registerOrVerifyUserLogin,
   updateWorkspaceUserPassword,
+  verifyWorkspaceSessionToken,
 } from "./server/userAuthStore.ts";
 import { shouldBackendIgnoreTranscript } from "./src/lib/questionFilter.ts";
 import type {
@@ -174,13 +179,16 @@ import {
   listFirestoreAdminUsers,
   logFirestoreQa,
   pingFirestore,
+  prepareFirestoreUsageGate,
   syncFirestoreRemainingSeconds,
   syncFirestoreUserToken,
   updateFirestoreTargetProfile,
   updateFirestoreUserPayment,
   updateFirestoreUserStatus,
+  updateFirestoreWorkspacePassword,
   upsertFirestoreUser,
   verifyFirestoreToken,
+  authenticateOrRegisterFirestoreWorkspaceUser,
 } from "./api/_firebase.ts";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -621,12 +629,33 @@ async function startServer() {
     return Number.isFinite(expMs) && Date.now() >= expMs;
   };
 
-  // Auth routes
-  app.get("/api/auth/me", (_req, res) => {
+  // Auth routes (strict signed HttpOnly cookie verification; no cross-browser state leak)
+  const getVerifiedCookieUser = (req: express.Request) => {
+    const cookies = parseWorkspaceCookieHeader(req.headers.cookie);
+    return verifyWorkspaceSessionToken(cookies[getWorkspaceCookieName()]);
+  };
+
+  app.get("/api/auth/me", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const cookieSession = getVerifiedCookieUser(req);
+    if (!cookieSession.valid || !cookieSession.user) {
+      res.json({
+        ok: true,
+        authenticated: false,
+        user: null,
+        token: null,
+        credits: null,
+        pendingCredits: null,
+        profile: null,
+      });
+      return;
+    }
+
+    const sessionUser = cookieSession.user;
     if (activeToken && isTokenExpired48h(activeToken)) {
       activeToken = null;
     }
-    const emailKey = (currentUser?.email || "").trim().toLowerCase();
+    const emailKey = sessionUser.email.trim().toLowerCase();
     const pendingCredits = emailKey ? userPendingCredits.get(emailKey) ?? null : null;
     const acc = activeToken ? findAccountByToken(activeToken.token) : null;
     const managedByEmail = emailKey ? findAccountByEmail(emailKey) : null;
@@ -651,7 +680,9 @@ async function startServer() {
       : null;
 
     res.json({
-      user: currentUser,
+      ok: true,
+      authenticated: true,
+      user: sessionUser,
       token: activeToken
         ? { ...activeToken, quota: acc ? buildQuotaSnapshot(acc) : undefined }
         : null,
@@ -698,7 +729,7 @@ async function startServer() {
     });
   });
 
-  app.post("/api/auth/login", (req, res) => {
+  app.post("/api/auth/login", async (req, res) => {
     const ip = getClientIp(req);
     const rl = checkRateLimit({ key: `auth-login:${ip}`, limit: 25, windowMs: 5 * 60_000 });
     if (!rl.allowed) {
@@ -707,16 +738,25 @@ async function startServer() {
       res.status(429).json({ ok: false, error: "Too many login attempts. Please try again later." });
       return;
     }
-    const { email, name, password } = req.body as {
+    const { email, name, password, mode } = req.body as {
       email?: string;
       name?: string;
       password?: string;
+      mode?: "signin" | "signup";
     };
-    const cleanEmail = (email || "candidate@crackpilot.app").trim();
+    const cleanEmail = (email || "").trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      res.status(400).json({ ok: false, error: "Valid email address is required." });
+      return;
+    }
+    const authMode = mode === "signup" ? "signup" : "signin";
+    const isHttps =
+      req.secure ||
+      String(req.headers["x-forwarded-proto"] || "").toLowerCase().includes("https");
 
     // Check if this email belongs to an Agent Partner account
     const existingAgent = findAgentByEmail(cleanEmail);
-    if (existingAgent) {
+    if (existingAgent && authMode === "signin") {
       const auth = authenticateAgentCredentials(cleanEmail, password || "");
       if (!auth.ok) {
         res.status(auth.status).json({ ok: false, error: auth.error });
@@ -728,9 +768,22 @@ async function startServer() {
         email: auth.agent.email,
         role: "agent",
       };
+      res.setHeader(
+        "Set-Cookie",
+        buildWorkspaceSetCookieHeader(
+          {
+            id: auth.agent.id,
+            name: auth.agent.name,
+            email: auth.agent.email,
+            role: "agent",
+          },
+          isHttps
+        )
+      );
       // Never auto-generate a CP auth token on login
       res.json({
         ok: true,
+        authenticated: true,
         user: currentUser,
         agentToken: auth.agentToken,
         token: null,
@@ -746,22 +799,47 @@ async function startServer() {
       "Candidate"
     ).trim();
 
-    const credCheck = registerOrVerifyUserLogin({
-      email: cleanEmail,
-      name: cleanName,
-      password,
-    });
-    if (!credCheck.ok) {
-      res.status(credCheck.status).json({ ok: false, error: credCheck.error });
-      return;
+    let verifiedSessionUser: { id: string; name: string; email: string; role: "user" } | null = null;
+    if (isFirebaseConfigured()) {
+      const fbCheck = await authenticateOrRegisterFirestoreWorkspaceUser({
+        email: cleanEmail,
+        name: cleanName,
+        password,
+        mode: authMode,
+      });
+      if (fbCheck.handled) {
+        if (!fbCheck.ok) {
+          res.status(fbCheck.status).json({ ok: false, error: fbCheck.error });
+          return;
+        }
+        verifiedSessionUser = fbCheck.user;
+      }
     }
 
-    currentUser = {
-      id: managed?.id || "usr-" + crypto.randomBytes(4).toString("hex"),
-      name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
-      email: cleanEmail,
-      role: "user",
-    };
+    if (!verifiedSessionUser) {
+      const credCheck = registerOrVerifyUserLogin({
+        email: cleanEmail,
+        name: cleanName,
+        password,
+        mode: authMode,
+      });
+      if (!credCheck.ok) {
+        res.status(credCheck.status).json({ ok: false, error: credCheck.error });
+        return;
+      }
+      verifiedSessionUser = {
+        id: managed?.id || "usr-" + crypto.randomBytes(4).toString("hex"),
+        name: credCheck.user.name,
+        email: cleanEmail,
+        role: "user",
+      };
+    }
+
+    currentUser = verifiedSessionUser;
+    res.setHeader(
+      "Set-Cookie",
+      buildWorkspaceSetCookieHeader(verifiedSessionUser, isHttps)
+    );
 
     // Initialize or sync recurring 5-min free trial (never downgrading existing paid users)
     const credits = getOrInitUserTrialCredits(cleanEmail, {
@@ -795,6 +873,7 @@ async function startServer() {
 
     res.json({
       ok: true,
+      authenticated: true,
       user: currentUser,
       credits,
       token: validExistingToken,
@@ -806,6 +885,10 @@ async function startServer() {
     if (bearer) {
       revokeAgentSessionToken(bearer);
     }
+    const isHttps =
+      req.secure ||
+      String(req.headers["x-forwarded-proto"] || "").toLowerCase().includes("https");
+    res.setHeader("Set-Cookie", buildWorkspaceClearCookieHeader(isHttps));
     currentUser = null;
     res.json({ ok: true });
   });
@@ -2011,7 +2094,7 @@ async function startServer() {
     res.json({ ok: true, ticket: result.ticket });
   });
 
-  const handleWorkspaceUpdatePassword = (
+  const handleWorkspaceUpdatePassword = async (
     req: express.Request,
     res: express.Response
   ) => {
@@ -2079,13 +2162,34 @@ async function startServer() {
       return;
     }
 
-    const activeEmail = String(currentUser?.email || "").trim();
+    const cookieSession = getVerifiedCookieUser(req);
+    const activeEmail = String(
+      (cookieSession.valid && cookieSession.user?.email) || ""
+    ).trim();
     if (!activeEmail) {
       res.status(401).json({
         ok: false,
         error: "Please sign in to update your password.",
       });
       return;
+    }
+
+    if (isFirebaseConfigured()) {
+      const fbPass = await updateFirestoreWorkspacePassword({
+        email: activeEmail,
+        oldPassword,
+        newPassword,
+        confirmNewPassword,
+      });
+      if (fbPass.handled) {
+        if (!fbPass.ok) {
+          res.status(fbPass.status).json({ ok: false, error: fbPass.error });
+          return;
+        }
+        recordUserAuthActivity(activeEmail, "Password Updated");
+        res.json({ ok: true, message: fbPass.message });
+        return;
+      }
     }
 
     const result = updateWorkspaceUserPassword({
@@ -3493,7 +3597,14 @@ async function startServer() {
     }
 
     const effectiveToken = (token || activeToken?.token || "").trim();
-    if (effectiveToken.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(effectiveToken)) {
+    const isDemoAccount = Boolean(
+      effectiveToken.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(effectiveToken)
+    );
+    const useParallelFirestoreGate = Boolean(
+      effectiveToken && !isDemoAccount && isFirebaseConfigured()
+    );
+
+    if (isDemoAccount) {
       const demoCheck = consumeDemoQuestion(effectiveToken);
       if (!demoCheck.allowed) {
         res.status(429).json({
@@ -3508,18 +3619,7 @@ async function startServer() {
         tokenValue: effectiveToken,
         quota: demoCheck.quota,
       });
-    } else if (effectiveToken && isFirebaseConfigured()) {
-      const fbCheck = await checkAndIncrementFirestoreUsage(effectiveToken, "answer");
-      if (!fbCheck.allowed) {
-        res.status(fbCheck.status).json({ error: fbCheck.reason, quota: fbCheck.quota });
-        return;
-      }
-      broadcastEvent({
-        type: "quota_updated",
-        tokenValue: effectiveToken,
-        quota: fbCheck.quota,
-      });
-    } else {
+    } else if (!useParallelFirestoreGate) {
       const quotaCheck = checkQuotaForAction(effectiveToken, "answer");
       if (!quotaCheck.allowed) {
         res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
@@ -3537,20 +3637,34 @@ async function startServer() {
       }
     }
 
-    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache, no-transform");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    res.setHeader("Content-Encoding", "none");
-    res.flushHeaders();
-
     const startedAt = Date.now();
     let firstChunkLogged = false;
     let accumulatedAnswer = "";
     let loggedEngine = "ai";
     let qaLogged = false;
+    let headersOpened = false;
+    let quotaAllowed = !useParallelFirestoreGate;
+    let quotaDenied = false;
+    let commitUsagePromise: Promise<void> | null = null;
+    const bufferedEvents: Array<Record<string, unknown>> = [];
+    const llmAbortController = new AbortController();
 
-    const sendEvent = (payload: Record<string, unknown>) => {
+    const openSseHeaders = () => {
+      if (headersOpened) return;
+      headersOpened = true;
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.setHeader("Content-Encoding", "none");
+      res.flushHeaders();
+    };
+
+    if (quotaAllowed) {
+      openSseHeaders();
+    }
+
+    const writeSsePayload = (payload: Record<string, unknown>) => {
       const meta = payload.meta as { engine?: string } | undefined;
       if (meta?.engine) {
         loggedEngine = String(meta.engine);
@@ -3587,6 +3701,57 @@ async function startServer() {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
+    const quotaGatePromise = useParallelFirestoreGate
+      ? prepareFirestoreUsageGate(effectiveToken, "answer").then((gate) => {
+          if (!gate.allowed) {
+            quotaDenied = true;
+            llmAbortController.abort();
+            return gate;
+          }
+          quotaAllowed = true;
+          openSseHeaders();
+          commitUsagePromise = gate.commitIncrement();
+          broadcastEvent({
+            type: "quota_updated",
+            tokenValue: effectiveToken,
+            quota: gate.quota,
+          });
+          while (bufferedEvents.length > 0) {
+            const next = bufferedEvents.shift();
+            if (next) writeSsePayload(next);
+          }
+          return gate;
+        })
+      : null;
+
+    const sendEvent = (payload: Record<string, unknown>) => {
+      if (quotaDenied) return;
+      if (!quotaAllowed) {
+        bufferedEvents.push(payload);
+        return;
+      }
+      openSseHeaders();
+      writeSsePayload(payload);
+    };
+
+    const finishSseResponse = async () => {
+      if (quotaGatePromise) {
+        const gate = await quotaGatePromise;
+        if (!gate.allowed) {
+          if (!headersOpened) {
+            res.status(gate.status).json({ error: gate.reason, quota: gate.quota });
+          } else {
+            res.end();
+          }
+          return;
+        }
+      }
+      if (commitUsagePromise) {
+        await commitUsagePromise;
+      }
+      res.end();
+    };
+
     // Priority 0: Knowledge Engine Custom Q&A Match (exact or paraphrased)
     const serverScopedKnowledge = getScopedKnowledgeEntries(effectiveToken);
     const mergedKnowledgeMap = new Map<string, MatchableKnowledgeEntry>();
@@ -3619,7 +3784,7 @@ async function startServer() {
         text: knowledgeMatch.entry.answer,
       });
       sendEvent({ done: true });
-      res.end();
+      await finishSseResponse();
       return;
     }
 
@@ -3706,7 +3871,7 @@ async function startServer() {
       groqKey && !/your_|placeholder/i.test(groqKey) ? groqKey : "";
 
     // Pipeline A: Groq with dynamic active chat model lookup
-    if (validGroqKey) {
+    if (validGroqKey && !quotaDenied) {
       try {
         const { emittedChars } = await streamGroqChatCompletion({
           apiKey: validGroqKey,
@@ -3720,6 +3885,7 @@ async function startServer() {
           presencePenalty: 0.3,
           maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
           preferFastModel: Boolean(fastMode) || (!isCodeReq && !isDsaFollowUp),
+          signal: llmAbortController.signal,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
           },
@@ -3730,24 +3896,33 @@ async function startServer() {
         });
         if (emittedChars > 0) {
           sendEvent({ done: true });
-          res.end();
+          await finishSseResponse();
           return;
         }
       } catch (groqErr) {
+        if (quotaDenied) {
+          await finishSseResponse();
+          return;
+        }
         console.warn(
           "[/api/answer] Groq failed, silently falling back to next provider:",
           groqErr instanceof Error ? groqErr.message : String(groqErr)
         );
         if (streamedAnyChunk) {
           sendEvent({ done: true });
-          res.end();
+          await finishSseResponse();
           return;
         }
       }
     }
 
+    if (quotaDenied) {
+      await finishSseResponse();
+      return;
+    }
+
     // Priority 2: OpenAI (if configured)
-    if (hasOpenAIKey()) {
+    if (hasOpenAIKey() && !quotaDenied) {
       try {
         const openaiRes = await fetch(
           "https://api.openai.com/v1/chat/completions",
@@ -3823,7 +3998,7 @@ async function startServer() {
 
         if (emittedChars > 0) {
           sendEvent({ done: true });
-          res.end();
+          await finishSseResponse();
           return;
         }
       } catch (openaiErr) {
@@ -3833,53 +4008,59 @@ async function startServer() {
         );
         if (streamedAnyChunk) {
           sendEvent({ done: true });
-          res.end();
+          await finishSseResponse();
           return;
         }
       }
     }
 
     // Pipeline B (Mandatory Silent Fallback): Gemini
-    try {
-      const { model, stream } = await generateContentStreamResilient({
-        contents: userPrompt,
-        config: {
-          systemInstruction: systemPrompt,
-          temperature: HUMAN_STYLE_TEMPERATURE,
-          topP: 0.9,
-          maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      });
-      sendEvent({ meta: { engine: "gemini", model } });
-      const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
-        streamedAnyChunk = true;
-        sendEvent({ chunk: cleanText, text: cleanText });
-      });
+    if (!quotaDenied) {
+      try {
+        const { model, stream } = await generateContentStreamResilient({
+          contents: userPrompt,
+          config: {
+            systemInstruction: systemPrompt,
+            temperature: HUMAN_STYLE_TEMPERATURE,
+            topP: 0.9,
+            maxOutputTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        });
+        sendEvent({ meta: { engine: "gemini", model } });
+        const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+          streamedAnyChunk = true;
+          sendEvent({ chunk: cleanText, text: cleanText });
+        });
 
-      for await (const chunk of stream) {
-        if (chunk.text) {
-          geminiQuoteStripper.push(chunk.text);
+        for await (const chunk of stream) {
+          if (quotaDenied) break;
+          if (chunk.text) {
+            geminiQuoteStripper.push(chunk.text);
+          }
         }
-      }
-      geminiQuoteStripper.flush();
-      sendEvent({ done: true });
-      res.end();
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Failed to generate answer.";
-      console.error("[/api/answer] All answer providers failed:", message);
-      if (streamedAnyChunk) {
+        geminiQuoteStripper.flush();
         sendEvent({ done: true });
-        res.end();
-        return;
+        await finishSseResponse();
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : "Failed to generate answer.";
+        console.error("[/api/answer] All answer providers failed:", message);
+        if (streamedAnyChunk) {
+          sendEvent({ done: true });
+          await finishSseResponse();
+          return;
+        }
+        sendEvent({
+          error:
+            "AI answer service is temporarily unavailable. Please verify your GROQ_API_KEY or GEMINI_API_KEY and try again.",
+        });
+        await finishSseResponse();
       }
-      sendEvent({
-        error:
-          "AI answer service is temporarily unavailable. Please verify your GROQ_API_KEY or GEMINI_API_KEY and try again.",
-      });
-      res.end();
+      return;
     }
+
+    await finishSseResponse();
   };
 
   app.post("/api/answer", handleStreamingInterviewAnswer);

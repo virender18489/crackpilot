@@ -194,6 +194,7 @@ export default function App() {
     getPortalSubViewFromLocation
   );
   const [user, setUser] = useState<UserAccount | null>(null);
+  const [authHydrated, setAuthHydrated] = useState(false);
   const [tokenState, setTokenState] = useState<SessionTokenState | null>(null);
   const [userCredits, setUserCredits] = useState<UserCreditSnapshot | null>(null);
   const [pendingCredits, setPendingCredits] = useState<{
@@ -210,6 +211,16 @@ export default function App() {
   const [pendingScrollSection, setPendingScrollSection] = useState<string | null>(
     null
   );
+
+  // Strict URL guard: if an unauthenticated user hits /dashboard/*, rewrite browser URL cleanly to /login
+  useEffect(() => {
+    if (!authHydrated) return;
+    if (view === "dashboard" && !user && typeof window !== "undefined" && !isDesktopApp()) {
+      if (window.location.pathname !== "/login") {
+        window.history.replaceState({}, "", "/login");
+      }
+    }
+  }, [authHydrated, view, user]);
 
   // Keep view synced with browser Back/Forward navigation
   useEffect(() => {
@@ -265,6 +276,8 @@ export default function App() {
                 : "agent"
             );
           }
+        } else {
+          setUser(null);
         }
         if (!startsInSoftware && state.token && isSessionTokenValid48h(state.token)) {
           setTokenState(state.token);
@@ -276,6 +289,9 @@ export default function App() {
       })
       .catch((err) => {
         console.error("[Crackpilot App] Workspace hydration failed:", err);
+      })
+      .finally(() => {
+        if (active) setAuthHydrated(true);
       });
 
     // Also hydrate pendingCredits & userCredits from /api/auth/me if API is available
@@ -435,8 +451,21 @@ export default function App() {
     navigateClean("landing", "/");
   };
 
-  // Restrict agents from accessing /admin license console
+  // Restrict agents from accessing /admin license console, and wait for session hydration cleanly
   if (view === "admin") {
+    if (!authHydrated) {
+      return (
+        <div className="min-h-screen bg-[#050709] text-white flex items-center justify-center p-6">
+          <div className="text-center space-y-3">
+            <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-lg bg-[#c6f527] text-sm font-extrabold text-[#050709]">
+              C
+            </div>
+            <p className="text-sm font-semibold text-white">Verifying session...</p>
+            <p className="text-xs text-zinc-400">Checking Crackpilot admin clearance</p>
+          </div>
+        </div>
+      );
+    }
     if (user?.role === "agent") {
       return (
         <Dashboard
@@ -533,6 +562,43 @@ export default function App() {
   }
 
   if (view === "dashboard") {
+    if (!authHydrated) {
+      return (
+        <div className="min-h-screen bg-[#050709] text-white flex items-center justify-center p-6">
+          <div className="text-center space-y-3">
+            <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-lg bg-[#c6f527] text-sm font-extrabold text-[#050709]">
+              C
+            </div>
+            <p className="text-sm font-semibold text-white">Verifying session...</p>
+            <p className="text-xs text-zinc-400">Checking Crackpilot login status</p>
+          </div>
+        </div>
+      );
+    }
+
+    if (!user) {
+      return (
+        <LoginView
+          notice="Please sign in with your email and saved password to access the Dashboard."
+          onBackHome={() => navigateClean("landing", "/")}
+          onLoginSuccess={(loggedInUser) => {
+            setUser(loggedInUser);
+            void fetchUserCredits(loggedInUser.email, tokenState?.token).then(
+              setUserCredits
+            );
+            if (loggedInUser.role === "agent") {
+              setDashboardTab("agent");
+              navigateClean("dashboard", "/dashboard/agent");
+            } else {
+              navigateClean("dashboard", getDashboardTabPath(dashboardTab));
+            }
+          }}
+          onLaunchSoftware={() => setView("software")}
+          onOpenReferralPortal={() => openPortalPath("/portal/login")}
+        />
+      );
+    }
+
     const resolvedTab: DashboardTab =
       user?.role === "agent" &&
       !AGENT_SIDEBAR_TABS.includes(

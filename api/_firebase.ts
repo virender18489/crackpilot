@@ -240,7 +240,8 @@ function initFirebaseAdminOnce(): Firestore | null {
 
     firestoreInstance = getFirestore(firebaseApp);
     try {
-      firestoreInstance.settings({ ignoreUndefinedProperties: true });
+      // Use HTTP/REST instead of gRPC so Vercel Serverless cold starts avoid ~1.5s-2.5s gRPC channel init delay.
+      firestoreInstance.settings({ ignoreUndefinedProperties: true, preferRest: true });
     } catch {
       // Ignore if Firestore settings were already locked on warm start
     }
@@ -804,14 +805,19 @@ export async function verifyFirestoreToken(token: string): Promise<
 }
 
 /**
- * Checks Firestore quota and atomically increments `promptsUsed` (and optional `capturesUsed`)
- * via `FieldValue.increment(1)` so usage persists permanently across restarts and devices.
+ * Verifies live Firestore quota in a single read and returns a deferred `commitIncrement`
+ * writer so `/api/answer` can run quota verification + Groq streaming in parallel and persist
+ * usage before closing the response without blocking Time-To-First-Word.
  */
-export async function checkAndIncrementFirestoreUsage(
+export async function prepareFirestoreUsageGate(
   token: string,
   action: "answer" | "capture"
 ): Promise<
-  | { allowed: true; quota: AccountQuotaSnapshot }
+  | {
+      allowed: true;
+      quota: AccountQuotaSnapshot;
+      commitIncrement: () => Promise<void>;
+    }
   | { allowed: false; status: number; reason: string; quota?: AccountQuotaSnapshot }
 > {
   const firestore = getDb();
@@ -839,6 +845,7 @@ export async function checkAndIncrementFirestoreUsage(
         nextRefillRemainingSeconds: 0,
         blockedReason: null,
       },
+      commitIncrement: async () => {},
     };
   }
 
@@ -879,7 +886,14 @@ export async function checkAndIncrementFirestoreUsage(
     updatePayload.capturesUsed = FieldValue.increment(1);
   }
 
-  await firestore.collection(USERS_COLLECTION).doc(clean).update(updatePayload);
+  const targetDocId = found.docId || clean;
+  const commitIncrement = async () => {
+    try {
+      await firestore.collection(USERS_COLLECTION).doc(targetDocId).update(updatePayload);
+    } catch (err) {
+      console.warn("[Crackpilot Firebase] Deferred usage increment failed:", err);
+    }
+  };
 
   const updatedAccount: AdminAccountRecord = {
     ...found.account,
@@ -894,6 +908,27 @@ export async function checkAndIncrementFirestoreUsage(
   return {
     allowed: true,
     quota: buildFirestoreQuotaSnapshot(updatedAccount, found.isActive),
+    commitIncrement,
+  };
+}
+
+/**
+ * Checks Firestore quota and atomically increments `promptsUsed` (and optional `capturesUsed`)
+ * via `FieldValue.increment(1)` so usage persists permanently across restarts and devices.
+ */
+export async function checkAndIncrementFirestoreUsage(
+  token: string,
+  action: "answer" | "capture"
+): Promise<
+  | { allowed: true; quota: AccountQuotaSnapshot }
+  | { allowed: false; status: number; reason: string; quota?: AccountQuotaSnapshot }
+> {
+  const gate = await prepareFirestoreUsageGate(token, action);
+  if (!gate.allowed) return gate;
+  await gate.commitIncrement();
+  return {
+    allowed: true,
+    quota: gate.quota,
   };
 }
 
@@ -1289,4 +1324,200 @@ export async function deleteFirestoreUser(token: string): Promise<boolean> {
   if (!snap.exists) return false;
   await ref.delete();
   return true;
+}
+
+const WORKSPACE_USERS_COLLECTION = "workspace_users";
+
+function hashWorkspacePass(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+function verifyWorkspacePass(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
+  email: string;
+  name?: string;
+  password?: string;
+  mode?: "signin" | "signup";
+}): Promise<
+  | {
+      handled: true;
+      ok: true;
+      user: { id: string; email: string; name: string; role: "user" };
+    }
+  | { handled: true; ok: false; status: number; error: string }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore) return { handled: false };
+  const key = (params.email || "").trim().toLowerCase();
+  if (!key || !key.includes("@")) {
+    return { handled: true, ok: false, status: 400, error: "Valid email address is required." };
+  }
+
+  const rawPassword = typeof params.password === "string" ? params.password : "";
+  const ref = firestore.collection(WORKSPACE_USERS_COLLECTION).doc(key);
+  try {
+    const snap = await ref.get();
+    if (snap.exists) {
+      const data = snap.data() as {
+        id?: string;
+        email?: string;
+        name?: string;
+        passwordHash?: string;
+      };
+      if (params.mode === "signup") {
+        return {
+          handled: true,
+          ok: false,
+          status: 409,
+          error: "An account with this email already exists. Please sign in.",
+        };
+      }
+      if (!rawPassword || !data.passwordHash || !verifyWorkspacePass(rawPassword, data.passwordHash)) {
+        return {
+          handled: true,
+          ok: false,
+          status: 401,
+          error: "Invalid email or password.",
+        };
+      }
+      const resolvedName =
+        (params.name && params.name.trim()) ||
+        data.name ||
+        key.split("@")[0] ||
+        "Candidate";
+      return {
+        handled: true,
+        ok: true,
+        user: {
+          id: data.id || `usr-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 8)}`,
+          email: key,
+          name: resolvedName.charAt(0).toUpperCase() + resolvedName.slice(1),
+          role: "user",
+        },
+      };
+    }
+
+    if (params.mode === "signin") {
+      return {
+        handled: true,
+        ok: false,
+        status: 401,
+        error: "Invalid email or password. Please sign up if you don't have an account.",
+      };
+    }
+
+    if (!rawPassword || rawPassword.length < 6) {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "Password of at least 6 characters is required.",
+      };
+    }
+
+    const now = new Date().toISOString();
+    const id = `usr-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
+    const cleanName = (params.name && params.name.trim()) || key.split("@")[0] || "Candidate";
+    const formattedName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
+    await ref.set({
+      id,
+      email: key,
+      name: formattedName,
+      passwordHash: hashWorkspacePass(rawPassword),
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      handled: true,
+      ok: true,
+      user: {
+        id,
+        email: key,
+        name: formattedName,
+        role: "user",
+      },
+    };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] Workspace auth failed:", err);
+    return { handled: false };
+  }
+}
+
+export async function updateFirestoreWorkspacePassword(params: {
+  email: string;
+  oldPassword: string;
+  newPassword: string;
+  confirmNewPassword: string;
+}): Promise<
+  | { handled: true; ok: true; message: string }
+  | { handled: true; ok: false; status: number; error: string }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore) return { handled: false };
+  const key = (params.email || "").trim().toLowerCase();
+  if (!key) {
+    return { handled: true, ok: false, status: 401, error: "Please sign in to update your password." };
+  }
+  if (!params.oldPassword || !params.newPassword || !params.confirmNewPassword) {
+    return {
+      handled: true,
+      ok: false,
+      status: 400,
+      error: "Please fill in Old Password, New Password, and Confirm New Password.",
+    };
+  }
+  if (params.newPassword.length < 6 || params.newPassword === params.oldPassword) {
+    return {
+      handled: true,
+      ok: false,
+      status: 400,
+      error: "New password must be at least 6 characters and different from your old password.",
+    };
+  }
+  if (params.newPassword !== params.confirmNewPassword) {
+    return {
+      handled: true,
+      ok: false,
+      status: 400,
+      error: "New password and confirm password do not match.",
+    };
+  }
+
+  try {
+    const ref = firestore.collection(WORKSPACE_USERS_COLLECTION).doc(key);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return { handled: false };
+    }
+    const data = snap.data() as { passwordHash?: string };
+    if (!data.passwordHash || !verifyWorkspacePass(params.oldPassword, data.passwordHash)) {
+      return { handled: true, ok: false, status: 400, error: "Current password is incorrect." };
+    }
+    await ref.update({
+      passwordHash: hashWorkspacePass(params.newPassword),
+      updatedAt: new Date().toISOString(),
+    });
+    return { handled: true, ok: true, message: "Password updated successfully!" };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] Password update failed:", err);
+    return { handled: false };
+  }
 }

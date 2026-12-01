@@ -8,6 +8,7 @@ interface LoginViewProps {
   onLoginSuccess: (user: UserAccount) => void;
   onLaunchSoftware: () => void;
   onOpenReferralPortal?: () => void;
+  notice?: string | null;
 }
 
 type AuthMode = "signin" | "signup" | "forgot";
@@ -16,6 +17,7 @@ export function LoginView({
   onBackHome,
   onLoginSuccess,
   onOpenReferralPortal,
+  notice = null,
 }: LoginViewProps) {
   const [mode, setMode] = useState<AuthMode>("signin");
   const [name, setName] = useState("");
@@ -55,6 +57,7 @@ export function LoginView({
         email: email.trim(),
         name: mode === "signup" && name.trim() ? name.trim() : undefined,
         password,
+        mode: mode === "signup" ? "signup" : "signin",
       });
       onLoginSuccess(user);
     } catch (err) {
@@ -117,6 +120,12 @@ export function LoginView({
             </p>
           </div>
 
+          {notice && (
+            <p className="rounded-lg border border-[#c6f527]/35 bg-[#141c0d] px-3.5 py-2 text-xs text-[#d8fa61]">
+              {notice}
+            </p>
+          )}
+
           {/* Forgot Password Success State */}
           {mode === "forgot" && resetSent ? (
             <div className="space-y-5">
@@ -163,7 +172,10 @@ export function LoginView({
                   Email Address
                 </span>
                 <input
+                  id="login-email"
+                  name="email"
                   type="email"
+                  autoComplete="username"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -193,7 +205,9 @@ export function LoginView({
                   </div>
                   <input
                     id="login-password"
+                    name="password"
                     type="password"
+                    autoComplete={mode === "signup" ? "new-password" : "current-password"}
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}

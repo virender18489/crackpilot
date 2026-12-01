@@ -66,14 +66,14 @@ export class ErrorBoundary extends React.Component<
       <div className="min-h-screen w-full bg-[#080d18] text-slate-100 flex flex-col">
         <header className="flex h-10 shrink-0 items-center justify-between border-b border-slate-700/60 bg-[#0d1220] px-4">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-5 w-5 items-center justify-center rounded bg-[#405fe8] text-[11px] font-bold text-white">
+            <span className="flex h-5 w-5 items-center justify-center rounded bg-[#c6f527] text-[11px] font-extrabold text-[#050709]">
               C
             </span>
             <span className="text-xs font-semibold tracking-tight text-slate-100">
               Crackpilot
             </span>
             <span className="inline-flex items-center gap-1 rounded bg-slate-800 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#b4f416]">
-              <span>v1.0.8</span>
+              <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
               <span className="text-slate-500">•</span>
               <span className="text-emerald-300 font-normal">live</span>
             </span>
@@ -102,7 +102,7 @@ export class ErrorBoundary extends React.Component<
               <button
                 type="button"
                 onClick={this.handleRecover}
-                className="flex-1 rounded-lg bg-[#405fe8] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3552d6] transition-colors cursor-pointer"
+                className="flex-1 rounded-lg bg-[#c6f527] px-4 py-2 text-xs font-bold text-[#050709] hover:bg-[#b5e41c] transition-colors cursor-pointer"
               >
                 Return to Authenticate
               </button>

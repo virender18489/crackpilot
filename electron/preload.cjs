@@ -1,4 +1,18 @@
 const { contextBridge, ipcRenderer } = require("electron");
+const fs = require("fs");
+const path = require("path");
+
+const APP_VERSION = (() => {
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return typeof parsed.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : "1.0.11";
+  } catch {
+    return "1.0.11";
+  }
+})();
 
 function invokeSafe(channel, ...args) {
   return ipcRenderer.invoke(channel, ...args).catch((err) => {
@@ -10,7 +24,7 @@ function invokeSafe(channel, ...args) {
 try {
   contextBridge.exposeInMainWorld("crackpilotDesktop", {
     isElectron: true,
-    version: "1.0.8",
+    version: APP_VERSION,
     minimizeWindow: () => invokeSafe("crackpilot:minimize"),
     minimizeWindowSync: () => {
       try {
@@ -62,7 +76,7 @@ try {
       return () => ipcRenderer.removeListener("crackpilot:answer-now", handler);
     },
   });
-  console.log("[Crackpilot Preload] window.crackpilotDesktop bridge exposed (v1.0.8).");
+  console.log(`[Crackpilot Preload] window.crackpilotDesktop bridge exposed (v${APP_VERSION}).`);
 } catch (err) {
   console.error("[Crackpilot Preload] Failed to expose crackpilotDesktop bridge:", err);
 }

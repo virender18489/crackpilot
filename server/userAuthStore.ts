@@ -36,13 +36,13 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
-function hashPassword(password: string): string {
+export function hashWorkspacePassword(password: string): string {
   const salt = crypto.randomBytes(16).toString("hex");
   const derived = crypto.scryptSync(password, salt, 64).toString("hex");
   return `${salt}:${derived}`;
 }
 
-function verifyPassword(password: string, storedHash: string): boolean {
+export function verifyWorkspacePassword(password: string, storedHash: string): boolean {
   const parts = storedHash.split(":");
   if (parts.length !== 2) return false;
   const [salt, expectedHex] = parts;
@@ -55,6 +55,131 @@ function verifyPassword(password: string, storedHash: string): boolean {
   } catch {
     return false;
   }
+}
+
+const WORKSPACE_SESSION_COOKIE = "crackpilot_user_session";
+const WORKSPACE_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function getWorkspaceSessionSecret(): string {
+  const explicit =
+    (process.env.WORKSPACE_SESSION_SECRET || process.env.ADMIN_SESSION_SECRET || "").trim();
+  if (explicit.length >= 16) return explicit;
+  // Deterministic server-only key material so cookies verify reliably across serverless lambdas.
+  const seed =
+    process.env.FIREBASE_PRIVATE_KEY ||
+    process.env.GROQ_API_KEY ||
+    process.env.ADMIN_PASSWORD_HASH ||
+    "crackpilot-workspace-dev-secret";
+  return crypto.createHash("sha256").update(`cp-ws-hmac:${seed}`).digest("hex");
+}
+
+export interface WorkspaceSessionUser {
+  id: string;
+  name: string;
+  email: string;
+  role: "user" | "agent";
+}
+
+export function getWorkspaceCookieName(): string {
+  return WORKSPACE_SESSION_COOKIE;
+}
+
+export function parseWorkspaceCookieHeader(cookieHeader?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+export function signWorkspaceSessionToken(
+  user: WorkspaceSessionUser,
+  ttlMs = WORKSPACE_SESSION_TTL_MS
+): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      exp: Date.now() + ttlMs,
+    }),
+    "utf8"
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", getWorkspaceSessionSecret())
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+export function verifyWorkspaceSessionToken(rawToken?: string | null): {
+  valid: boolean;
+  user: WorkspaceSessionUser | null;
+} {
+  if (!rawToken || typeof rawToken !== "string") return { valid: false, user: null };
+  const dotIdx = rawToken.indexOf(".");
+  if (dotIdx <= 0) return { valid: false, user: null };
+  const payload = rawToken.slice(0, dotIdx);
+  const sig = rawToken.slice(dotIdx + 1);
+  if (!payload || !sig) return { valid: false, user: null };
+
+  try {
+    const expectedSig = crypto
+      .createHmac("sha256", getWorkspaceSessionSecret())
+      .update(payload)
+      .digest("base64url");
+    const a = Buffer.from(sig, "utf8");
+    const b = Buffer.from(expectedSig, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { valid: false, user: null };
+    }
+    const parsed = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8")
+    ) as Partial<WorkspaceSessionUser> & { exp?: number };
+    if (!parsed.email || !parsed.exp || Date.now() > parsed.exp) {
+      return { valid: false, user: null };
+    }
+    return {
+      valid: true,
+      user: {
+        id: String(parsed.id || `usr-${parsed.email}`),
+        name: String(parsed.name || parsed.email.split("@")[0] || "User"),
+        email: String(parsed.email),
+        role: parsed.role === "agent" ? "agent" : "user",
+      },
+    };
+  } catch {
+    return { valid: false, user: null };
+  }
+}
+
+export function buildWorkspaceSetCookieHeader(
+  user: WorkspaceSessionUser,
+  isHttps = false
+): string {
+  const token = signWorkspaceSessionToken(user);
+  const maxAgeSec = Math.floor(WORKSPACE_SESSION_TTL_MS / 1000);
+  const secureFlag = isHttps ? "; Secure" : "";
+  return `${WORKSPACE_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`;
+}
+
+export function buildWorkspaceClearCookieHeader(isHttps = false): string {
+  const secureFlag = isHttps ? "; Secure" : "";
+  return `${WORKSPACE_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureFlag}`;
+}
+
+function hashPassword(password: string): string {
+  return hashWorkspacePassword(password);
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  return verifyWorkspacePassword(password, storedHash);
 }
 
 function loadDb(): UserAuthDb {
@@ -139,6 +264,7 @@ export function registerOrVerifyUserLogin(params: {
   email: string;
   name?: string;
   password?: string;
+  mode?: "signin" | "signup";
 }):
   | { ok: true; user: StoredWorkspaceCredential }
   | { ok: false; status: number; error: string } {
@@ -152,6 +278,13 @@ export function registerOrVerifyUserLogin(params: {
   const rawPassword = typeof params.password === "string" ? params.password : "";
 
   if (existing) {
+    if (params.mode === "signup") {
+      return {
+        ok: false,
+        status: 409,
+        error: "An account with this email already exists. Please sign in.",
+      };
+    }
     if (!rawPassword) {
       return { ok: false, status: 401, error: "Invalid email or password." };
     }
@@ -163,6 +296,14 @@ export function registerOrVerifyUserLogin(params: {
       saveDb(db);
     }
     return { ok: true, user: existing };
+  }
+
+  if (params.mode === "signin") {
+    return {
+      ok: false,
+      status: 401,
+      error: "Invalid email or password. Please sign up if you don't have an account.",
+    };
   }
 
   // First login/signup for this email: require an explicit password (never fall back to a hardcoded default)
