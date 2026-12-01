@@ -338,27 +338,33 @@ function randomHex(len: number): string {
 }
 
 /**
- * Safely fetches JSON from the backend API with a 3.5s timeout and detailed debug logging.
+ * Safely fetches JSON from the backend API with configurable timeout (10s default) and detailed debug logging.
  * Returns `{ reachable: true, ... }` ONLY when the server returns valid JSON, so HTML
  * pages (Vercel SPA rewrites, Google Login proxies) or plain-text 404 responses can NEVER
  * trigger "Unexpected token '<'" or "Unexpected token 'T'".
  */
 export async function tryApiJson<T>(
   path: string,
-  init?: RequestInit
+  init?: RequestInit & { timeoutMs?: number }
 ): Promise<ApiJsonResult<T>> {
   const targetUrl = apiUrl(path);
+  const timeoutMs =
+    typeof init?.timeoutMs === "number" && init.timeoutMs > 0
+      ? init.timeoutMs
+      : 10_000;
   const controller = new AbortController();
   const timer =
     typeof window !== "undefined"
-      ? window.setTimeout(() => controller.abort(), 3500)
-      : setTimeout(() => controller.abort(), 3500);
+      ? window.setTimeout(() => controller.abort(), timeoutMs)
+      : setTimeout(() => controller.abort(), timeoutMs);
+
+  const { timeoutMs: _ignoredTimeout, ...fetchInit } = init || {};
 
   try {
     const resp = await fetch(targetUrl, {
-      ...init,
-      credentials: init?.credentials ?? "include",
-      signal: init?.signal ?? controller.signal,
+      ...fetchInit,
+      credentials: fetchInit.credentials ?? "include",
+      signal: fetchInit.signal ?? controller.signal,
     });
     const contentType = (resp.headers.get("content-type") || "").toLowerCase();
     const rawText = await resp.text();
@@ -407,7 +413,7 @@ export async function tryApiJson<T>(
     const errMsg = err instanceof Error ? err.message : String(err);
     const isTimeout = err instanceof Error && err.name === "AbortError";
     console.warn(
-      `[Crackpilot API] Request failed for ${targetUrl} (${isTimeout ? "timeout 3.5s" : errMsg}). Switching to local workspace fallback.`
+      `[Crackpilot API] Request failed for ${targetUrl} (${isTimeout ? `timeout ${timeoutMs}ms` : errMsg}). Switching to local workspace fallback.`
     );
     return {
       reachable: false,
@@ -712,26 +718,44 @@ export async function loginAccount(params: {
 }): Promise<UserAccount> {
   const cleanEmail = params.email.trim();
 
-  const res = await tryApiJson<{
-    ok?: boolean;
-    user?: UserAccount;
-    agentToken?: string;
-    token?: SessionTokenState | null;
-    credits?: UserCreditSnapshot | null;
-    error?: string;
-  }>("/api/auth/login", {
+  const requestInit = {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    timeoutMs: 15_000,
     body: JSON.stringify({
       email: cleanEmail,
       name: params.name?.trim(),
       password: params.password,
       mode: params.mode || "signin",
     }),
-  });
+  };
+
+  let res = await tryApiJson<{
+    ok?: boolean;
+    user?: UserAccount;
+    agentToken?: string;
+    token?: SessionTokenState | null;
+    credits?: UserCreditSnapshot | null;
+    error?: string;
+  }>("/api/auth/login", requestInit);
+
+  if (!res.reachable && res.reason === "timeout") {
+    res = await tryApiJson<{
+      ok?: boolean;
+      user?: UserAccount;
+      agentToken?: string;
+      token?: SessionTokenState | null;
+      credits?: UserCreditSnapshot | null;
+      error?: string;
+    }>("/api/auth/login", requestInit);
+  }
 
   if (!res.reachable) {
-    throw new Error("Authentication server is unreachable. Please check your connection and try again.");
+    throw new Error(
+      res.reason === "timeout"
+        ? "Authentication request timed out while waking up the server. Please click Sign In again."
+        : "Authentication server is unreachable. Please check your connection and try again."
+    );
   }
 
   if (!res.ok || !res.data.user) {
