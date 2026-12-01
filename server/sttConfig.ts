@@ -620,25 +620,38 @@ export function buildDeepgramLiveWsUrl(
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 }
 
+const deepgramGrantUnsupportedUntil = new Map<string, number>();
+
 /**
  * Mints a short-lived Deepgram temporary JWT (60s TTL) via /v1/auth/grant so browser/Electron
  * clients can stream continuous 16kHz PCM directly to wss://api.deepgram.com/v1/listen
  * without ever exposing the permanent DEEPGRAM_API_KEY.
+ * Caches unsupported grant scope (401/403) so proxy mode resolves in <1ms instead of 1.8s.
  */
 export async function requestDeepgramShortLivedToken(
   apiKey: string,
   ttlSeconds = 60
 ): Promise<{ accessToken: string; expiresIn: number } | null> {
+  const keyFp = `${apiKey.slice(0, 8)}:${apiKey.length}`;
+  if ((deepgramGrantUnsupportedUntil.get(keyFp) || 0) > Date.now()) {
+    return null;
+  }
   try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
     const resp = await fetch("https://api.deepgram.com/v1/auth/grant", {
       method: "POST",
       headers: {
         Authorization: `Token ${apiKey}`,
         "Content-Type": "application/json",
       },
+      signal: controller.signal,
       body: JSON.stringify({ ttl_seconds: ttlSeconds }),
-    });
+    }).finally(() => clearTimeout(timer));
     if (!resp.ok) {
+      if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+        deepgramGrantUnsupportedUntil.set(keyFp, Date.now() + 60 * 60 * 1000);
+      }
       return null;
     }
     const payload = (await resp.json()) as {

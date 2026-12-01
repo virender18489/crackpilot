@@ -3719,7 +3719,7 @@ async function startServer() {
           frequencyPenalty: 0.45,
           presencePenalty: 0.3,
           maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
-          preferFastModel: Boolean(fastMode),
+          preferFastModel: Boolean(fastMode) || (!isCodeReq && !isDsaFollowUp),
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
           },

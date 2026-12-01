@@ -436,7 +436,7 @@ export default async function handler(
         frequencyPenalty: 0.45,
         presencePenalty: 0.3,
         maxTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
-        preferFastModel: Boolean(body.fastMode),
+        preferFastModel: Boolean(body.fastMode) || (!isCodeReq && !useDsaFollowUp),
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
         },

@@ -7,12 +7,13 @@ export const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
 export const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
 
-export const DEFAULT_GROQ_CHAT_MODEL = "llama-3.3-70b-versatile";
+export const DEFAULT_GROQ_CHAT_MODEL = "qwen/qwen3.8-27b";
 
 export const PREFERRED_GROQ_MODELS = [
+  "llama-3.1-8b-instant",
+  "qwen/qwen3.8-27b",
   "llama-3.3-70b-versatile",
   "openai/gpt-oss-20b",
-  "llama-3.1-8b-instant",
   "openai/gpt-oss-120b",
 ] as const;
 
@@ -206,9 +207,9 @@ export async function streamGroqChatCompletion(
     fastOrder.length > 0 ? [...fastOrder] : await getGroqCandidateModels(params.apiKey);
   const modelsToTry: string[] = params.preferFastModel
     ? [...rawModelsToTry].sort((a, b) => {
-        const aFast = a.includes("8b-instant") ? -1 : 0;
-        const bFast = b.includes("8b-instant") ? -1 : 0;
-        return aFast - bFast;
+        const rank = (m: string) =>
+          m.includes("8b-instant") || m.startsWith("qwen/qwen3") ? -1 : 0;
+        return rank(a) - rank(b);
       })
     : rawModelsToTry;
 
@@ -217,6 +218,7 @@ export async function streamGroqChatCompletion(
   for (let i = 0; i < Math.min(modelsToTry.length, 3); i++) {
     const model = modelsToTry[i];
     const isGptOssReasoning = /^openai\/gpt-oss/i.test(model);
+    const isQwenReasoning = /^qwen\/qwen3/i.test(model);
     const requestedMaxTokens = params.maxTokens ?? 280;
     const requestPayload: Record<string, unknown> = {
       model,
@@ -232,6 +234,8 @@ export async function streamGroqChatCompletion(
     };
     if (isGptOssReasoning) {
       requestPayload.reasoning_effort = "low";
+    } else if (isQwenReasoning) {
+      requestPayload.reasoning_effort = "none";
     }
 
     const connectController = new AbortController();

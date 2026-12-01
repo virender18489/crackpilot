@@ -21,7 +21,7 @@ import {
 export const DEEPGRAM_ENDPOINTING_MS = 350;
 export const DEEPGRAM_UTTERANCE_END_MS = 2000;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
-export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 2000;
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
 export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 180; // Sub-500ms trigger once a complete question reaches speech_final
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
