@@ -284,6 +284,9 @@ export function deduplicateTranscriptText(input: string): string {
   return current.join(" ").replace(/\s+/g, " ").trim();
 }
 
+const EMBEDDED_CONTEXT_RE =
+  /\b(?:embedded|firmware|microcontroller|mcu|i2c|uart|usart|mosi|miso|sclk|hardware|fpga|verilog|rtos|stm32|arduino|esp32|spi\s+protocol|spi\s+bus|spi\s+interface|spi\s+communication)\b/i;
+
 export function sanitizePhoneticQuestion(
   rawQuestion: string,
   profile?: PhoneticProfileContext
@@ -302,6 +305,14 @@ export function sanitizePhoneticQuestion(
   if (domainKind !== "non_it") {
     for (const [pattern, replacement] of IT_PHONETIC_REPLACEMENTS) {
       cleaned = cleaned.replace(pattern, replacement);
+    }
+    // Deepgram/Whisper frequently mishears "API" as "SPI" in Web/Cloud/Software interviews;
+    // repair "SPI" -> "API" unless explicit embedded/hardware context is present.
+    const combinedContext = `${profile?.role || ""} ${profile?.skills || ""} ${cleaned}`;
+    if (!EMBEDDED_CONTEXT_RE.test(combinedContext)) {
+      cleaned = cleaned
+        .replace(/\b(?:rest\s+spi)\b/gi, "REST API")
+        .replace(/\bspi(?!\s+(?:protocol|bus|interface|communication))\b/gi, "API");
     }
   }
 

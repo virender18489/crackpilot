@@ -190,6 +190,7 @@ import {
   verifyFirestoreToken,
   authenticateOrRegisterFirestoreWorkspaceUser,
 } from "./api/_firebase.ts";
+import { runLivePipelineSmokeDiagnostics } from "./server/diagnosticsRunner.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3638,9 +3639,13 @@ async function startServer() {
     }
 
     const startedAt = Date.now();
+    const region = (process.env.VERCEL_REGION || "local").trim();
     let firstChunkLogged = false;
+    let gateMs: number | null = useParallelFirestoreGate ? null : 0;
+    let llmTtftMs: number | null = null;
     let accumulatedAnswer = "";
     let loggedEngine = "ai";
+    let loggedModel = "";
     let qaLogged = false;
     let headersOpened = false;
     let quotaAllowed = !useParallelFirestoreGate;
@@ -3652,11 +3657,17 @@ async function startServer() {
     const openSseHeaders = () => {
       if (headersOpened) return;
       headersOpened = true;
+      const serverTimingParts = [`region;desc="${region}"`];
+      if (gateMs !== null) {
+        serverTimingParts.push(`gate;dur=${gateMs}`);
+      }
       res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-transform");
       res.setHeader("Connection", "keep-alive");
       res.setHeader("X-Accel-Buffering", "no");
       res.setHeader("Content-Encoding", "none");
+      res.setHeader("X-Crackpilot-Region", region);
+      res.setHeader("Server-Timing", serverTimingParts.join(", "));
       res.flushHeaders();
     };
 
@@ -3665,9 +3676,23 @@ async function startServer() {
     }
 
     const writeSsePayload = (payload: Record<string, unknown>) => {
-      const meta = payload.meta as { engine?: string } | undefined;
+      let outboundPayload: Record<string, unknown> = payload;
+      const meta = payload.meta as { engine?: string; model?: string } | undefined;
       if (meta?.engine) {
         loggedEngine = String(meta.engine);
+      }
+      if (meta?.model) {
+        loggedModel = String(meta.model);
+      }
+      if (meta) {
+        outboundPayload = {
+          ...outboundPayload,
+          meta: {
+            ...meta,
+            region,
+            gateMs,
+          },
+        };
       }
       const piece =
         typeof payload.chunk === "string"
@@ -3678,31 +3703,71 @@ async function startServer() {
       if (piece) {
         if (!firstChunkLogged) {
           firstChunkLogged = true;
+          llmTtftMs = Date.now() - startedAt;
           appLog("info", "latency", "Live answer first token emitted", {
-            latencyMs: Date.now() - startedAt,
+            latencyMs: llmTtftMs,
             engine: loggedEngine,
           });
+          outboundPayload = {
+            ...outboundPayload,
+            timings: {
+              gateMs,
+              llmTtftMs,
+              region,
+              engine: loggedEngine,
+              model: loggedModel || undefined,
+              httpStatus: 200,
+            },
+          };
         }
         accumulatedAnswer += piece;
       }
-      if (payload.done === true && !qaLogged && isFirebaseConfigured()) {
-        const finalAnswer = accumulatedAnswer.trim();
-        if (finalAnswer) {
-          qaLogged = true;
-          void logFirestoreQa({
-            token: effectiveToken || "anonymous",
-            question: cleanQuestion,
-            answer: finalAnswer,
-            latencyMs: Date.now() - startedAt,
-            engine: loggedEngine,
-          });
+      if (payload.done === true) {
+        if (!qaLogged && isFirebaseConfigured()) {
+          const finalAnswer = accumulatedAnswer.trim();
+          if (finalAnswer) {
+            qaLogged = true;
+            void logFirestoreQa({
+              token: effectiveToken || "anonymous",
+              question: cleanQuestion,
+              answer: finalAnswer,
+              latencyMs: Date.now() - startedAt,
+              engine: loggedEngine,
+            });
+          }
         }
+        outboundPayload = {
+          ...outboundPayload,
+          timings: {
+            gateMs,
+            llmTtftMs,
+            serverTotalMs: Date.now() - startedAt,
+            region,
+            engine: loggedEngine,
+            model: loggedModel || undefined,
+            httpStatus: 200,
+          },
+        };
+      } else if (typeof payload.error === "string") {
+        outboundPayload = {
+          ...outboundPayload,
+          timings: {
+            gateMs,
+            llmTtftMs,
+            serverTotalMs: Date.now() - startedAt,
+            region,
+            engine: loggedEngine,
+            model: loggedModel || undefined,
+            httpStatus: 502,
+          },
+        };
       }
-      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      res.write(`data: ${JSON.stringify(outboundPayload)}\n\n`);
     };
 
     const quotaGatePromise = useParallelFirestoreGate
       ? prepareFirestoreUsageGate(effectiveToken, "answer").then((gate) => {
+          gateMs = Date.now() - startedAt;
           if (!gate.allowed) {
             quotaDenied = true;
             llmAbortController.abort();
@@ -4703,6 +4768,21 @@ async function startServer() {
     );
     res.setHeader("Cache-Control", "no-store");
     res.send(raw);
+  });
+
+  // Live Pipeline & API Health Smoke Diagnostics (Express + Vercel parity)
+  app.get(["/api/diagnostics", "/api/diagnostics/smoke"], async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      const report = await runLivePipelineSmokeDiagnostics();
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        testedAt: new Date().toISOString(),
+        error: err instanceof Error ? err.message : "Failed to run pipeline diagnostics",
+      });
+    }
   });
 
   // Admin-Only Structured Runtime Logs & API Latency Diagnostics

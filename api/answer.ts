@@ -278,9 +278,13 @@ export default async function handler(
   }
 
   const startedAt = Date.now();
+  const region = (process.env.VERCEL_REGION || "local").trim();
   let firstChunkLogged = false;
+  let gateMs: number | null = !normalizedImage && requiresFirestoreGate ? null : 0;
+  let llmTtftMs: number | null = null;
   let accumulatedAnswer = "";
   let loggedEngine = normalizedImage ? "vision" : "ai";
+  let loggedModel = "";
   let qaLogged = false;
   let headersOpened = false;
   let quotaAllowed = !requiresFirestoreGate || Boolean(normalizedImage);
@@ -292,11 +296,17 @@ export default async function handler(
   const openSseHeaders = () => {
     if (headersOpened) return;
     headersOpened = true;
+    const serverTimingParts = [`region;desc="${region}"`];
+    if (gateMs !== null) {
+      serverTimingParts.push(`gate;dur=${gateMs}`);
+    }
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
     res.setHeader("X-Accel-Buffering", "no");
     res.setHeader("Content-Encoding", "none");
+    res.setHeader("X-Crackpilot-Region", region);
+    res.setHeader("Server-Timing", serverTimingParts.join(", "));
     if (typeof (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders === "function") {
       (res as ServerResponse & { flushHeaders?: () => void }).flushHeaders?.();
     }
@@ -322,9 +332,23 @@ export default async function handler(
   };
 
   const writeSsePayload = (payload: Record<string, unknown>) => {
-    const meta = payload.meta as { engine?: string } | undefined;
+    let outboundPayload: Record<string, unknown> = payload;
+    const meta = payload.meta as { engine?: string; model?: string } | undefined;
     if (meta?.engine) {
       loggedEngine = String(meta.engine);
+    }
+    if (meta?.model) {
+      loggedModel = String(meta.model);
+    }
+    if (meta) {
+      outboundPayload = {
+        ...outboundPayload,
+        meta: {
+          ...meta,
+          region,
+          gateMs,
+        },
+      };
     }
     const piece =
       typeof payload.chunk === "string"
@@ -335,21 +359,59 @@ export default async function handler(
     if (piece) {
       if (!firstChunkLogged) {
         firstChunkLogged = true;
+        llmTtftMs = Date.now() - startedAt;
         appLog("info", "latency", "Answer first token emitted", {
-          latencyMs: Date.now() - startedAt,
+          latencyMs: llmTtftMs,
           engine: loggedEngine,
         });
+        outboundPayload = {
+          ...outboundPayload,
+          timings: {
+            gateMs,
+            llmTtftMs,
+            region,
+            engine: loggedEngine,
+            model: loggedModel || undefined,
+            httpStatus: 200,
+          },
+        };
       }
       accumulatedAnswer += piece;
     }
     if (payload.done === true) {
       flushQaLog();
+      outboundPayload = {
+        ...outboundPayload,
+        timings: {
+          gateMs,
+          llmTtftMs,
+          serverTotalMs: Date.now() - startedAt,
+          region,
+          engine: loggedEngine,
+          model: loggedModel || undefined,
+          httpStatus: 200,
+        },
+      };
+    } else if (typeof payload.error === "string") {
+      outboundPayload = {
+        ...outboundPayload,
+        timings: {
+          gateMs,
+          llmTtftMs,
+          serverTotalMs: Date.now() - startedAt,
+          region,
+          engine: loggedEngine,
+          model: loggedModel || undefined,
+          httpStatus: 502,
+        },
+      };
     }
-    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    res.write(`data: ${JSON.stringify(outboundPayload)}\n\n`);
   };
 
   const quotaGatePromise = !normalizedImage && requiresFirestoreGate
     ? prepareFirestoreUsageGate(effectiveToken, "answer").then((gate) => {
+        gateMs = Date.now() - startedAt;
         if (!gate.allowed) {
           quotaDenied = true;
           llmAbortController.abort();

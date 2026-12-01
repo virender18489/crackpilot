@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   ArrowUp,
   Camera,
   Code2,
@@ -32,6 +33,11 @@ import {
   SessionTimerDisplay,
 } from "./HudTelemetryWidgets";
 import { LiveAudioQAEngine } from "./LiveAudioQAEngine";
+import {
+  PipelineDiagnosticsPanel,
+  type AudioInputDiagnostics,
+  type PipelineWaterfallEntry,
+} from "./PipelineDiagnosticsPanel";
 import { SOFTWARE_SHORTCUT_MAP } from "../constants/shortcuts";
 import { SAMPLE_INTERVIEW_QUESTIONS } from "../data/crackpilotPackages";
 import {
@@ -155,6 +161,7 @@ export function SoftwareOverlay({
   // Settings & font drawers
   const [showContextPanel, setShowContextPanel] = useState(false);
   const [showLiveQaBench, setShowLiveQaBench] = useState(false);
+  const [showDiagnosticsPanel, setShowDiagnosticsPanel] = useState(false);
   const [showFontPopover, setShowFontPopover] = useState(false);
   const [backendUrlInput, setBackendUrlInput] = useState(() => getApiBaseUrl());
   const [backendSaveNotice, setBackendSaveNotice] = useState<string | null>(null);
@@ -234,6 +241,19 @@ export function SoftwareOverlay({
   const [micDiagError, setMicDiagError] = useState<string | null>(null);
   const [liveApiError, setLiveApiError] = useState<string | null>(null);
   const [hasBufferedSpeech, setHasBufferedSpeech] = useState<boolean>(false);
+  const [audioDiag, setAudioDiag] = useState<AudioInputDiagnostics>({
+    active: false,
+    modeLabel: "Standby",
+    dbfs: -60,
+    rms: 0,
+    signalState: "Standby",
+    wsStatus: "Idle",
+    wsCloseCode: null,
+    micError: null,
+  });
+  const [pipelineTraces, setPipelineTraces] = useState<PipelineWaterfallEntry[]>(
+    []
+  );
 
   const [qaList, setQaList] = useState<QAItem[]>([
     {
@@ -264,7 +284,6 @@ export function SoftwareOverlay({
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const mixAudioCtxRef = useRef<AudioContext | null>(null);
   const monitorGainRef = useRef<GainNode | null>(null);
   const sseRef = useRef<EventSource | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -335,6 +354,59 @@ export function SoftwareOverlay({
   const unsyncedSecondsRef = useRef<number>(0);
   const activeSessionRecordRef = useRef<InterviewSessionRecord | null>(null);
   const lastTurnAnsweredAtRef = useRef<number>(0);
+
+  // Live Pipeline & Latency Inspector refs
+  const showDiagnosticsPanelRef = useRef<boolean>(false);
+  const lastAudioDiagPushAtRef = useRef<number>(0);
+  const audioDiagRef = useRef<AudioInputDiagnostics>({
+    active: false,
+    modeLabel: "Standby",
+    dbfs: -60,
+    rms: 0,
+    signalState: "Standby",
+    wsStatus: "Idle",
+    wsCloseCode: null,
+    micError: null,
+  });
+  const dgUtteranceStartedAtRef = useRef<number>(0);
+  const lastSttDiagRef = useRef<{
+    mode: string;
+    sttMs: number | null;
+    rawTranscript: string;
+    wsStatus: string;
+    wsCloseCode: number | null;
+  }>({
+    mode: "Typed",
+    sttMs: null,
+    rawTranscript: "",
+    wsStatus: "Idle",
+    wsCloseCode: null,
+  });
+  const pendingTraceSeedRef = useRef<Partial<PipelineWaterfallEntry> | null>(
+    null
+  );
+
+  useEffect(() => {
+    showDiagnosticsPanelRef.current = showDiagnosticsPanel;
+  }, [showDiagnosticsPanel]);
+
+  useEffect(() => {
+    audioDiagRef.current = { ...audioDiagRef.current, micError: micDiagError };
+    setAudioDiag((prev) => ({ ...prev, micError: micDiagError }));
+  }, [micDiagError]);
+
+  const pushPipelineTrace = useCallback((entry: PipelineWaterfallEntry) => {
+    setPipelineTraces((prev) => [entry, ...prev].slice(0, 15));
+  }, []);
+
+  const updatePipelineTrace = useCallback(
+    (id: string, patch: Partial<PipelineWaterfallEntry>) => {
+      setPipelineTraces((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, ...patch } : item))
+      );
+    },
+    []
+  );
 
   const ensureActiveSessionRecord = useCallback((): InterviewSessionRecord => {
     if (activeSessionRecordRef.current) {
@@ -1092,6 +1164,47 @@ export function SoftwareOverlay({
 
       const requestStartedAt = performance.now();
       let firstTokenRecorded = false;
+      const seed = pendingTraceSeedRef.current;
+      pendingTraceSeedRef.current = null;
+      const traceId = `tr-${qaId}`;
+      const audioSnapshot = audioDiagRef.current;
+      const rawQ =
+        typeof body.question === "string" && body.question.trim()
+          ? body.question.trim()
+          : seed?.rawTranscript || "Screen / Audio Question";
+
+      pushPipelineTrace({
+        id: traceId,
+        timestamp: formatNow(),
+        source: seed?.source || (body.image ? "capture" : "typed"),
+        audioActive: audioSnapshot.active,
+        audioMode: audioSnapshot.active ? audioSnapshot.modeLabel : "Typed / Manual",
+        audioDbfs: audioSnapshot.active ? audioSnapshot.dbfs : null,
+        audioWarning:
+          audioSnapshot.signalState === "Clipping"
+            ? "Mic clipping (> -2 dBFS)"
+            : audioSnapshot.micError,
+        sttMode: seed?.sttMode || (body.image ? "Screen Vision" : "Typed"),
+        rawTranscript: seed?.rawTranscript || rawQ,
+        cleanedTranscript: seed?.cleanedTranscript || rawQ,
+        sttMs: seed?.sttMs ?? null,
+        wsStatus: seed?.wsStatus || audioSnapshot.wsStatus,
+        wsCloseCode: seed?.wsCloseCode ?? audioSnapshot.wsCloseCode,
+        filterStatus: seed?.filterStatus || "PASSED",
+        filterReason: seed?.filterReason || "direct_submit",
+        backendHost: getApiBaseUrl() || window.location.origin,
+        serverMs: null,
+        gateMs: null,
+        region: null,
+        llmProvider: null,
+        llmModel: null,
+        httpStatus: null,
+        ttftMs: null,
+        serverTtftMs: null,
+        totalMs: null,
+        status: "streaming",
+        errorMessage: null,
+      });
 
       try {
         const resp = await fetch(targetUrl, {
@@ -1101,15 +1214,29 @@ export function SoftwareOverlay({
           body: JSON.stringify(body),
         });
 
+        const headerRegion = resp.headers.get("x-crackpilot-region");
         const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+        updatePipelineTrace(traceId, {
+          httpStatus: resp.status,
+          region: headerRegion || null,
+        });
 
         // Fast second-layer backend Question & Intent Gate:
         // If backend returned { ignored: true }, silently remove the card and refund optimistic prompt count.
         if (resp.ok && contentType.includes("application/json")) {
           const jsonText = await resp.text();
           try {
-            const parsed = JSON.parse(jsonText) as { ignored?: boolean };
+            const parsed = JSON.parse(jsonText) as {
+              ignored?: boolean;
+              reason?: string;
+            };
             if (parsed.ignored) {
+              updatePipelineTrace(traceId, {
+                filterStatus: "BLOCKED",
+                filterReason: parsed.reason || "backend_ignored",
+                status: "blocked",
+                totalMs: Math.round(performance.now() - requestStartedAt),
+              });
               setQaList((prev) => prev.filter((q) => q.id !== qaId));
               setPromptsUsed((c) => Math.max(0, c - 1));
               return;
@@ -1191,7 +1318,21 @@ export function SoftwareOverlay({
                 chunk?: string;
                 done?: boolean;
                 error?: string;
-                meta?: { engine?: string };
+                meta?: {
+                  engine?: string;
+                  model?: string;
+                  region?: string;
+                  gateMs?: number | null;
+                };
+                timings?: {
+                  gateMs?: number | null;
+                  llmTtftMs?: number | null;
+                  serverTotalMs?: number;
+                  region?: string;
+                  engine?: string;
+                  model?: string;
+                  httpStatus?: number;
+                };
                 dsaData?: DsaTeleprompterData;
               };
               if (payload.meta?.engine) {
@@ -1202,12 +1343,23 @@ export function SoftwareOverlay({
                       ? "Groq"
                       : payload.meta.engine === "openai"
                         ? "OpenAI"
-                        : "AI";
+                        : payload.meta.engine === "gemini"
+                          ? "Gemini"
+                          : "AI";
                 resolvedEngine = eng;
                 setLiveApiError(null);
                 setQaList((prev) =>
                   prev.map((q) => (q.id === qaId ? { ...q, engine: eng } : q))
                 );
+                updatePipelineTrace(traceId, {
+                  llmProvider: eng,
+                  llmModel: payload.meta.model || null,
+                  region: payload.meta.region || headerRegion || null,
+                  gateMs:
+                    payload.meta.gateMs !== undefined
+                      ? payload.meta.gateMs
+                      : null,
+                });
               }
               if (payload.dsaData) {
                 const dsaPayload = payload.dsaData;
@@ -1219,6 +1371,13 @@ export function SoftwareOverlay({
                     1,
                     Math.round(performance.now() - requestStartedAt)
                   );
+                  updatePipelineTrace(traceId, {
+                    ttftMs: measuredLatency,
+                    serverTtftMs: payload.timings?.llmTtftMs ?? null,
+                    gateMs: payload.timings?.gateMs ?? null,
+                    region: payload.timings?.region || headerRegion || null,
+                    llmModel: payload.timings?.model || null,
+                  });
                 }
                 setActiveProblemContext(dsaPayload.problemContext);
                 activeProblemContextRef.current = dsaPayload.problemContext;
@@ -1246,6 +1405,13 @@ export function SoftwareOverlay({
                     1,
                     Math.round(performance.now() - requestStartedAt)
                   );
+                  updatePipelineTrace(traceId, {
+                    ttftMs: measuredLatency,
+                    serverTtftMs: payload.timings?.llmTtftMs ?? null,
+                    gateMs: payload.timings?.gateMs ?? null,
+                    region: payload.timings?.region || headerRegion || null,
+                    llmModel: payload.timings?.model || null,
+                  });
                 }
                 setQaList((prev) =>
                   prev.map((q) => {
@@ -1266,6 +1432,13 @@ export function SoftwareOverlay({
               }
               if (payload.error) {
                 setLiveApiError(payload.error);
+                updatePipelineTrace(traceId, {
+                  status: "error",
+                  errorMessage: payload.error,
+                  httpStatus: payload.timings?.httpStatus ?? resp.status,
+                  totalMs: Math.round(performance.now() - requestStartedAt),
+                  serverMs: payload.timings?.serverTotalMs ?? null,
+                });
                 setQaList((prev) =>
                   prev.map((q) =>
                     q.id === qaId
@@ -1275,6 +1448,19 @@ export function SoftwareOverlay({
                 );
               }
               if (payload.done) {
+                updatePipelineTrace(traceId, {
+                  status: "ok",
+                  totalMs: Math.round(performance.now() - requestStartedAt),
+                  serverMs:
+                    payload.timings?.serverTotalMs ??
+                    payload.timings?.llmTtftMs ??
+                    null,
+                  serverTtftMs: payload.timings?.llmTtftMs ?? null,
+                  gateMs: payload.timings?.gateMs ?? null,
+                  region: payload.timings?.region || headerRegion || null,
+                  llmModel: payload.timings?.model || null,
+                  httpStatus: payload.timings?.httpStatus ?? resp.status,
+                });
                 setQaList((prev) =>
                   prev.map((q) =>
                     q.id === qaId
@@ -1351,6 +1537,11 @@ export function SoftwareOverlay({
           return;
         }
         const msg = err instanceof Error ? err.message : "Network error.";
+        updatePipelineTrace(traceId, {
+          status: "error",
+          errorMessage: msg,
+          totalMs: Math.round(performance.now() - requestStartedAt),
+        });
         setQaList((prev) =>
           prev.map((q) =>
             q.id === qaId ? { ...q, isStreaming: false, error: msg } : q
@@ -1358,7 +1549,7 @@ export function SoftwareOverlay({
         );
       }
     },
-    [ensureActiveSessionRecord, persistActiveSessionRecord]
+    [ensureActiveSessionRecord, persistActiveSessionRecord, pushPipelineTrace, updatePipelineTrace]
   );
 
 
@@ -1394,6 +1585,36 @@ export function SoftwareOverlay({
         isFinalAfterWait: true,
       });
       if (gateCheck.action !== "allow") {
+        const audioSnap = audioDiagRef.current;
+        pushPipelineTrace({
+          id: `blocked-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: formatNow(),
+          source: "typed",
+          audioActive: audioSnap.active,
+          audioMode: audioSnap.active ? audioSnap.modeLabel : "Typed",
+          audioDbfs: audioSnap.active ? audioSnap.dbfs : null,
+          audioWarning: audioSnap.micError,
+          sttMode: lastSttDiagRef.current.mode,
+          rawTranscript: questionText.trim(),
+          cleanedTranscript: gateCheck.cleanedText || cleaned,
+          sttMs: lastSttDiagRef.current.sttMs,
+          wsStatus: audioSnap.wsStatus,
+          wsCloseCode: audioSnap.wsCloseCode,
+          filterStatus: "BLOCKED",
+          filterReason: gateCheck.reason || "filtered",
+          backendHost: getApiBaseUrl() || window.location.origin,
+          serverMs: null,
+          gateMs: null,
+          region: null,
+          llmProvider: null,
+          llmModel: null,
+          httpStatus: null,
+          ttftMs: null,
+          serverTtftMs: null,
+          totalMs: null,
+          status: "blocked",
+          errorMessage: `Blocked by question-filter (${gateCheck.reason})`,
+        });
         if (existingCardId) {
           setQaList((prev) => prev.filter((q) => q.id !== existingCardId));
         }
@@ -1496,7 +1717,7 @@ export function SoftwareOverlay({
         allowWhenPaused
       );
     },
-    [maxPrompts, streamAnswerFromEndpoint]
+    [maxPrompts, pushPipelineTrace, streamAnswerFromEndpoint]
   );
 
   // Sync live events (Dashboard Start Session, Target Profile updates, Python loopback audio)
@@ -1719,10 +1940,6 @@ export function SoftwareOverlay({
       audioCtxRef.current = null;
       monitorGainRef.current = null;
     }
-    if (mixAudioCtxRef.current) {
-      void mixAudioCtxRef.current.close();
-      mixAudioCtxRef.current = null;
-    }
     if (audioStreamRef.current) {
       audioStreamRef.current.getTracks().forEach((t) => t.stop());
       audioStreamRef.current = null;
@@ -1733,7 +1950,19 @@ export function SoftwareOverlay({
       );
       extraAudioStreamsRef.current = [];
     }
-  }, []);
+    const standbyDiag: AudioInputDiagnostics = {
+      active: false,
+      modeLabel: "Standby",
+      dbfs: -60,
+      rms: 0,
+      signalState: "Standby",
+      wsStatus: "Idle",
+      wsCloseCode: null,
+      micError: micDiagError,
+    };
+    audioDiagRef.current = standbyDiag;
+    setAudioDiag(standbyDiag);
+  }, [micDiagError]);
 
   const stopScreenStream = useCallback(() => {
     if (videoScanTimerRef.current !== null) {
@@ -1869,6 +2098,39 @@ export function SoftwareOverlay({
     speechActiveRef.current = false;
 
     if (gate.action === "ignore") {
+      const audioSnap = audioDiagRef.current;
+      pushPipelineTrace({
+        id: `stt-blocked-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: formatNow(),
+        source: "voice",
+        audioActive: audioSnap.active,
+        audioMode: audioSnap.modeLabel,
+        audioDbfs: audioSnap.dbfs,
+        audioWarning:
+          audioSnap.signalState === "Clipping"
+            ? "Mic clipping (> -2 dBFS)"
+            : audioSnap.micError,
+        sttMode: lastSttDiagRef.current.mode,
+        rawTranscript: rawCandidateText,
+        cleanedTranscript: gate.cleanedText || candidateText,
+        sttMs: lastSttDiagRef.current.sttMs,
+        wsStatus: audioSnap.wsStatus,
+        wsCloseCode: audioSnap.wsCloseCode,
+        filterStatus: "BLOCKED",
+        filterReason: gate.reason || "ignored",
+        backendHost: getApiBaseUrl() || window.location.origin,
+        serverMs: null,
+        gateMs: null,
+        region: null,
+        llmProvider: null,
+        llmModel: null,
+        httpStatus: null,
+        ttftMs: null,
+        serverTtftMs: null,
+        totalMs: null,
+        status: "blocked",
+        errorMessage: `Question Filter blocked: ${gate.reason}`,
+      });
       // If the candidate just spoke a declarative answer via Mic/Call+Mic right after an AI answer,
       // attach it as `candidate_response` on the latest Session History turn (0 new cards, 0 prompts deducted).
       if (
@@ -1893,9 +2155,21 @@ export function SoftwareOverlay({
       return;
     }
 
+    pendingTraceSeedRef.current = {
+      source: "voice",
+      rawTranscript: rawCandidateText,
+      cleanedTranscript: gate.cleanedText,
+      sttMode: lastSttDiagRef.current.mode,
+      sttMs: lastSttDiagRef.current.sttMs,
+      wsStatus: audioDiagRef.current.wsStatus,
+      wsCloseCode: audioDiagRef.current.wsCloseCode,
+      filterStatus: "PASSED",
+      filterReason: gate.reason || "allowed",
+    };
+
     // Valid complete interview question: create ONE clean Q&A card and stream AI answer immediately
     void askQuestion(gate.cleanedText, pending.fastMode, false, targetCardId);
-  }, [askQuestion, persistActiveSessionRecord]);
+  }, [askQuestion, persistActiveSessionRecord, pushPipelineTrace]);
 
   const transcribeWavBlob = useCallback(
     async (
@@ -1943,6 +2217,7 @@ export function SoftwareOverlay({
       }).toString();
       const transcribeUrl = `${apiUrl("/api/transcribe")}?${qs}`;
 
+      const sttStartedAt = performance.now();
       try {
         // Send complete self-contained binary .wav Blob (~94KB per 3.5s micro-chunk, well below Vercel 4.5MB limit)
         const resp = await fetch(transcribeUrl, {
@@ -1952,6 +2227,7 @@ export function SoftwareOverlay({
           },
           body: wavBlob,
         });
+        const sttMs = Math.round(performance.now() - sttStartedAt);
         const contentType = (resp.headers.get("content-type") || "").toLowerCase();
         const rawText = await resp.text();
         if (
@@ -1981,8 +2257,15 @@ export function SoftwareOverlay({
           throw new Error(data.error || "Transcription failed.");
         }
         setLiveApiError(null);
+        const cleanedChunk = (data.text || "").trim();
+        lastSttDiagRef.current = {
+          mode: "REST WAV",
+          sttMs,
+          rawTranscript: cleanedChunk,
+          wsStatus: audioDiagRef.current.wsStatus,
+          wsCloseCode: audioDiagRef.current.wsCloseCode,
+        };
         if (!data.skipped && opts.epoch === activeQuestionEpochRef.current) {
-          const cleanedChunk = (data.text || "").trim();
           if (cleanedChunk.length > 0) {
             incompleteWaitExtendedRef.current = false;
             orderedChunkTextsRef.current.set(opts.seq, cleanedChunk);
@@ -1994,6 +2277,37 @@ export function SoftwareOverlay({
         const errMsg =
           err instanceof Error ? err.message : "Audio transcription error.";
         setLiveApiError(errMsg);
+        const sttMs = Math.round(performance.now() - sttStartedAt);
+        const audioSnap = audioDiagRef.current;
+        pushPipelineTrace({
+          id: `stt-err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: formatNow(),
+          source: "voice",
+          audioActive: audioSnap.active,
+          audioMode: audioSnap.modeLabel,
+          audioDbfs: audioSnap.dbfs,
+          audioWarning: audioSnap.micError,
+          sttMode: "REST WAV",
+          rawTranscript: "",
+          cleanedTranscript: "",
+          sttMs,
+          wsStatus: audioSnap.wsStatus,
+          wsCloseCode: audioSnap.wsCloseCode,
+          filterStatus: "BLOCKED",
+          filterReason: "stt_error",
+          backendHost: getApiBaseUrl() || window.location.origin,
+          serverMs: null,
+          gateMs: null,
+          region: null,
+          llmProvider: null,
+          llmModel: null,
+          httpStatus: null,
+          ttftMs: null,
+          serverTtftMs: null,
+          totalMs: sttMs,
+          status: "error",
+          errorMessage: errMsg,
+        });
       } finally {
         inFlightChunksRef.current = Math.max(0, inFlightChunksRef.current - 1);
         if (opts.epoch === activeQuestionEpochRef.current && pendingFinalizeRef.current) {
@@ -2001,7 +2315,7 @@ export function SoftwareOverlay({
         }
       }
     },
-    [commitPendingAnswerIfReady, rebuildLiveTranscript]
+    [commitPendingAnswerIfReady, pushPipelineTrace, rebuildLiveTranscript]
   );
 
   // Manual instant flush trigger ("Answer Now" / Alt+A & Fast / Alt+X) — immediately
@@ -2049,10 +2363,11 @@ export function SoftwareOverlay({
   // questions up to 5 full minutes (300s) before triggering an answer after 1.6s true silence.
   const attachAudioMeter = useCallback(
     (
-      audioStream: MediaStream,
+      audioStreamsInput: MediaStream | MediaStream[],
       monitor: boolean,
       allowWebSpeechFallback = false,
-      enableMicNoiseGate = false
+      enableMicNoiseGate = false,
+      boostStream: MediaStream | null = null
     ) => {
       try {
         const AudioCtx =
@@ -2060,14 +2375,52 @@ export function SoftwareOverlay({
           (window as unknown as { webkitAudioContext: typeof AudioContext })
             .webkitAudioContext;
 
-        // Run AudioContext at native device rate (44.1kHz / 48kHz) and perform exact anti-aliased
-        // downsampling to 16,000 Hz in JS to avoid buggy OS/WASAPI hardware sample-rate distortion.
+        const streams = (
+          Array.isArray(audioStreamsInput) ? audioStreamsInput : [audioStreamsInput]
+        ).filter((s) => s.getAudioTracks().length > 0);
+        if (streams.length === 0) return;
+
+        // Run ONE unified AudioContext at native device rate (44.1kHz / 48kHz) and perform
+        // anti-aliased downsampling to 16,000 Hz in JS (eliminates dual-AudioContext stalls).
         const ctx = new AudioCtx();
         if (ctx.state === "suspended") {
           void ctx.resume().catch(() => {});
         }
 
-        const source = ctx.createMediaStreamSource(audioStream);
+        let sourceNode: AudioNode;
+        if (streams.length > 1) {
+          const compressor = ctx.createDynamicsCompressor();
+          compressor.threshold.setValueAtTime(-18, ctx.currentTime);
+          compressor.knee.setValueAtTime(18, ctx.currentTime);
+          compressor.ratio.setValueAtTime(6, ctx.currentTime);
+          compressor.attack.setValueAtTime(0.003, ctx.currentTime);
+          compressor.release.setValueAtTime(0.2, ctx.currentTime);
+
+          const masterGain = ctx.createGain();
+          masterGain.gain.setValueAtTime(0.95, ctx.currentTime);
+          compressor.connect(masterGain);
+
+          for (const s of streams) {
+            s.getAudioTracks().forEach((t) => {
+              t.enabled = true;
+            });
+            const src = ctx.createMediaStreamSource(s);
+            const trackGain = ctx.createGain();
+            trackGain.gain.setValueAtTime(
+              boostStream && s === boostStream ? 1.15 : 1.0,
+              ctx.currentTime
+            );
+            src.connect(trackGain);
+            trackGain.connect(compressor);
+          }
+          sourceNode = masterGain;
+        } else {
+          streams[0].getAudioTracks().forEach((t) => {
+            t.enabled = true;
+          });
+          sourceNode = ctx.createMediaStreamSource(streams[0]);
+        }
+
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 512;
         analyser.smoothingTimeConstant = 0.65;
@@ -2075,7 +2428,7 @@ export function SoftwareOverlay({
         const gain = ctx.createGain();
         gain.gain.value = monitor ? 1.0 : 0.0;
 
-        source.connect(analyser);
+        sourceNode.connect(analyser);
         analyser.connect(gain);
         gain.connect(ctx.destination);
 
@@ -2085,9 +2438,28 @@ export function SoftwareOverlay({
         const processor = ctx.createScriptProcessor(bufferSize, 2, 1);
         const silentSink = ctx.createGain();
         silentSink.gain.value = 0.0;
-        source.connect(processor);
+        sourceNode.connect(processor);
         processor.connect(silentSink);
         silentSink.connect(ctx.destination);
+
+        const activeModeLabel =
+          streams.length > 1
+            ? "Call + Mic (Mixed)"
+            : enableMicNoiseGate
+              ? "Call / Mic"
+              : "Microphone / Loopback";
+        const initialDiag: AudioInputDiagnostics = {
+          active: true,
+          modeLabel: activeModeLabel,
+          dbfs: -60,
+          rms: 0,
+          signalState: "Silence",
+          wsStatus: "Connecting...",
+          wsCloseCode: null,
+          micError: null,
+        };
+        audioDiagRef.current = initialDiag;
+        setAudioDiag(initialDiag);
 
         audioCtxRef.current = ctx;
         analyserRef.current = analyser;
@@ -2281,6 +2653,12 @@ export function SoftwareOverlay({
             }
             if (!isListeningRef.current || !isEngineRunningRef.current) return;
             if (!cfg || !cfg.ok || cfg.mode === "fallback") {
+              audioDiagRef.current = {
+                ...audioDiagRef.current,
+                wsStatus: "REST WAV Fallback",
+                wsCloseCode: null,
+              };
+              setAudioDiag(audioDiagRef.current);
               startWebSpeechBackup();
               return;
             }
@@ -2304,6 +2682,12 @@ export function SoftwareOverlay({
             }
 
             if (!ws) {
+              audioDiagRef.current = {
+                ...audioDiagRef.current,
+                wsStatus: "REST WAV Fallback",
+                wsCloseCode: null,
+              };
+              setAudioDiag(audioDiagRef.current);
               startWebSpeechBackup();
               return;
             }
@@ -2317,6 +2701,12 @@ export function SoftwareOverlay({
               }
               dgWsActiveRef.current = true;
               setLiveApiError(null);
+              audioDiagRef.current = {
+                ...audioDiagRef.current,
+                wsStatus: cfg?.mode === "proxy" ? "WS Proxy Open" : "WS Direct Open",
+                wsCloseCode: null,
+              };
+              setAudioDiag(audioDiagRef.current);
               // Flush any early 16kHz PCM frames captured while the socket was handshaking
               const queuedFrames = dgPendingPcmQueueRef.current.splice(0);
               for (const buf of queuedFrames) {
@@ -2389,9 +2779,24 @@ export function SoftwareOverlay({
                 if (result.didUpdate && result.displayText) {
                   incompleteWaitExtendedRef.current = false;
                   syncLivePreviewCard(result.displayText);
+                  if (dgUtteranceStartedAtRef.current === 0) {
+                    dgUtteranceStartedAtRef.current = Date.now();
+                  }
+                  const wsSttMs = Math.max(
+                    1,
+                    Date.now() - dgUtteranceStartedAtRef.current
+                  );
+                  lastSttDiagRef.current = {
+                    mode: "Deepgram WS",
+                    sttMs: wsSttMs,
+                    rawTranscript: result.displayText,
+                    wsStatus: audioDiagRef.current.wsStatus,
+                    wsCloseCode: null,
+                  };
                 }
 
                 if (result.shouldFinalizeNow) {
+                  dgUtteranceStartedAtRef.current = 0;
                   if (pauseTriggerTimerRef.current !== null) {
                     window.clearTimeout(pauseTriggerTimerRef.current);
                     pauseTriggerTimerRef.current = null;
@@ -2412,6 +2817,7 @@ export function SoftwareOverlay({
                   }
                   pauseTriggerTimerRef.current = window.setTimeout(() => {
                     if (transcriptAccRef.current.hasContent()) {
+                      dgUtteranceStartedAtRef.current = 0;
                       pendingFinalizeRef.current = {
                         fastMode: false,
                         forceFinalize: true,
@@ -2427,9 +2833,20 @@ export function SoftwareOverlay({
 
             ws.onerror = () => {
               dgWsActiveRef.current = false;
+              audioDiagRef.current = {
+                ...audioDiagRef.current,
+                wsStatus: "WS Error -> REST WAV",
+              };
+              setAudioDiag(audioDiagRef.current);
             };
 
-            ws.onclose = () => {
+            ws.onclose = (ev) => {
+              audioDiagRef.current = {
+                ...audioDiagRef.current,
+                wsStatus: `Closed (${ev.code}) -> REST WAV`,
+                wsCloseCode: ev.code,
+              };
+              setAudioDiag(audioDiagRef.current);
               if (dgKeepAliveRef.current !== null) {
                 window.clearInterval(dgKeepAliveRef.current);
                 dgKeepAliveRef.current = null;
@@ -2552,6 +2969,28 @@ export function SoftwareOverlay({
           }
           const monoInput = downmixToMonoFloat32(channels);
           if (monoInput.length === 0) return;
+
+          const liveLevel = computeRmsAndDb(monoInput);
+          const nextSignalState: AudioInputDiagnostics["signalState"] =
+            liveLevel.db > -2
+              ? "Clipping"
+              : liveLevel.rms > 0.008
+                ? "Speech"
+                : "Silence";
+          audioDiagRef.current = {
+            ...audioDiagRef.current,
+            active: true,
+            dbfs: Math.round(liveLevel.db),
+            rms: Number(liveLevel.rms.toFixed(4)),
+            signalState: nextSignalState,
+          };
+          if (showDiagnosticsPanelRef.current) {
+            const nowDiagMs = Date.now();
+            if (nowDiagMs - lastAudioDiagPushAtRef.current >= 240) {
+              lastAudioDiagPushAtRef.current = nowDiagMs;
+              setAudioDiag(audioDiagRef.current);
+            }
+          }
 
           // Primary zero-lag path: stream exact 16,000 Hz 16-bit mono Linear16 PCM to Deepgram Nova-3
           const ws = dgWsRef.current;
@@ -2942,64 +3381,20 @@ export function SoftwareOverlay({
       return;
     }
 
-    // Properly mix System Loopback + Physical Microphone through balanced GainNodes + DynamicsCompressorNode
-    // so the combined signal never clips, echoes, or phase-cancels before 16kHz PCM encoding.
-    let finalStream: MediaStream = acquiredStreams[0];
-    if (acquiredStreams.length > 1) {
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext })
-            .webkitAudioContext;
-        const mixCtx = new AudioCtx();
-        mixAudioCtxRef.current = mixCtx;
-        if (mixCtx.state === "suspended") {
-          await mixCtx.resume().catch(() => {});
-        }
-
-        const compressor = mixCtx.createDynamicsCompressor();
-        compressor.threshold.setValueAtTime(-18, mixCtx.currentTime);
-        compressor.knee.setValueAtTime(18, mixCtx.currentTime);
-        compressor.ratio.setValueAtTime(6, mixCtx.currentTime);
-        compressor.attack.setValueAtTime(0.003, mixCtx.currentTime);
-        compressor.release.setValueAtTime(0.2, mixCtx.currentTime);
-
-        const masterGain = mixCtx.createGain();
-        masterGain.gain.setValueAtTime(0.95, mixCtx.currentTime);
-
-        const dest = mixCtx.createMediaStreamDestination();
-        compressor.connect(masterGain);
-        masterGain.connect(dest);
-
-        for (const s of acquiredStreams) {
-          s.getAudioTracks().forEach((t) => {
-            t.enabled = true;
-          });
-          const src = mixCtx.createMediaStreamSource(s);
-          const trackGain = mixCtx.createGain();
-          // Balanced gain staging prevents clipping while keeping close mic speech clearly above VAD floor
-          trackGain.gain.setValueAtTime(
-            s === micStreamAcquired ? 1.15 : 1.0,
-            mixCtx.currentTime
-          );
-          src.connect(trackGain);
-          trackGain.connect(compressor);
-        }
-        extraAudioStreamsRef.current = acquiredStreams;
-        finalStream = dest.stream;
-      } catch {
-        extraAudioStreamsRef.current = acquiredStreams.slice(1);
-        finalStream = acquiredStreams[0];
-      }
-    }
-
-    audioStreamRef.current = finalStream;
+    audioStreamRef.current = acquiredStreams[0];
+    extraAudioStreamsRef.current = acquiredStreams.slice(1);
     isListeningRef.current = true;
     setIsListening(true);
     setListenMode(hasLoopback ? "tab" : "mic");
     setMonitorAudio(true);
 
-    attachAudioMeter(finalStream, false, false, true);
+    attachAudioMeter(
+      acquiredStreams.length > 1 ? acquiredStreams : acquiredStreams[0],
+      false,
+      false,
+      true,
+      micStreamAcquired
+    );
   }, [
     attachAudioMeter,
     refreshAudioInputDevices,
@@ -3882,6 +4277,19 @@ export function SoftwareOverlay({
                 <span>Live A/B</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShowDiagnosticsPanel((v) => !v)}
+              title="Open Pipeline & Latency Inspector (Audio, Deepgram STT, Domain, Groq/Gemini)"
+              className={`app-no-drag inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                showDiagnosticsPanel
+                  ? "border-[#c6f527]/60 bg-[#1a2610] text-[#c6f527]"
+                  : "border-slate-700/80 bg-slate-800/70 text-slate-300 hover:text-white"
+              }`}
+            >
+              <Activity className="h-3 w-3 text-[#c6f527]" />
+              <span>Diagnostics</span>
+            </button>
           </div>
 
           {/* Right Drag Spacer */}
@@ -4114,6 +4522,22 @@ export function SoftwareOverlay({
           <div className="shrink-0 max-h-[75vh] overflow-y-auto hud-scroll border-b border-slate-700/70 bg-[#080d17]/98 p-3">
             <LiveAudioQAEngine compact />
           </div>
+        )}
+
+        {/* Live Pipeline & Latency Inspector Panel (Audio -> Deepgram STT -> Question Filter -> Server -> LLM API) */}
+        {showDiagnosticsPanel && (
+          <PipelineDiagnosticsPanel
+            audioDiag={audioDiag}
+            traces={pipelineTraces}
+            onClearTraces={() => setPipelineTraces([])}
+            onQuickTest={
+              isSessionLive
+                ? (qText) => {
+                    void askQuestion(qText, false, true);
+                  }
+                : undefined
+            }
+          />
         )}
 
         {/* MANDATORY AUTHENTICATION GATE: Block main Q&A workspace and control bar until isAuthenticated === true */}

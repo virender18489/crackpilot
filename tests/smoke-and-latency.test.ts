@@ -164,6 +164,7 @@ async function main() {
     const sseText = await qaRes.text();
     const qaMs = Math.round(performance.now() - tQaStart);
     assert.match(sseText, /isolating slow queries/i);
+    assert.match(sseText, /"timings":\s*\{[^}]*"llmTtftMs":/);
     assert.ok(
       qaMs <= 500,
       `Expected sub-500ms SSE response for Knowledge match, got ${qaMs}ms`
@@ -181,7 +182,23 @@ async function main() {
     assert.equal(ignoreJson.ignored, true);
     console.log("  PASS 7: Casual chatter ignored before LLM invocation");
 
-    console.log("\nALL 7 SMOKE & LATENCY CHECKS PASSED (0 errors).");
+    // 7. Pipeline diagnostics parity endpoint (/api/diagnostics/smoke)
+    const diagRes = await fetch(`${BASE_URL}/api/diagnostics/smoke`);
+    assert.equal(diagRes.status, 200);
+    const diagJson = (await diagRes.json()) as {
+      domain?: { ok?: boolean; region?: string };
+      deepgram?: { status?: number };
+      groq?: { status?: number };
+      gemini?: { status?: number };
+      firestore?: { ok?: boolean };
+    };
+    assert.equal(diagJson.domain?.ok, true);
+    assert.ok(diagJson.deepgram && diagJson.groq && diagJson.gemini && diagJson.firestore);
+    console.log(
+      `  PASS 8: GET /api/diagnostics/smoke -> 200 OK (region=${diagJson.domain?.region}, deepgram=${diagJson.deepgram.status}, groq=${diagJson.groq.status}, gemini=${diagJson.gemini.status})`
+    );
+
+    console.log("\nALL 8 SMOKE & LATENCY CHECKS PASSED (0 errors).");
   } finally {
     if (serverProc && !serverProc.killed) {
       serverProc.kill("SIGTERM");

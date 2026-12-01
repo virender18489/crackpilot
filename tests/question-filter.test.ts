@@ -13,6 +13,7 @@ import {
   hasTrailingIncompleteWord,
   shouldBackendIgnoreTranscript,
 } from "../src/lib/questionFilter.ts";
+import { sanitizePhoneticQuestion } from "../src/lib/phoneticCleaner.ts";
 import {
   MicrophoneNoiseGate,
   SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
@@ -446,11 +447,29 @@ async function testCase6MicrophoneNoiseGateAndZeroQuotaDeduction(): Promise<void
 }
 
 async function testCase7CybersecuritySpiReactShortQuestions(): Promise<void> {
-  console.log("\n[CASE 7] Cybersecurity, SPI & React Short/Spoken Questions Allowed...");
+  console.log("\n[CASE 7] Cybersecurity, SPI->API & React Short/Spoken Questions Allowed...");
+  const spiFixed = sanitizePhoneticQuestion("What is SPI?", {
+    role: "Frontend Developer",
+    skills: "React, REST API",
+  });
+  assert.equal(spiFixed, "What is API?", `Expected "What is SPI?" -> "What is API?", got "${spiFixed}"`);
+
+  const spiHardwarePreserved = sanitizePhoneticQuestion("What is SPI protocol?", {
+    role: "Embedded Systems Engineer",
+    skills: "I2C, UART, SPI",
+  });
+  assert.equal(
+    spiHardwarePreserved,
+    "What is SPI protocol?",
+    "Explicit embedded hardware SPI context must remain SPI"
+  );
+
   const allowedQueries = [
     "What is cybersecurity?",
+    "What is an API?",
     "Explain SPI",
     "What is SPI protocol?",
+    "Explain React",
     "Explain React?",
     "Cyber security basics",
     "REST API vs GraphQL",
@@ -465,7 +484,7 @@ async function testCase7CybersecuritySpiReactShortQuestions(): Promise<void> {
     const backend = shouldBackendIgnoreTranscript(q);
     assert.equal(backend.ignored, false, `Backend should not ignore "${q}"`);
   }
-  console.log("  PASS — All cybersecurity, SPI, API, and React spoken questions pass cleanly.");
+  console.log("  PASS — All cybersecurity, SPI->API, API, and React spoken questions pass cleanly.");
 }
 
 async function main(): Promise<void> {

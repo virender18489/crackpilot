@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import { warmGroqConnection } from "../server/groqHelper.ts";
+import { isFirebaseConfigured, pingFirestore } from "./_firebase.ts";
 import answerHandler from "./answer.ts";
 
 export default async function handler(
@@ -20,15 +21,20 @@ export default async function handler(
     const groqKey = (process.env.GROQ_API_KEY || "")
       .trim()
       .replace(/^['"]|['"]$/g, "");
-    if (groqKey && !/your_|placeholder/i.test(groqKey)) {
-      await warmGroqConnection(groqKey);
-    }
+    await Promise.all([
+      groqKey && !/your_|placeholder/i.test(groqKey)
+        ? warmGroqConnection(groqKey)
+        : Promise.resolve(),
+      isFirebaseConfigured() ? pingFirestore().catch(() => null) : Promise.resolve(),
+    ]);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
+    res.setHeader("Cache-Control", "no-store");
     res.end(
       JSON.stringify({
         ok: true,
         endpoint: "/api/incoming-question",
+        region: process.env.VERCEL_REGION || "local",
         streaming: true,
         ready: true,
         warmed: true,
