@@ -445,6 +445,29 @@ async function testCase6MicrophoneNoiseGateAndZeroQuotaDeduction(): Promise<void
   );
 }
 
+async function testCase7CybersecuritySpiReactShortQuestions(): Promise<void> {
+  console.log("\n[CASE 7] Cybersecurity, SPI & React Short/Spoken Questions Allowed...");
+  const allowedQueries = [
+    "What is cybersecurity?",
+    "Explain SPI",
+    "What is SPI protocol?",
+    "Explain React?",
+    "Cyber security basics",
+    "REST API vs GraphQL",
+  ];
+  for (const q of allowedQueries) {
+    const decision = evaluateQuestionGate(q, { isFinalAfterWait: true });
+    assert.equal(
+      decision.action,
+      "allow",
+      `Expected spoken interview question "${q}" to be allowed, got ${decision.action} (${decision.reason})`
+    );
+    const backend = shouldBackendIgnoreTranscript(q);
+    assert.equal(backend.ignored, false, `Backend should not ignore "${q}"`);
+  }
+  console.log("  PASS — All cybersecurity, SPI, API, and React spoken questions pass cleanly.");
+}
+
 async function main(): Promise<void> {
   console.log("=== Crackpilot Smart Question Filter & Noise Gate Automated Tests ===");
   await testCase1CasualRoomChatter();
@@ -453,7 +476,8 @@ async function main(): Promise<void> {
   await testCase4ValidCompleteQuestionPowerBI();
   await testCase5PausedCompleteSentenceWithCode();
   await testCase6MicrophoneNoiseGateAndZeroQuotaDeduction();
-  console.log("\nALL 6 AUTOMATED TEST CASES PASSED (0 errors).");
+  await testCase7CybersecuritySpiReactShortQuestions();
+  console.log("\nALL 7 AUTOMATED TEST CASES PASSED (0 errors).");
 }
 
 main().catch((err) => {

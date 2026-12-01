@@ -562,6 +562,81 @@ const CORE_TECHNICAL_TERMS = new Set([
   "udp",
   "ssl",
   "tls",
+  // Cybersecurity & Infosec
+  "cyber",
+  "cybersecurity",
+  "security",
+  "firewall",
+  "firewalls",
+  "encryption",
+  "decryption",
+  "hashing",
+  "hash",
+  "malware",
+  "ransomware",
+  "phishing",
+  "ddos",
+  "dos",
+  "mitm",
+  "siem",
+  "soc",
+  "ids",
+  "ips",
+  "vpn",
+  "zerotrust",
+  "zero",
+  "trust",
+  "pentest",
+  "pentesting",
+  "penetration",
+  "vulnerability",
+  "vulnerabilities",
+  "exploit",
+  "owasp",
+  "sqli",
+  "injection",
+  "cryptography",
+  "cipher",
+  "aes",
+  "rsa",
+  "sha",
+  "ipsec",
+  "pki",
+  "certificate",
+  "rbac",
+  "sso",
+  "mfa",
+  "saml",
+  "threat",
+  "breach",
+  // Embedded / Hardware / Serial Protocols (SPI, I2C, UART, etc.)
+  "spi",
+  "i2c",
+  "uart",
+  "usart",
+  "can",
+  "gpio",
+  "pwm",
+  "adc",
+  "dac",
+  "dma",
+  "isr",
+  "interrupt",
+  "interrupts",
+  "rtos",
+  "freertos",
+  "embedded",
+  "microcontroller",
+  "mcu",
+  "firmware",
+  "bootloader",
+  "mosi",
+  "miso",
+  "sclk",
+  "protocol",
+  "protocols",
+  "serial",
+  "bus",
   // DSA / CS / OOP
   "algorithm",
   "algorithms",
@@ -720,7 +795,7 @@ function containsTechnicalOrProfileTerm(
   // Multi-word technical phrases
   const joined = words.join(" ");
   if (
-    /\b(power bi|virtual dom|real dom|rest api|custom hook|event loop|system design|data structure|big o|time complexity|space complexity|sql join|group by|order by|ci cd|load balancer|rate limit|message queue|unit test|code review|tell me about yourself)\b/i.test(
+    /\b(cyber\s*security|spi\s+protocol|i2c\s+protocol|zero\s+trust|penetration\s+testing|sql\s+injection|cross\s+site\s+scripting|power bi|virtual dom|real dom|rest api|custom hook|event loop|system design|data structure|big o|time complexity|space complexity|sql join|group by|order by|ci cd|load balancer|rate limit|message queue|unit test|code review|tell me about yourself)\b/i.test(
       joined
     )
   ) {
@@ -905,18 +980,22 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 3. Minimum Complete-Thought Requirement (4+ meaningful words, complete 3-word tech command, or "X vs Y" comparison)
+  // 3. Minimum Complete-Thought Requirement: allow explicit 2+ word questions/commands
+  // (e.g. "Explain React", "What is SPI?", "Cyber security?"), 3-word technical phrases,
+  // or 4+ word interview questions while discarding single-word / non-question noise.
   if (wordCount < 4) {
-    const isCompleteShortTechCommand =
+    const isExplicitShortQuestionOrCommand =
+      wordCount >= 2 &&
+      (cleanedText.includes("?") ||
+        SHORT_COMMAND_STARTERS.test(cleanedText) ||
+        /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText));
+
+    const isShortTechTopic =
+      wordCount >= 2 &&
       wordCount === 3 &&
-      SHORT_COMMAND_STARTERS.test(cleanedText) &&
       containsTechnicalOrProfileTerm(meaningfulWords, profile);
 
-    const isCompleteShortComparison =
-      wordCount >= 3 &&
-      /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText);
-
-    if (isCompleteShortTechCommand || isCompleteShortComparison) {
+    if (isExplicitShortQuestionOrCommand || isShortTechTopic) {
       return {
         action: "allow",
         reason: "valid_short_technical_command",

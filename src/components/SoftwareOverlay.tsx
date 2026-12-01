@@ -654,7 +654,11 @@ export function SoftwareOverlay({
         onProfileChange(data.profile);
       }
 
-      // Sync session-ready status silently in the background without blocking workspace entry
+      // Sync session-ready status AND pre-warm /api/incoming-question (Groq TLS + Firebase OAuth2) silently
+      void fetch(apiUrl("/api/incoming-question"), {
+        method: "GET",
+        cache: "no-store",
+      }).catch(() => {});
       void startLiveSession().catch(() => {});
     } catch (err) {
       console.error("[Crackpilot Overlay] Token authentication failed:", err);
@@ -1752,6 +1756,31 @@ export function SoftwareOverlay({
     setHasSharedScreen(false);
   }, []);
 
+  const syncLivePreviewCard = useCallback((text: string) => {
+    const cleaned = text.replace(/\s+/g, " ").trim();
+    if (!cleaned) return;
+    if (!liveQaCardIdRef.current) {
+      const id = `qa-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      liveQaCardIdRef.current = id;
+      setQaList((prev) => [
+        {
+          id,
+          timestamp: formatNow(),
+          question: cleaned,
+          answer: "",
+          engine: "Listening",
+          isStreaming: false,
+        },
+        ...prev,
+      ]);
+      return;
+    }
+    const activeId = liveQaCardIdRef.current;
+    setQaList((prev) =>
+      prev.map((q) => (q.id === activeId ? { ...q, question: cleaned } : q))
+    );
+  }, []);
+
   const rebuildLiveTranscript = useCallback(() => {
     const orderedChunks = Array.from(orderedChunkTextsRef.current.entries())
       .sort((a, b) => a[0] - b[0])
@@ -1767,8 +1796,11 @@ export function SoftwareOverlay({
     currentUtteranceBufferRef.current = merged;
     liveTranscriptRef.current = merged;
     setHasBufferedSpeech(Boolean(merged || interimTextRef.current));
+    if (merged) {
+      syncLivePreviewCard(merged);
+    }
     return merged;
-  }, []);
+  }, [syncLivePreviewCard]);
 
   const commitPendingAnswerIfReady = useCallback(() => {
     const pending = pendingFinalizeRef.current;
@@ -2356,6 +2388,7 @@ export function SoftwareOverlay({
 
                 if (result.didUpdate && result.displayText) {
                   incompleteWaitExtendedRef.current = false;
+                  syncLivePreviewCard(result.displayText);
                 }
 
                 if (result.shouldFinalizeNow) {
@@ -2426,9 +2459,9 @@ export function SoftwareOverlay({
         void openDeepgramLiveSocket(0);
 
         // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
-        // Wait 1.35s of silence before finalizing so brief mid-question pauses never cut off.
-        const FALLBACK_PAUSE_MS = 1350;
-        const FALLBACK_MAX_UTTERANCE_MS = 3_200;
+        // Wait 1.15s of silence before finalizing so brief mid-question pauses never cut off.
+        const FALLBACK_PAUSE_MS = 1150;
+        const FALLBACK_MAX_UTTERANCE_MS = 2_800;
 
         const maxPreRollFrames = Math.max(
           1,
@@ -2611,20 +2644,21 @@ export function SoftwareOverlay({
             }
             if (now >= calibrationEndsAt) {
               const avgAmbient =
-                noiseSampleCount > 0 ? noiseSampleSum / noiseSampleCount : 0.006;
-              noiseFloorRms = Math.min(0.04, Math.max(0.003, avgAmbient));
+                noiseSampleCount > 0 ? noiseSampleSum / noiseSampleCount : 0.003;
+              noiseFloorRms = Math.min(0.018, Math.max(0.0015, avgAmbient));
               isCalibratingNoise = false;
             }
             return;
           }
 
+          // Sensitive thresholds tuned for Windows laptop mics & Call+Mic mixer so normal speech always captures
           const speechStartThreshold = Math.min(
-            0.12,
-            Math.max(0.015, noiseFloorRms * 2.2 + 0.006)
+            0.05,
+            Math.max(0.0055, noiseFloorRms * 1.8 + 0.003)
           );
           const speechSustainThreshold = Math.min(
-            0.09,
-            Math.max(0.012, noiseFloorRms * 1.8 + 0.005)
+            0.038,
+            Math.max(0.0042, noiseFloorRms * 1.4 + 0.0022)
           );
           const activeThreshold = speechActiveRef.current
             ? speechSustainThreshold
@@ -2663,8 +2697,8 @@ export function SoftwareOverlay({
             }
           } else {
             noiseFloorRms = Math.min(
-              0.04,
-              Math.max(0.003, noiseFloorRms * 0.96 + rms * 0.04)
+              0.018,
+              Math.max(0.0015, noiseFloorRms * 0.96 + rms * 0.04)
             );
             preRollPcmRef.current.push(frameCopy);
             if (preRollPcmRef.current.length > maxPreRollFrames) {
@@ -2678,7 +2712,7 @@ export function SoftwareOverlay({
         console.warn("[Crackpilot Audio] Web Audio live stream init warning:", err);
       }
     },
-    [commitPendingAnswerIfReady, transcribeWavBlob]
+    [commitPendingAnswerIfReady, syncLivePreviewCard, transcribeWavBlob]
   );
 
   // Capture purely from Physical Microphone with echoCancellation, noiseSuppression, and autoGainControl
@@ -2943,9 +2977,9 @@ export function SoftwareOverlay({
           });
           const src = mixCtx.createMediaStreamSource(s);
           const trackGain = mixCtx.createGain();
-          // Balanced gain staging prevents clipping when both system call & mic are active
+          // Balanced gain staging prevents clipping while keeping close mic speech clearly above VAD floor
           trackGain.gain.setValueAtTime(
-            s === micStreamAcquired ? 0.85 : 0.85,
+            s === micStreamAcquired ? 1.15 : 1.0,
             mixCtx.currentTime
           );
           src.connect(trackGain);
@@ -3395,7 +3429,11 @@ export function SoftwareOverlay({
       )
     );
 
-    // Start SSE stream and audio capture IN PARALLEL (never block mic/Deepgram startup on /api/health probe)
+    // Start SSE stream, AI Lambda pre-warm, and audio capture IN PARALLEL
+    void fetch(apiUrl("/api/incoming-question"), {
+      method: "GET",
+      cache: "no-store",
+    }).catch(() => {});
     void connectEventStream(false).catch((err) => {
       console.error("[Crackpilot Overlay] Start stream failed:", err);
     });

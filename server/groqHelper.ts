@@ -13,7 +13,7 @@ export const PREFERRED_GROQ_MODELS = [
   "qwen/qwen3.8-27b",
   "openai/gpt-oss-20b",
   "openai/gpt-oss-120b",
-  "llama-3.3-70b-versatile",
+  "allam-2-7b",
 ] as const;
 
 const NON_CHAT_MODEL_PATTERN =
@@ -301,7 +301,28 @@ export async function streamGroqChatCompletion(
         }
         throw new DOMException("Aborted", "AbortError");
       }
-      const { done, value } = await reader.read();
+      let readResult: ReadableStreamReadResult<Uint8Array>;
+      if (emittedChars === 0) {
+        let firstChunkTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          readResult = await Promise.race([
+            reader.read(),
+            new Promise<never>((_, reject) => {
+              firstChunkTimer = setTimeout(() => {
+                try {
+                  void reader.cancel();
+                } catch {}
+                reject(new Error(`Groq model ${model} stalled before first token (>2400ms).`));
+              }, 2400);
+            }),
+          ]);
+        } finally {
+          if (firstChunkTimer !== null) clearTimeout(firstChunkTimer);
+        }
+      } else {
+        readResult = await reader.read();
+      }
+      const { done, value } = readResult;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");

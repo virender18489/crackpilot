@@ -804,10 +804,21 @@ export async function verifyFirestoreToken(token: string): Promise<
   };
 }
 
+const VERIFIED_QUOTA_CACHE = new Map<
+  string,
+  {
+    fetchedAt: number;
+    docId: string;
+    account: AdminAccountRecord;
+    isActive: boolean;
+  }
+>();
+const VERIFIED_QUOTA_CACHE_TTL_MS = 12_000;
+
 /**
- * Verifies live Firestore quota in a single read and returns a deferred `commitIncrement`
- * writer so `/api/answer` can run quota verification + Groq streaming in parallel and persist
- * usage before closing the response without blocking Time-To-First-Word.
+ * Verifies live Firestore quota in a single read (or 12s healthy-headroom cache)
+ * and returns a deferred `commitIncrement` writer so `/api/answer` can run quota verification
+ * + Groq streaming in parallel and persist usage before closing without blocking TTFW.
  */
 export async function prepareFirestoreUsageGate(
   token: string,
@@ -849,8 +860,36 @@ export async function prepareFirestoreUsageGate(
     };
   }
 
-  const found = await getFirestoreUserRecord(clean);
+  const nowMs = Date.now();
+  const cacheKey = clean.toUpperCase();
+  const cached = action === "answer" ? VERIFIED_QUOTA_CACHE.get(cacheKey) : undefined;
+  let found:
+    | {
+        docId: string;
+        account: AdminAccountRecord;
+        isActive: boolean;
+        targetProfile?: TargetProfile | null;
+      }
+    | null = null;
+
+  if (
+    cached &&
+    nowMs - cached.fetchedAt < VERIFIED_QUOTA_CACHE_TTL_MS &&
+    cached.isActive &&
+    cached.account.promptLimit - cached.account.promptsUsed > 3 &&
+    cached.account.remainingSeconds > 90
+  ) {
+    found = {
+      docId: cached.docId,
+      account: { ...cached.account },
+      isActive: cached.isActive,
+    };
+  } else {
+    found = await getFirestoreUserRecord(clean);
+  }
+
   if (!found) {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
     return {
       allowed: false,
       status: 403,
@@ -860,6 +899,7 @@ export async function prepareFirestoreUsageGate(
 
   const preQuota = buildFirestoreQuotaSnapshot(found.account, found.isActive);
   if (preQuota.blockedReason) {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
     return {
       allowed: false,
       status: 403,
@@ -869,6 +909,7 @@ export async function prepareFirestoreUsageGate(
   }
 
   if (action === "capture" && found.account.capturesUsed >= found.account.captureLimit) {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
     return {
       allowed: false,
       status: 403,
@@ -891,6 +932,7 @@ export async function prepareFirestoreUsageGate(
     try {
       await firestore.collection(USERS_COLLECTION).doc(targetDocId).update(updatePayload);
     } catch (err) {
+      VERIFIED_QUOTA_CACHE.delete(cacheKey);
       console.warn("[Crackpilot Firebase] Deferred usage increment failed:", err);
     }
   };
@@ -904,6 +946,17 @@ export async function prepareFirestoreUsageGate(
         : found.account.capturesUsed,
     lastActiveAt: nowIso,
   };
+
+  if (updatedAccount.promptLimit - updatedAccount.promptsUsed > 3 && updatedAccount.remainingSeconds > 90) {
+    VERIFIED_QUOTA_CACHE.set(cacheKey, {
+      fetchedAt: nowMs,
+      docId: targetDocId,
+      account: updatedAccount,
+      isActive: found.isActive,
+    });
+  } else {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
+  }
 
   return {
     allowed: true,

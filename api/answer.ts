@@ -36,6 +36,7 @@ import {
   checkAndIncrementFirestoreUsage,
   isFirebaseConfigured,
   logFirestoreQa,
+  pingFirestore,
   prepareFirestoreUsageGate,
 } from "./_firebase.ts";
 
@@ -179,9 +180,10 @@ export default async function handler(
 
   if (req.method === "GET") {
     const groqKey = readCleanKey("GROQ_API_KEY");
-    if (groqKey) {
-      await warmGroqConnection(groqKey);
-    }
+    await Promise.all([
+      groqKey ? warmGroqConnection(groqKey) : Promise.resolve(),
+      isFirebaseConfigured() ? pingFirestore().catch(() => null) : Promise.resolve(),
+    ]);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ ok: true, warmed: Boolean(groqKey) }));
