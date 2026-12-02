@@ -19,13 +19,14 @@ import {
   isBackgroundNoiseFiller,
 } from "./questionFilter.ts";
 
-export const DEEPGRAM_ENDPOINTING_MS = 350;
+export const DEEPGRAM_ENDPOINTING_MS = 300;
 export const DEEPGRAM_UTTERANCE_END_MS = 2000;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
 export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
-export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 450; // 450ms instant dispatch after any >=2-word is_final chunk
+export const QUESTION_MARK_DISPATCH_MS = 250; // 250ms instant dispatch if finalized chunk ends with '?'
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 350; // 350ms instant dispatch after any >=2-word is_final chunk
 export const INSTANT_FINAL_DISPATCH_MS = FAST_COMPLETE_QUESTION_TRIGGER_MS;
-export const MAX_UTTERANCE_DISPATCH_MS = 2200; // Hard 2.2s max-buffer cap from first spoken word
+export const MAX_UTTERANCE_DISPATCH_MS = 1800; // Hard 1.8s max-buffer cap from first spoken word
 export const MIN_DEEPGRAM_CONFIDENCE = 0.72;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
@@ -555,8 +556,8 @@ export class TranscriptAccumulator {
         hasTrailingIncompleteWord(nextDisplay) ||
         /[,;:\u2014-]$/.test(nextDisplay.trim());
 
-      // Fast instant single-question dispatch: 450ms after ANY is_final:true chunk with >=2 words
-      // (without waiting on Deepgram UtteranceEnd if room/system noise keeps the stream open).
+      // Fast instant single-question dispatch: 250ms if ending with '?', else 350ms after ANY
+      // is_final:true chunk with >=2 words (without waiting on Deepgram UtteranceEnd).
       if (opts?.fastCompleteTrigger && isFinal && this.hasContent() && wordCount >= 2) {
         if (isTrailingFragment) {
           return {
@@ -572,7 +573,9 @@ export class TranscriptAccumulator {
           displayText: nextDisplay,
           didUpdate,
           shouldFinalizeNow: false,
-          silenceTimerActionMs: INSTANT_FINAL_DISPATCH_MS,
+          silenceTimerActionMs: nextDisplay.trim().endsWith("?")
+            ? QUESTION_MARK_DISPATCH_MS
+            : INSTANT_FINAL_DISPATCH_MS,
         };
       }
 
@@ -592,7 +595,9 @@ export class TranscriptAccumulator {
             displayText: nextDisplay,
             didUpdate,
             shouldFinalizeNow: false,
-            silenceTimerActionMs: FAST_COMPLETE_QUESTION_TRIGGER_MS,
+            silenceTimerActionMs: nextDisplay.trim().endsWith("?")
+              ? QUESTION_MARK_DISPATCH_MS
+              : FAST_COMPLETE_QUESTION_TRIGGER_MS,
           };
         }
       } else if (transcript) {

@@ -15,6 +15,7 @@ import {
   MAX_QUESTION_DURATION_MS,
   MAX_UTTERANCE_DISPATCH_MS,
   MIN_DEEPGRAM_CONFIDENCE,
+  QUESTION_MARK_DISPATCH_MS,
   TranscriptAccumulator,
   deduplicateSegmentAgainstCommitted,
   downmixToMonoFloat32,
@@ -207,7 +208,7 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.ok(Math.abs(mono[2] - 0.0) < 1e-6);
 
   // 1E. Verify Deepgram Nova-3 URL configuration & 5-second KeepAlive constant
-  assert.equal(DEEPGRAM_ENDPOINTING_MS, 350);
+  assert.equal(DEEPGRAM_ENDPOINTING_MS, 300);
   assert.equal(DEEPGRAM_UTTERANCE_END_MS, 2000);
   assert.equal(DEEPGRAM_KEEPALIVE_INTERVAL_MS, 5000);
 
@@ -224,10 +225,11 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.equal(dgUrl.searchParams.get("smart_format"), "true");
   assert.equal(dgUrl.searchParams.get("punctuate"), "true");
   assert.equal(dgUrl.searchParams.get("interim_results"), "true");
-  assert.equal(dgUrl.searchParams.get("endpointing"), "350");
+  assert.equal(dgUrl.searchParams.get("vad_events"), "true");
+  assert.equal(dgUrl.searchParams.get("endpointing"), "300");
   assert.equal(dgUrl.searchParams.get("utterance_end_ms"), "2000");
   const boosted = dgUrl.searchParams.getAll("keyterm").map((k) => k.toLowerCase());
-  for (const mustHave of ["virtual dom", "real dom", "react", "typescript", "async", "defer", "useeffect"]) {
+  for (const mustHave of ["next.js", "node.js", "react.js", "javascript", "api", "qa", "virtual dom", "real dom", "react", "typescript", "async", "defer", "useeffect"]) {
     assert.ok(boosted.includes(mustHave), `Expected Deepgram keyterm "${mustHave}" to be boosted`);
   }
 
@@ -408,14 +410,23 @@ async function runTest3HumanToneAndVirtualDomAccuracy(): Promise<void> {
 }
 
 async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
-  console.log("\n[TEST 4] Instant 450ms Dispatch, 2.2s Cap, Noise Rejection & Zero Question Merging...");
+  console.log("\n[TEST 4] Instant 250ms/350ms Dispatch, 1.8s Cap, Noise Extraction & Zero Question Merging...");
 
-  assert.equal(INSTANT_FINAL_DISPATCH_MS, 450);
-  assert.equal(MAX_UTTERANCE_DISPATCH_MS, 2200);
+  assert.equal(QUESTION_MARK_DISPATCH_MS, 250);
+  assert.equal(INSTANT_FINAL_DISPATCH_MS, 350);
+  assert.equal(MAX_UTTERANCE_DISPATCH_MS, 1800);
   assert.equal(MIN_DEEPGRAM_CONFIDENCE, 0.72);
   assert.equal(
     sanitizePhoneticQuestion("What is S p a?", { role: "Frontend Developer" }),
     "What is SPA?"
+  );
+  assert.equal(
+    sanitizePhoneticQuestion("My mom dad what is going on What is Node"),
+    "What is Node.js?"
+  );
+  assert.equal(
+    sanitizePhoneticQuestion("Do it bully What is Difference between QA testing And manual testing."),
+    "What is the difference between QA testing and manual testing?"
   );
 
   const acc = new TranscriptAccumulator();
@@ -433,7 +444,7 @@ async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
     assert.equal(acc.hasContent(), false);
   }
 
-  // 2) Question 1: "What is SPA?" (is_final: true, speech_final: false) MUST schedule 450ms dispatch
+  // 2) Question 1: "What is SPA?" (is_final: true ending with '?') MUST schedule 250ms dispatch
   const q1Res = acc.ingestDeepgramEvent(
     makeDgResult("What is SPA?", { is_final: true, speech_final: false, confidence: 0.96 }),
     t0 + 100,
@@ -442,11 +453,11 @@ async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
   assert.equal(q1Res.displayText, "What is SPA?");
   assert.equal(
     q1Res.silenceTimerActionMs,
-    450,
-    "Any >=2-word is_final chunk must schedule 450ms dispatch even without UtteranceEnd"
+    250,
+    "Any >=2-word is_final chunk ending with '?' must schedule 250ms dispatch"
   );
 
-  // 3) Low-confidence (< 0.72) or stray noise arriving during 450ms countdown MUST NOT append or reset timer
+  // 3) Low-confidence (< 0.72) or stray noise arriving during countdown MUST NOT append or reset timer
   const lowConf = acc.ingestDeepgramEvent(
     makeDgResult("maybe something else", { is_final: false, confidence: 0.55 }),
     t0 + 200,
@@ -475,7 +486,7 @@ async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
     { fastCompleteTrigger: true }
   );
   assert.equal(q2Res.displayText, "What is cybersecurity?");
-  assert.equal(q2Res.silenceTimerActionMs, 450);
+  assert.equal(q2Res.silenceTimerActionMs, 250);
   assert.equal(acc.flushAndReset(), "What is cybersecurity?");
 
   // 5) Sequential live endpoint check: SPA ("S p a") & Cybersecurity clean direct answers with 0 audio complaints

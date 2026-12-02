@@ -5,6 +5,7 @@
 export {
   deduplicateTranscriptText,
   detectProfileDomainKind,
+  extractCleanInterviewQuestion,
   isValidSpokenQuestion,
   sanitizePhoneticQuestion,
   stripTrailingNoiseWords,

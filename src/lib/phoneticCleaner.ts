@@ -288,12 +288,114 @@ export function deduplicateTranscriptText(input: string): string {
 const EMBEDDED_CONTEXT_RE =
   /\b(?:embedded|firmware|microcontroller|mcu|i2c|uart|usart|mosi|miso|sclk|hardware|fpga|verilog|rtos|stm32|arduino|esp32|spi\s+protocol|spi\s+bus|spi\s+interface|spi\s+communication)\b/i;
 
+const QUESTION_START_FINDER_RE =
+  /\b(what(?:'s|\s+is|\s+are|\s+was|\s+were|\s+do|\s+does|\s+did)\s+(?:(?:the\s+)?difference\s+between\b|[a-z0-9.#+])|difference\s+between\b|how\s+(?:do|does|can|would|to|did)\b|why\s+(?:is|are|do|does|did|would)\b|explain\s+(?:the\s+)?[a-z0-9.#+]|describe\s+[a-z0-9.#+]|tell\s+me\s+(?:about|the\s+difference)\b|compare\s+[a-z0-9.#+]|define\s+[a-z0-9.#+]|can\s+you\s+(?:explain|tell|describe|compare|write|implement)\b|write\s+(?:a|an|the)?\s*[a-z0-9.#+])/gi;
+
+const LEADING_DOMESTIC_NOISE_RE =
+  /(?:^|\b)(?:my\s+mom|my\s+dad|mom|dad|what\s+is\s+going\s+on|do\s+it|bully|what\s+happened|i\s+need\s+to\s+go|turn\s+on|turn\s+off|excuse\s+me|hold\s+on|one\s+sec(?:ond)?|wait\s+a\s+(?:sec|minute)|hello|hi\b|hey\b|nancy)\b/i;
+
+const INTERROGATIVE_START_RE =
+  /^(?:what|how|why|when|where|who|which|can|could|would|do|does|did|is|are|was|were|difference\s+between|what\s+is\s+the\s+difference)\b/i;
+
+/**
+ * Strips stray leading room/family chatter from noisy STT transcripts while preserving
+ * the core technical/interview question and normalizing framework suffixes (Node -> Node.js).
+ */
+export function extractCleanInterviewQuestion(
+  rawText: string,
+  profile?: PhoneticProfileContext,
+  opts?: { finalizePunctuation?: boolean }
+): string {
+  const finalizePunctuation = opts?.finalizePunctuation !== false;
+  let text = (rawText || "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+
+  // 1. Collect all potential question-starter offsets in the noisy transcript.
+  const matches: Array<{ index: number; phrase: string }> = [];
+  QUESTION_START_FINDER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = QUESTION_START_FINDER_RE.exec(text)) !== null) {
+    matches.push({ index: m.index, phrase: m[0] });
+  }
+
+  if (matches.length > 0) {
+    // Check from the LAST strong question starter backward so leading chatter
+    // (including accidental "what is going on" before "What is Node") is cleanly stripped.
+    let chosenIdx: number | null = null;
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const idx = matches[i].index;
+      if (idx === 0) break;
+      const prefix = text.slice(0, idx).trim();
+      const tail = text.slice(idx).trim();
+      const tailWordCount = tail.split(/\s+/).filter(Boolean).length;
+      if (tailWordCount < 2) continue;
+
+      // Skip splitting a genuine multi-part question joined by a coordinator unless prefix itself is domestic noise
+      const joinedByConjunction = /\b(?:and|or|then|plus)\s*$/i.test(prefix);
+      const prefixHasPunctuationBreak = /(?:\.\.\.|[.!?])\s*$/.test(prefix);
+      const prefixIsDomesticChatter = LEADING_DOMESTIC_NOISE_RE.test(prefix);
+
+      if (prefixIsDomesticChatter || (prefixHasPunctuationBreak && !joinedByConjunction)) {
+        chosenIdx = idx;
+        break;
+      }
+      if (!joinedByConjunction && /^(?:what\s+is|what's|difference\s+between|how\s+do|how\s+does|explain)\b/i.test(matches[i].phrase)) {
+        // E.g. "Do it bully What is Difference between..."
+        if (prefix.split(/\s+/).length <= 8) {
+          chosenIdx = idx;
+          break;
+        }
+      }
+    }
+
+    if (chosenIdx !== null) {
+      text = text.slice(chosenIdx).trim();
+    }
+  }
+
+  // 2. Fix awkward STT grammar around comparison starters and connectors
+  text = text
+    .replace(/^what\s+is\s+difference\s+between\b/i, "What is the difference between")
+    .replace(/^difference\s+between\b/i, "Difference between")
+    .replace(/\s+\bAnd\b\s+/g, " and ");
+
+  // 3. Normalize standalone tech nouns ("What is Node" -> "What is Node.js", "React JS" -> "React.js")
+  const domainKind = detectProfileDomainKind(profile);
+  if (domainKind !== "non_it") {
+    text = text
+      .replace(/\bnode\s*js\b(?!\.js)/gi, "Node.js")
+      .replace(/\bnext\s*js\b(?!\.js)/gi, "Next.js")
+      .replace(/\breact\s*js\b(?!\.js)/gi, "React.js")
+      .replace(/\bvue\s*js\b(?!\.js)/gi, "Vue.js")
+      .replace(/\b(is|are|about|explain|use|using|learn|node|vs\.?|and)\s+node\b(?=[?!.,\s]*$)/gi, "$1 Node.js")
+      .replace(/^(what\s+is\s+)node\b([?!.,]*)$/i, "$1Node.js$2");
+  }
+
+  text = text.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+
+  // Capitalize opening letter
+  text = text.charAt(0).toUpperCase() + text.slice(1);
+
+  // Convert trailing period on an interrogative into "?" (e.g., "What is Node." -> "What is Node.js?")
+  if (finalizePunctuation && INTERROGATIVE_START_RE.test(text)) {
+    text = text.replace(/[.]+$/, "").trim();
+    if (!text.endsWith("?")) {
+      text = `${text}?`;
+    }
+  }
+
+  return text;
+}
+
 export function sanitizePhoneticQuestion(
   rawQuestion: string,
   profile?: PhoneticProfileContext
 ): string {
   let cleaned = stripTrailingNoiseWords(deduplicateTranscriptText(rawQuestion || ""));
   if (!cleaned) return "";
+
+  cleaned = extractCleanInterviewQuestion(cleaned, profile);
 
   const domainKind = detectProfileDomainKind(profile);
 
@@ -317,7 +419,10 @@ export function sanitizePhoneticQuestion(
     }
   }
 
-  return stripTrailingNoiseWords(deduplicateTranscriptText(cleaned));
+  return extractCleanInterviewQuestion(
+    stripTrailingNoiseWords(deduplicateTranscriptText(cleaned)),
+    profile
+  );
 }
 
 /**

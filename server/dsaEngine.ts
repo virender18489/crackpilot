@@ -323,19 +323,19 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     contextNotes.push(CODE_CREATION_TWO_PART_RULES);
   } else if (threeWayComparison) {
     contextNotes.push(
-      "Format note: Cover all three items in 3 short flowing paragraphs separated by blank lines so none of the three is skipped."
+      "Format note: Explain all three briefly in 2 to 3 short first-person spoken sentences (~45-55 words total), using 'I' and contractions naturally with zero third-person textbook definitions."
     );
   } else if (comparisonMode) {
     contextNotes.push(
-      "Format note: Cover each item in its own short flowing paragraph separated by a blank line."
+      "Format note: Compare them directly in 2 to 3 short first-person spoken sentences (~40-55 words total, e.g., 'In my workflow, I treat QA testing as...'), never starting with a third-person dictionary definition."
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     contextNotes.push(
-      "Length note: Keep the reply to 2 to 3 short simple sentences in one flowing paragraph."
+      "Length & voice note: Keep the reply to 2 to 3 short first-person conversational sentences MAX (~40-55 words total) using 'I', 'my', or 'I've'. NEVER begin with a third-person Wikipedia definition."
     );
   } else {
     contextNotes.push(
-      "Length note: Give the direct answer first, then add 2 to 3 extra simple sentences with a real-life example in flowing paragraphs."
+      "Length & voice note: Speak strictly in first person ('I', 'In my experience') in 2 to 3 crisp conversational sentences (~40-55 words total) with a quick practical detail. NEVER begin with a third-person definition."
     );
   }
 

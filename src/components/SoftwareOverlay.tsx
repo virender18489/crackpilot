@@ -55,7 +55,10 @@ import {
   setApiBaseUrl,
 } from "../lib/api";
 import { cleanHumanResponse } from "../lib/humanStyle";
-import { sanitizePhoneticQuestion } from "../lib/phoneticCleaner";
+import {
+  extractCleanInterviewQuestion,
+  sanitizePhoneticQuestion,
+} from "../lib/phoneticCleaner";
 import {
   clearActiveProblemContextClient,
   clearOverlayAuthStorage,
@@ -197,9 +200,7 @@ export function SoftwareOverlay({
   const [audioInputs, setAudioInputs] = useState<
     Array<{ deviceId: string; label: string }>
   >([]);
-  const [selectedAudioInput, setSelectedAudioInput] = useState<string>(() =>
-    isDesktopApp() ? "call-both" : "default"
-  );
+  const [selectedAudioInput, setSelectedAudioInput] = useState<string>("system-loopback");
   const [hasSharedScreen, setHasSharedScreen] = useState(false);
   const [monitorAudio, setMonitorAudio] = useState(false);
 
@@ -2077,8 +2078,12 @@ export function SoftwareOverlay({
   }, []);
 
   const syncLivePreviewCard = useCallback((text: string) => {
-    const cleaned = text.replace(/\s+/g, " ").trim();
-    if (!cleaned) return;
+    const normalized = text.replace(/\s+/g, " ").trim();
+    if (!normalized) return;
+    const cleaned =
+      extractCleanInterviewQuestion(normalized, profileRef.current, {
+        finalizePunctuation: false,
+      }) || normalized;
     if (!liveQaCardIdRef.current) {
       const id = `qa-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       liveQaCardIdRef.current = id;
@@ -2232,6 +2237,7 @@ export function SoftwareOverlay({
         gate.reason === "no_interview_intent" &&
         gate.cleanedText.split(/\s+/).filter(Boolean).length >= 4 &&
         selectedAudioInputRef.current !== "system" &&
+        selectedAudioInputRef.current !== "system-loopback" &&
         activeSessionRecordRef.current &&
         activeSessionRecordRef.current.turns.length > 0 &&
         Date.now() - lastTurnAnsweredAtRef.current < 60_000
@@ -2897,7 +2903,7 @@ export function SoftwareOverlay({
                   };
                 }
 
-                // Hard 2.2s max-buffer timer from first spoken word of an utterance so no
+                // Hard 1.8s max-buffer timer from first spoken word of an utterance so no
                 // single question ever waits indefinitely if background audio keeps streaming.
                 if (
                   transcriptAccRef.current.hasContent() &&
@@ -3001,8 +3007,8 @@ export function SoftwareOverlay({
         void openDeepgramLiveSocket(0);
 
         // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
-        // Dispatch after 450ms silence or 2.2s hard utterance cap so questions never merge.
-        const FALLBACK_PAUSE_MS = 450;
+        // Dispatch after 350ms silence or 1.8s hard utterance cap so questions never merge.
+        const FALLBACK_PAUSE_MS = 350;
         const FALLBACK_MAX_UTTERANCE_MS = MAX_UTTERANCE_DISPATCH_MS;
 
         const maxPreRollFrames = Math.max(
@@ -3401,6 +3407,7 @@ export function SoftwareOverlay({
 
       const audioTracks = displayStream.getAudioTracks();
       if (audioTracks.length === 0) {
+        setMicDiagError("Select Tab/System Audio or toggle Audio: System + Mic");
         return;
       }
 
@@ -4408,7 +4415,7 @@ export function SoftwareOverlay({
         {/* Fixed-Height Top Header (shrink-0 h-11, never wraps) */}
         <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 overflow-hidden whitespace-nowrap border-b border-slate-700/60 bg-[#0d1220]/95 px-3">
           {/* Left Brand + Drag Zone */}
-          <div className="app-drag flex flex-1 h-full items-center gap-2.5 min-w-0 pl-1">
+          <div className="app-drag flex flex-1 h-full items-center gap-1.5 min-w-0 pl-1 overflow-hidden">
             <span className="flex h-5 w-5 items-center justify-center rounded bg-[#c6f527] text-[11px] font-extrabold text-[#050709] shrink-0">
               C
             </span>
@@ -4417,11 +4424,11 @@ export function SoftwareOverlay({
             </span>
             <span className="inline-flex items-center gap-1 rounded bg-slate-800/90 border border-slate-700/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#b4f416] whitespace-nowrap shrink-0">
               <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
-              <span className="text-slate-500">•</span>
-              <span className="text-emerald-300 font-normal">live</span>
+              <span className="hidden min-[560px]:inline text-slate-500">•</span>
+              <span className="hidden min-[560px]:inline text-emerald-300 font-normal">live</span>
             </span>
             {profile.dsaModeEnabled && (
-              <span className="hidden sm:inline-flex items-center gap-1 rounded border border-[#b4f416]/50 bg-[#b4f416]/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#b4f416] whitespace-nowrap">
+              <span className="hidden sm:inline-flex items-center gap-1 rounded border border-[#b4f416]/50 bg-[#b4f416]/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#b4f416] whitespace-nowrap shrink-0">
                 <Code2 className="h-3 w-3" />
                 <span>
                   DSA · {normalizeProgrammingLanguage(profile.preferredLanguage)}
@@ -4436,7 +4443,7 @@ export function SoftwareOverlay({
               type="button"
               onClick={() => setShowContextPanel((v) => !v)}
               title="Width, Server URL, Target Profile & Quick Test Settings"
-              className={`app-no-drag rounded-md px-2.5 py-1 transition-colors cursor-pointer ${
+              className={`app-no-drag hidden min-[560px]:inline-flex rounded-md px-2 py-1 transition-colors cursor-pointer shrink-0 ${
                 showContextPanel
                   ? "bg-slate-700/80 text-sky-300"
                   : "text-slate-400 hover:bg-slate-800 hover:text-slate-100"
@@ -4449,13 +4456,13 @@ export function SoftwareOverlay({
                 type="button"
                 onClick={() => setShowLiveQaBench((v) => !v)}
                 title="Dual-Pipeline Ultra-Low-Latency Live Audio Q&A (Deepgram+Groq vs Gemini Live)"
-                className={`app-no-drag inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`app-no-drag inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                   showLiveQaBench
                     ? "border-[#c6f527]/60 bg-[#1a2610] text-[#c6f527]"
                     : "border-slate-700/80 bg-slate-800/70 text-slate-300 hover:text-white"
                 }`}
               >
-                <Zap className="h-3 w-3 text-[#c6f527]" />
+                <Zap className="h-3 w-3 text-[#c6f527] shrink-0" />
                 <span>Live A/B</span>
               </button>
             )}
@@ -4463,14 +4470,14 @@ export function SoftwareOverlay({
               type="button"
               onClick={() => setShowDiagnosticsPanel((v) => !v)}
               title="Open Pipeline & Latency Inspector (Audio, Deepgram STT, Domain, Groq/Gemini)"
-              className={`app-no-drag inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              className={`app-no-drag inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 showDiagnosticsPanel
                   ? "border-[#c6f527]/60 bg-[#1a2610] text-[#c6f527]"
                   : "border-slate-700/80 bg-slate-800/70 text-slate-300 hover:text-white"
               }`}
             >
-              <Activity className="h-3 w-3 text-[#c6f527]" />
-              <span>Diagnostics</span>
+              <Activity className="h-3 w-3 text-[#c6f527] shrink-0" />
+              <span className="hidden min-[560px]:inline">Diagnostics</span>
             </button>
           </div>
 
@@ -5064,6 +5071,44 @@ export function SoftwareOverlay({
                       <span>Start</span>
                     </>
                   )}
+                </button>
+
+                {/* Audio Isolation Toggle: System Only (Interviewer Audio) vs System + Mic */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextSource =
+                      selectedAudioInput === "system-loopback"
+                        ? "call-both"
+                        : "system-loopback";
+                    setSelectedAudioInput(nextSource);
+                    selectedAudioInputRef.current = nextSource;
+                    setMicDiagError(null);
+                    if (isEngineRunningRef.current && isConnectedRef.current) {
+                      void startSelectedAudioSource(nextSource);
+                    }
+                  }}
+                  title={
+                    selectedAudioInput === "system-loopback"
+                      ? "Capturing System/Tab interviewer audio only (room mic muted to block background noise). Click to add Mic."
+                      : "Capturing System Audio + Laptop Microphone. Click to isolate System Only."
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    selectedAudioInput === "system-loopback"
+                      ? "border-[#a3e635]/60 bg-[#15200a] text-[#a3e635] hover:bg-[#1d2c0e]"
+                      : "border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  }`}
+                >
+                  {selectedAudioInput === "system-loopback" ? (
+                    <Volume2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Mic className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {selectedAudioInput === "system-loopback"
+                      ? "Audio: System Only"
+                      : "Audio: System + Mic"}
+                  </span>
                 </button>
 
                 <button

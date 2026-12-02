@@ -7,13 +7,13 @@ export const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
 export const GROQ_CHAT_COMPLETIONS_URL =
   "https://api.groq.com/openai/v1/chat/completions";
 
-export const DEFAULT_GROQ_CHAT_MODEL = "qwen/qwen3.8-27b";
+export const DEFAULT_GROQ_CHAT_MODEL = "llama-3.1-8b-instant";
 
 export const PREFERRED_GROQ_MODELS = [
+  "llama-3.1-8b-instant",
   "qwen/qwen3.8-27b",
   "openai/gpt-oss-20b",
-  "openai/gpt-oss-120b",
-  "allam-2-7b",
+  "llama-3.3-70b-versatile",
 ] as const;
 
 const NON_CHAT_MODEL_PATTERN =
@@ -207,7 +207,11 @@ export async function streamGroqChatCompletion(
   const modelsToTry: string[] = params.preferFastModel
     ? [...rawModelsToTry].sort((a, b) => {
         const rank = (m: string) =>
-          m.includes("8b-instant") || m.startsWith("qwen/qwen3") ? -1 : 0;
+          m === "llama-3.1-8b-instant"
+            ? -2
+            : m.includes("8b-instant") || m.startsWith("qwen/qwen3")
+              ? -1
+              : 0;
         return rank(a) - rank(b);
       })
     : rawModelsToTry;

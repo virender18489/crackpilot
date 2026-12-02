@@ -4011,8 +4011,8 @@ async function startServer() {
       : "";
 
     const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Write 3 short, normal flowing paragraphs separated by blank lines—one paragraph per item so none of the three is skipped. Use short, simple sentences (one idea per sentence). No bold text, no bullet points, no headings, no emojis, no intro filler, and no summary closing.`
-      : `Write 2 short, normal flowing paragraphs separated by a blank line—one paragraph per item. Use short, simple sentences (one idea per sentence). No bold text, no bullet points, no headings, no emojis, no intro filler, and no summary closing.`;
+      ? `Compare all three directly in 2 to 3 short first-person spoken sentences max (~40-55 words total, using "I" and contractions). NEVER start with a third-person definition. No bold text, no bullets, no intro filler, no summary.`
+      : `Compare them directly in 2 to 3 short first-person spoken sentences max (~40-55 words total, using "I", "In my experience", and contractions). NEVER start with a third-person textbook definition. No bold text, no bullets, no intro filler, no summary.`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -4027,8 +4027,8 @@ async function startServer() {
             ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
             : `Interviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
           : recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in a short, normal flowing paragraph using short simple sentences (no bold text, no bullets, no intro filler, no summary closing).${langConstraintHint}`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\nAnswer directly in a short, normal flowing paragraph using short simple sentences (no bold text, no bullets, no intro filler, no summary closing).${langConstraintHint}`;
+            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nReply in 100% first-person spoken interview tone ("I", "I've", "When I use...") using 2 to 3 crisp sentences max (~40-55 words). NEVER start with a third-person Wikipedia/textbook definition (no bold text, no bullets, no intro filler).${langConstraintHint}`
+            : `Interviewer just asked:\n"${cleanQuestion}"\n\nReply in 100% first-person spoken interview tone ("I", "I've", "When I use...") using 2 to 3 crisp sentences max (~40-55 words). NEVER start with a third-person Wikipedia/textbook definition (no bold text, no bullets, no intro filler).${langConstraintHint}`;
 
     let streamedAnyChunk = false;
     const groqKey = (process.env.GROQ_API_KEY || "")
@@ -4050,7 +4050,7 @@ async function startServer() {
           topP: 0.9,
           frequencyPenalty: 0.45,
           presencePenalty: 0.3,
-          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : isComparisonReq ? 420 : 260,
+          maxTokens: isCodeReq || isDsaFollowUp ? 1400 : 95,
           preferFastModel: Boolean(fastMode) || (!isCodeReq && !isDsaFollowUp),
           signal: llmAbortController.signal,
           onMeta: (model) => {

@@ -544,6 +544,9 @@ export function extractDynamicTechKeyterms(
   // 5. Append IT baseline keyterms ONLY when the profile is IT or unmatched (never flood Non-IT profiles with React/Docker)
   const isPureNonItProfile = matchedNonItGroup && !matchedItGroup;
   if (!isPureNonItProfile) {
+    for (const term of ["Next.js", "Node.js", "React.js", "JavaScript", "API", "QA"]) {
+      pushTerm(term);
+    }
     for (const term of TECH_KEYTERMS) {
       pushTerm(term);
     }
@@ -609,6 +612,7 @@ export function buildDeepgramLiveWsUrl(
   params.set("smart_format", "true");
   params.set("punctuate", "true");
   params.set("interim_results", "true");
+  params.set("vad_events", "true");
   params.set("endpointing", String(DEEPGRAM_ENDPOINTING_MS));
   params.set("utterance_end_ms", String(DEEPGRAM_UTTERANCE_END_MS));
   if (includeKeyterms) {
