@@ -1614,11 +1614,23 @@ function persistLocalSessionHistory(sessions: InterviewSessionRecord[]): void {
   broadcastLocalSync({ type: "session_history_updated", sessions: sorted });
 }
 
-export async function loadSessionHistory(): Promise<InterviewSessionRecord[]> {
+export async function loadSessionHistory(opts?: {
+  token?: string;
+  email?: string;
+}): Promise<InterviewSessionRecord[]> {
+  const storedUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+  const storedToken = readStorage<SessionTokenState>(STORAGE_KEYS.token);
+  const resolvedEmail = (opts?.email || storedUser?.email || "").trim().toLowerCase();
+  const resolvedToken = (opts?.token || storedToken?.token || "").trim().toUpperCase();
+  const params = new URLSearchParams();
+  if (resolvedEmail) params.set("email", resolvedEmail);
+  if (resolvedToken) params.set("token", resolvedToken);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+
   const res = await tryApiJson<{
     ok?: boolean;
     sessions?: InterviewSessionRecord[];
-  }>("/api/sessions", { cache: "no-store" });
+  }>(`/api/sessions${qs}`, { cache: "no-store" });
 
   if (res.reachable && res.ok && Array.isArray(res.data.sessions)) {
     // Merge any unsynced local sessions with server sessions by id
@@ -1642,21 +1654,31 @@ export async function loadSessionHistory(): Promise<InterviewSessionRecord[]> {
 export async function saveSessionRecord(
   session: InterviewSessionRecord
 ): Promise<InterviewSessionRecord[]> {
+  const storedUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+  const storedToken = readStorage<SessionTokenState>(STORAGE_KEYS.token);
+  const enrichedSession: InterviewSessionRecord = {
+    ...session,
+    tokenKey: session.tokenKey || storedToken?.token || "",
+    userEmail: session.userEmail || storedUser?.email || "",
+    status: session.status === "active" ? "active" : "completed",
+  };
+
   // Always persist locally immediately so zero data is ever lost on refresh
   const existing = getLocalSessionHistory();
   const nextLocal = [
-    session,
-    ...existing.filter((item) => item.id !== session.id),
+    enrichedSession,
+    ...existing.filter((item) => item.id !== enrichedSession.id),
   ];
   persistLocalSessionHistory(nextLocal);
 
   const res = await tryApiJson<{
     ok?: boolean;
     sessions?: InterviewSessionRecord[];
-  }>("/api/sessions", {
+  }>("/api/session", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(session),
+    keepalive: enrichedSession.status === "completed",
+    body: JSON.stringify(enrichedSession),
   });
 
   if (res.reachable && res.ok && Array.isArray(res.data.sessions)) {

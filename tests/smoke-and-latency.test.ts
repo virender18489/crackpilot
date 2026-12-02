@@ -198,7 +198,41 @@ async function main() {
       `  PASS 8: GET /api/diagnostics/smoke -> 200 OK (region=${diagJson.domain?.region}, deepgram=${diagJson.deepgram.status}, groq=${diagJson.groq.status}, gemini=${diagJson.gemini.status})`
     );
 
-    console.log("\nALL 8 SMOKE & LATENCY CHECKS PASSED (0 errors).");
+    // 8. Session duration & status persistence (/api/session & /api/sessions parity)
+    const testSessId = `sess-smoke-${Date.now()}`;
+    const saveSessRes = await fetch(`${BASE_URL}/api/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: testSessId,
+        startedAt: new Date(Date.now() - 125_000).toISOString(),
+        endedAt: new Date().toISOString(),
+        durationSeconds: 125,
+        role: "All Technologies",
+        status: "completed",
+        userEmail: "smoke-session@example.com",
+        turns: [],
+      }),
+    });
+    assert.ok(saveSessRes.status === 200 || saveSessRes.status === 201);
+    const listSessRes = await fetch(
+      `${BASE_URL}/api/sessions?email=${encodeURIComponent("smoke-session@example.com")}`
+    );
+    assert.equal(listSessRes.status, 200);
+    const listSessJson = (await listSessRes.json()) as {
+      sessions?: Array<{ id: string; durationSeconds: number; status?: string; role: string }>;
+    };
+    const foundSess = listSessJson.sessions?.find((s) => s.id === testSessId);
+    assert.ok(foundSess, "Expected saved session to appear in GET /api/sessions");
+    assert.equal(foundSess.durationSeconds, 125);
+    assert.equal(foundSess.status, "completed");
+    assert.equal(foundSess.role, "All Technologies");
+    await fetch(`${BASE_URL}/api/sessions/${encodeURIComponent(testSessId)}`, {
+      method: "DELETE",
+    });
+    console.log("  PASS 9: POST /api/session & GET /api/sessions duration/status persistence verified");
+
+    console.log("\nALL 9 SMOKE & LATENCY CHECKS PASSED (0 errors).");
   } finally {
     if (serverProc && !serverProc.killed) {
       serverProc.kill("SIGTERM");

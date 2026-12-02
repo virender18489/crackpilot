@@ -125,6 +125,7 @@ function getViewFromLocation(): RootView {
       pathname === "/dashboard/agent" ||
       pathname === "/dashboard/knowledge" ||
       pathname === "/dashboard/profile" ||
+      pathname === "/dashboard/sessions" ||
       pathname === "/dashboard/history" ||
       pathname === "/dashboard/billing" ||
       pathname === "/dashboard/password" ||
@@ -152,7 +153,9 @@ function getInitialDashboardTab(): DashboardTab {
   if (pathname === "/dashboard/agent") return "agent";
   if (pathname === "/dashboard/knowledge") return "knowledge";
   if (pathname === "/dashboard/profile") return "profile";
-  if (pathname === "/dashboard/history") return "history";
+  if (pathname === "/dashboard/sessions" || pathname === "/dashboard/history") {
+    return "history";
+  }
   if (pathname === "/dashboard/billing") return "billing";
   if (
     pathname === "/dashboard/update-password" ||
@@ -173,7 +176,7 @@ function getDashboardTabPath(tab: DashboardTab): string {
     case "knowledge":
       return "/dashboard/knowledge";
     case "history":
-      return "/dashboard/history";
+      return "/dashboard/sessions";
     case "billing":
       return "/dashboard/billing";
     case "password":

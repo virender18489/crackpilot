@@ -173,13 +173,16 @@ import {
   buildFirestoreQuotaSnapshot,
   checkAndIncrementFirestoreUsage,
   createFirestoreAdminUser,
+  deleteFirestoreInterviewSession,
   deleteFirestoreUser,
   getFirestoreUserRecord,
   isFirebaseConfigured,
   listFirestoreAdminUsers,
+  listFirestoreInterviewSessions,
   logFirestoreQa,
   pingFirestore,
   prepareFirestoreUsageGate,
+  saveFirestoreInterviewSession,
   syncFirestoreRemainingSeconds,
   syncFirestoreUserToken,
   updateFirestoreTargetProfile,
@@ -2841,14 +2844,47 @@ async function startServer() {
   });
 
   // =========================================================================
-  // Session History Routes (Full Conversation Log: Interviewer + AI + Candidate)
+  // Session History Routes (Full Conversation Log + Duration & Status)
   // =========================================================================
-  app.get("/api/sessions", (_req, res) => {
+  const handleGetSessions = async (
+    req: express.Request,
+    res: express.Response
+  ) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ok: true, sessions: listInterviewSessions() });
-  });
+    const emailParam = String(req.query.email || currentUser?.email || "")
+      .trim()
+      .toLowerCase();
+    const tokenParam = String(req.query.token || activeToken?.token || "")
+      .trim()
+      .toUpperCase();
+    const fbList = isFirebaseConfigured()
+      ? await listFirestoreInterviewSessions({
+          email: emailParam,
+          tokenKey: tokenParam,
+        })
+      : [];
+    const localList = listInterviewSessions();
+    const filteredLocal =
+      emailParam || tokenParam
+        ? localList.filter(
+            (s) =>
+              (emailParam && (s.userEmail || "").toLowerCase() === emailParam) ||
+              (tokenParam && (s.tokenKey || "").toUpperCase() === tokenParam)
+          )
+        : localList;
+    const byId = new Map<string, (typeof localList)[number]>();
+    for (const s of filteredLocal) byId.set(s.id, s);
+    for (const s of fbList) byId.set(s.id, s);
+    const merged = Array.from(byId.values()).sort(
+      (a, b) => Date.parse(b.startedAt || "") - Date.parse(a.startedAt || "")
+    );
+    res.json({ ok: true, sessions: merged });
+  };
 
-  app.post("/api/sessions", (req, res) => {
+  const handleSaveSession = async (
+    req: express.Request,
+    res: express.Response
+  ) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const saved = upsertInterviewSession({
       id: typeof body.id === "string" ? body.id : undefined,
@@ -2863,18 +2899,44 @@ async function startServer() {
           : activeProfile.experience,
       tokenKey:
         typeof body.tokenKey === "string" ? body.tokenKey : activeToken?.token,
+      userEmail:
+        typeof body.userEmail === "string" && body.userEmail.trim()
+          ? body.userEmail
+          : currentUser?.email,
+      status: body.status === "active" ? "active" : "completed",
       turns: Array.isArray(body.turns)
         ? (body.turns as unknown as NonNullable<Parameters<typeof upsertInterviewSession>[0]["turns"]>)
         : [],
     });
-    broadcastEvent({ type: "session_history_updated", session: saved });
-    res.status(201).json({ ok: true, session: saved, sessions: listInterviewSessions() });
+    const fbSaved = isFirebaseConfigured()
+      ? await saveFirestoreInterviewSession(saved)
+      : null;
+    const finalRecord = fbSaved || saved;
+    const allSessions = listInterviewSessions();
+    broadcastEvent({ type: "session_history_updated", session: finalRecord });
+    res.status(201).json({ ok: true, session: finalRecord, sessions: allSessions });
+  };
+
+  app.get("/api/session", (req, res) => {
+    void handleGetSessions(req, res);
+  });
+  app.post("/api/session", (req, res) => {
+    void handleSaveSession(req, res);
+  });
+  app.get("/api/sessions", (req, res) => {
+    void handleGetSessions(req, res);
+  });
+  app.post("/api/sessions", (req, res) => {
+    void handleSaveSession(req, res);
   });
 
-  app.delete("/api/sessions/:id", (req, res) => {
+  app.delete("/api/sessions/:id", async (req, res) => {
     const id = String(req.params.id || "").trim();
     const deleted = deleteInterviewSession(id);
-    if (!deleted) {
+    const fbDeleted = isFirebaseConfigured()
+      ? await deleteFirestoreInterviewSession(id)
+      : false;
+    if (!deleted && !fbDeleted) {
       res.status(404).json({ ok: false, error: "Session not found." });
       return;
     }

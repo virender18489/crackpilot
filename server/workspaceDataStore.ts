@@ -197,6 +197,11 @@ export function upsertInterviewSession(
       typeof payload.tokenKey === "string" && payload.tokenKey.trim()
         ? payload.tokenKey.trim().slice(0, 64)
         : undefined,
+    userEmail:
+      typeof payload.userEmail === "string" && payload.userEmail.trim()
+        ? payload.userEmail.trim().toLowerCase().slice(0, 120)
+        : undefined,
+    status: payload.status === "active" ? "active" : "completed",
     turns: cleanTurns,
   };
 

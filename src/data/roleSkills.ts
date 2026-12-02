@@ -1,8 +1,10 @@
 import type { AnswerStyle, ProgrammingLanguage } from "../types";
 
+export const ALL_TECHNOLOGIES_ROLE = "All Technologies" as const;
 export const CUSTOM_ROLE_OPTION = "Other / Custom Specialization" as const;
 
 export const TARGET_JOB_ROLES = [
+  ALL_TECHNOLOGIES_ROLE,
   "Software Engineering & Algorithms (DSA / LeetCode)",
   "Frontend Development (React, Next.js, Vue, Web)",
   "Backend Engineering (Node.js, Java, Python, Go, C#)",
@@ -519,8 +521,59 @@ export const ROLE_SKILLS_MAP: Record<string, readonly string[]> = {
   ],
 };
 
+export const QUICK_ROLE_TABS: ReadonlyArray<{ label: string; role: string }> = [
+  { label: "All Technologies", role: ALL_TECHNOLOGIES_ROLE },
+  { label: "Frontend", role: "Frontend Development (React, Next.js, Vue, Web)" },
+  { label: "Backend", role: "Backend Engineering (Node.js, Java, Python, Go, C#)" },
+  { label: "Full Stack", role: "Full Stack Web Development (MERN, MEAN, Java Fullstack)" },
+  { label: "DevOps", role: "DevOps, SRE & Cloud Infrastructure (AWS, Azure, K8s)" },
+  { label: "Cloud", role: "System Design & Distributed Architecture (HLD / LLD)" },
+  { label: "Data / AI", role: "Data Science & Machine Learning (AI, LLMs, GenAI)" },
+  { label: "Mobile", role: "Mobile App Development (React Native, Flutter, iOS, Android)" },
+];
+
+export const ALL_TECHNOLOGIES_SKILLS: readonly string[] = (() => {
+  const seen = new Set<string>();
+  const all: string[] = [];
+  for (const [roleKey, skills] of Object.entries(ROLE_SKILLS_MAP)) {
+    if (roleKey === CUSTOM_ROLE_OPTION) continue;
+    for (const s of skills) {
+      const clean = s.trim();
+      if (!clean) continue;
+      const lower = clean.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        all.push(clean);
+      }
+    }
+  }
+  return all;
+})();
+
 export function getSuggestedSkillsForRole(role: string): readonly string[] {
+  if (role === ALL_TECHNOLOGIES_ROLE) {
+    return ALL_TECHNOLOGIES_SKILLS;
+  }
   return ROLE_SKILLS_MAP[role] || ROLE_SKILLS_MAP[CUSTOM_ROLE_OPTION];
+}
+
+export function mergeAllSkillsInCsv(
+  existingCsv: string,
+  skillsToAdd: readonly string[]
+): string {
+  const current = parseSkillsCsv(existingCsv);
+  const seen = new Set(current.map((s) => s.toLowerCase()));
+  const next = [...current];
+  for (const s of skillsToAdd) {
+    const clean = s.trim();
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      next.push(clean);
+    }
+  }
+  return next.join(", ");
 }
 
 export function parseSkillsCsv(csv: string): string[] {

@@ -50,8 +50,20 @@
       "destination": "/api/workspace?__path=auth/:path*"
     },
     {
+      "source": "/api/session",
+      "destination": "/api/workspace?__path=session"
+    },
+    {
       "source": "/api/session/:path*",
       "destination": "/api/workspace?__path=session/:path*"
+    },
+    {
+      "source": "/api/sessions",
+      "destination": "/api/workspace?__path=sessions"
+    },
+    {
+      "source": "/api/sessions/:path*",
+      "destination": "/api/workspace?__path=sessions/:path*"
     },
     {
       "source": "/api/dsa/:path*",

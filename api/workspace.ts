@@ -19,7 +19,10 @@ import {
 } from "../server/dsaEngine.ts";
 import {
   createServerRazorpayOrder,
+  deleteInterviewSession,
   listBillingInvoices,
+  listInterviewSessions,
+  upsertInterviewSession,
   verifyServerRazorpayPayment,
 } from "../server/workspaceDataStore.ts";
 import type {
@@ -54,9 +57,12 @@ import {
 import {
   authenticateOrRegisterFirestoreWorkspaceUser,
   checkAndIncrementFirestoreUsage,
+  deleteFirestoreInterviewSession,
   getFirestoreUserRecord,
   isFirebaseConfigured,
+  listFirestoreInterviewSessions,
   logFirestoreQa,
+  saveFirestoreInterviewSession,
   updateFirestoreTargetProfile,
   updateFirestoreWorkspacePassword,
   upsertFirestoreUser,
@@ -564,6 +570,130 @@ export default async function handler(
     res.statusCode = 200;
     res.end(JSON.stringify({ ok: true }));
     return;
+  }
+
+  // 3b. /api/session & /api/sessions (GET/POST/DELETE) — Real duration & Recent Sessions Firestore parity
+  if (
+    route === "session" ||
+    route === "sessions" ||
+    route.startsWith("sessions/")
+  ) {
+    const cookieUser = getAuthenticatedWorkspaceUser(req);
+    const cookieEmail = cookieUser.valid && cookieUser.user ? cookieUser.user.email : "";
+
+    if ((route === "session" || route === "sessions") && method === "GET") {
+      const emailParam = (url.searchParams.get("email") || cookieEmail || "")
+        .trim()
+        .toLowerCase();
+      const tokenParam = (url.searchParams.get("token") || "")
+        .trim()
+        .toUpperCase();
+
+      const fbList = isFirebaseConfigured()
+        ? await listFirestoreInterviewSessions({
+            email: emailParam,
+            tokenKey: tokenParam,
+          })
+        : [];
+      const localAll = listInterviewSessions();
+      const filteredLocal =
+        emailParam || tokenParam
+          ? localAll.filter(
+              (s) =>
+                (emailParam && (s.userEmail || "").toLowerCase() === emailParam) ||
+                (tokenParam && (s.tokenKey || "").toUpperCase() === tokenParam)
+            )
+          : localAll;
+
+      const byId = new Map<string, (typeof localAll)[number]>();
+      for (const s of filteredLocal) byId.set(s.id, s);
+      for (const s of fbList) byId.set(s.id, s);
+      const merged = Array.from(byId.values()).sort(
+        (a, b) => Date.parse(b.startedAt || "") - Date.parse(a.startedAt || "")
+      );
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, sessions: merged }));
+      return;
+    }
+
+    if ((route === "session" || route === "sessions") && method === "POST") {
+      let body: Record<string, unknown> = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+
+      const saved = upsertInterviewSession({
+        id: typeof body.id === "string" ? body.id : undefined,
+        startedAt: typeof body.startedAt === "string" ? body.startedAt : undefined,
+        endedAt: typeof body.endedAt === "string" ? body.endedAt : undefined,
+        durationSeconds:
+          typeof body.durationSeconds === "number"
+            ? body.durationSeconds
+            : undefined,
+        role: typeof body.role === "string" ? body.role : undefined,
+        experience:
+          typeof body.experience === "string" ? body.experience : undefined,
+        tokenKey:
+          typeof body.tokenKey === "string" ? body.tokenKey : undefined,
+        userEmail:
+          typeof body.userEmail === "string" && body.userEmail.trim()
+            ? body.userEmail
+            : cookieEmail || undefined,
+        status: body.status === "active" ? "active" : "completed",
+        turns: Array.isArray(body.turns) ? body.turns : [],
+      });
+
+      const fbSaved = isFirebaseConfigured()
+        ? await saveFirestoreInterviewSession(saved)
+        : null;
+      const finalRecord = fbSaved || saved;
+
+      const emailParam = (finalRecord.userEmail || cookieEmail || "")
+        .trim()
+        .toLowerCase();
+      const tokenParam = (finalRecord.tokenKey || "").trim().toUpperCase();
+      const fbList = isFirebaseConfigured()
+        ? await listFirestoreInterviewSessions({
+            email: emailParam,
+            tokenKey: tokenParam,
+          })
+        : [];
+      const localAll = listInterviewSessions();
+      const byId = new Map<string, (typeof localAll)[number]>();
+      for (const s of localAll) byId.set(s.id, s);
+      for (const s of fbList) byId.set(s.id, s);
+      byId.set(finalRecord.id, finalRecord);
+
+      const merged = Array.from(byId.values()).sort(
+        (a, b) => Date.parse(b.startedAt || "") - Date.parse(a.startedAt || "")
+      );
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, session: finalRecord, sessions: merged }));
+      return;
+    }
+
+    const delId = route.replace(/^sessions\//, "").trim();
+    if (delId && method === "DELETE") {
+      const localDeleted = deleteInterviewSession(delId);
+      const fbDeleted = isFirebaseConfigured()
+        ? await deleteFirestoreInterviewSession(delId)
+        : false;
+      if (!localDeleted && !fbDeleted) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: "Session not found." }));
+        return;
+      }
+      const sessions = isFirebaseConfigured()
+        ? await listFirestoreInterviewSessions({ email: cookieEmail || undefined })
+        : listInterviewSessions();
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, sessions }));
+      return;
+    }
   }
 
   // 4. /api/dsa/analyze (POST)

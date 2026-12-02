@@ -14,10 +14,14 @@ import type {
   PlanTier,
   PlanType,
 } from "../server/adminStore.ts";
-import type { TargetProfile } from "../src/types.ts";
+import type {
+  InterviewSessionRecord,
+  TargetProfile,
+} from "../src/types.ts";
 
 export const USERS_COLLECTION = "users";
 export const QA_LOGS_COLLECTION = "qa_logs";
+export const INTERVIEW_SESSIONS_COLLECTION = "interview_sessions";
 export const HEALTH_COLLECTION = "_health";
 
 export interface FirestoreUserDocument {
@@ -1608,5 +1612,137 @@ export async function updateFirestoreWorkspacePassword(params: {
   } catch (err) {
     console.warn("[Crackpilot Firebase] Password update failed:", err);
     return { handled: false };
+  }
+}
+
+export async function saveFirestoreInterviewSession(
+  session: InterviewSessionRecord
+): Promise<InterviewSessionRecord | null> {
+  const firestore = getDb();
+  const cleanId = (session.id || "").trim().slice(0, 80);
+  if (!firestore || !cleanId) return null;
+
+  let resolvedEmail = (session.userEmail || "").trim().toLowerCase();
+  const cleanToken = (session.tokenKey || "").trim().toUpperCase();
+  if (!resolvedEmail && cleanToken) {
+    const rec = await getFirestoreUserRecord(cleanToken).catch(() => null);
+    if (rec?.account.email) {
+      resolvedEmail = rec.account.email.trim().toLowerCase();
+    }
+  }
+
+  const normalized: InterviewSessionRecord = {
+    id: cleanId,
+    startedAt: (session.startedAt || new Date().toISOString()).slice(0, 64),
+    endedAt: (session.endedAt || new Date().toISOString()).slice(0, 64),
+    durationSeconds: Math.max(
+      0,
+      Math.min(86400, Math.round(Number(session.durationSeconds || 0)))
+    ),
+    role: (session.role || "Interview Session").trim().slice(0, 120),
+    experience: session.experience ? session.experience.trim().slice(0, 80) : "",
+    tokenKey: cleanToken,
+    userEmail: resolvedEmail,
+    status: session.status === "active" ? "active" : "completed",
+    turns: Array.isArray(session.turns) ? session.turns.slice(0, 500) : [],
+  };
+
+  try {
+    await firestore
+      .collection(INTERVIEW_SESSIONS_COLLECTION)
+      .doc(cleanId)
+      .set(
+        {
+          ...normalized,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    return normalized;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] saveFirestoreInterviewSession failed:", err);
+    return null;
+  }
+}
+
+export async function listFirestoreInterviewSessions(filters?: {
+  tokenKey?: string;
+  email?: string;
+  limit?: number;
+}): Promise<InterviewSessionRecord[]> {
+  const firestore = getDb();
+  if (!firestore) return [];
+
+  const cleanEmail = (filters?.email || "").trim().toLowerCase();
+  const cleanToken = (filters?.tokenKey || "").trim().toUpperCase();
+  const maxItems = Math.max(1, Math.min(200, filters?.limit ?? 100));
+
+  try {
+    const map = new Map<string, InterviewSessionRecord>();
+    const ingestDocs = (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
+      for (const docSnap of docs) {
+        const d = docSnap.data() as Partial<InterviewSessionRecord>;
+        const id = (d.id || docSnap.id).trim();
+        if (!id) continue;
+        map.set(id, {
+          id,
+          startedAt: d.startedAt || new Date().toISOString(),
+          endedAt: d.endedAt || d.startedAt || new Date().toISOString(),
+          durationSeconds: Math.max(0, Math.round(Number(d.durationSeconds || 0))),
+          role: d.role || "Interview Session",
+          experience: d.experience || "",
+          tokenKey: d.tokenKey || "",
+          userEmail: d.userEmail || "",
+          status: d.status === "active" ? "active" : "completed",
+          turns: Array.isArray(d.turns) ? d.turns : [],
+        });
+      }
+    };
+
+    if (cleanEmail) {
+      const emailSnap = await firestore
+        .collection(INTERVIEW_SESSIONS_COLLECTION)
+        .where("userEmail", "==", cleanEmail)
+        .limit(maxItems)
+        .get();
+      ingestDocs(emailSnap.docs);
+    }
+
+    if (cleanToken) {
+      const tokSnap = await firestore
+        .collection(INTERVIEW_SESSIONS_COLLECTION)
+        .where("tokenKey", "==", cleanToken)
+        .limit(maxItems)
+        .get();
+      ingestDocs(tokSnap.docs);
+    }
+
+    if (!cleanEmail && !cleanToken) {
+      const snap = await firestore
+        .collection(INTERVIEW_SESSIONS_COLLECTION)
+        .limit(maxItems)
+        .get();
+      ingestDocs(snap.docs);
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) => Date.parse(b.startedAt || "") - Date.parse(a.startedAt || "")
+    );
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] listFirestoreInterviewSessions failed:", err);
+    return [];
+  }
+}
+
+export async function deleteFirestoreInterviewSession(id: string): Promise<boolean> {
+  const firestore = getDb();
+  const cleanId = (id || "").trim();
+  if (!firestore || !cleanId) return false;
+  try {
+    await firestore.collection(INTERVIEW_SESSIONS_COLLECTION).doc(cleanId).delete();
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] deleteFirestoreInterviewSession failed:", err);
+    return false;
   }
 }

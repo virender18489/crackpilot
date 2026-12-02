@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
+  Clock,
   Code2,
   Copy,
   CreditCard,
   Download,
+  Eye,
   FileText,
   History,
   KeyRound,
@@ -15,11 +17,13 @@ import {
   LifeBuoy,
   LogOut,
   Monitor,
+  Plus,
   QrCode,
   RefreshCw,
   Save,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -31,15 +35,20 @@ import {
 } from "../data/crackpilotPackages";
 import { SOFTWARE_SHORTCUTS } from "../constants/shortcuts";
 import {
+  ALL_TECHNOLOGIES_ROLE,
+  ALL_TECHNOLOGIES_SKILLS,
   ANSWER_STYLES,
   CUSTOM_ROLE_OPTION,
   EXPERIENCE_LEVELS,
   PROGRAMMING_LANGUAGES,
+  QUICK_ROLE_TABS,
   TARGET_JOB_ROLES,
   getSuggestedSkillsForRole,
   hasSkillInCsv,
+  mergeAllSkillsInCsv,
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
+  parseSkillsCsv,
   toggleSkillInCsv,
 } from "../data/roleSkills";
 import {
@@ -49,8 +58,11 @@ import {
   fetchUserCredits,
   formatTrialCountdownMMSSClient,
   generateSessionToken,
+  getLocalSessionHistory,
+  loadSessionHistory,
   savePendingCheckoutPlan,
   saveTargetProfile,
+  subscribeLocalSync,
   syncTokenToCloud,
   syncUserTrialCreditsClient,
 } from "../lib/clientStore";
@@ -66,6 +78,7 @@ import type {
   AnswerStyle,
   CheckoutPlanPayload,
   DashboardTab,
+  InterviewSessionRecord,
   ProgrammingLanguage,
   SessionTokenState,
   TargetProfile,
@@ -108,6 +121,28 @@ const PRESET_ROLES_SET = new Set<string>(
   TARGET_JOB_ROLES.filter((r) => r !== CUSTOM_ROLE_OPTION)
 );
 
+function formatRecentSessionDate(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso || "Recent";
+  const datePart = d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "2-digit",
+    year: "numeric",
+  });
+  const timePart = d.toLocaleTimeString("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  });
+  return `${datePart} at ${timePart}`;
+}
+
+function formatRecentSessionDuration(durationSeconds: number): string {
+  const safe = Math.max(0, Math.round(durationSeconds || 0));
+  const mins = safe >= 60 ? Math.round(safe / 60) : safe > 0 ? 1 : 0;
+  return `${mins} ${mins === 1 ? "min" : "mins"}`;
+}
+
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -148,6 +183,10 @@ export function Dashboard({
   const [overviewNotice, setOverviewNotice] = useState<string | null>(null);
   const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now());
   const refillTriggeredForRef = useRef<number | null>(null);
+  const [recentSessions, setRecentSessions] = useState<InterviewSessionRecord[]>(
+    () => getLocalSessionHistory()
+  );
+  const [customSkillDraft, setCustomSkillDraft] = useState("");
 
   // Target Profile draft state
   const [draftProfile, setDraftProfile] = useState<TargetProfile>(profile);
@@ -172,6 +211,26 @@ export function Dashboard({
       setCustomRoleInput(profile.role);
     }
   }, [profile]);
+
+  useEffect(() => {
+    if (user?.role === "agent" || activeTab !== "overview") return;
+    let active = true;
+    void loadSessionHistory({
+      token: tokenState?.token,
+      email: user?.email,
+    }).then((list) => {
+      if (active) setRecentSessions(list);
+    });
+    const unsub = subscribeLocalSync((msg) => {
+      if (msg.type === "session_history_updated" && Array.isArray(msg.sessions)) {
+        setRecentSessions(msg.sessions);
+      }
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [activeTab, tokenState?.token, user?.email, user?.role]);
 
   const handleApplyCheckoutPlan = async () => {
     if (!pendingCheckoutPlan) return;
@@ -494,6 +553,7 @@ export function Dashboard({
       const payloadToSave: TargetProfile = {
         ...draftProfile,
         role: resolvedRole,
+        skills: parseSkillsCsv(draftProfile.skills).join(", "),
       };
       const saved = await saveTargetProfile(payloadToSave);
       onProfileChange(saved);
@@ -1074,6 +1134,103 @@ export function Dashboard({
                 </div>
               </div>
 
+              {/* Section A: 1-Click Screen Capture • Hands-Free AI Status Card */}
+              <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/80 p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#a3e635]/30 bg-[#a3e635]/10">
+                    <Eye className="h-5 w-5 text-[#a3e635]" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-white">
+                      1-Click Screen Capture • Hands-Free AI
+                    </h3>
+                    <p className="mt-0.5 text-xs text-zinc-400">
+                      Capture &amp; solve on-screen coding questions with 1 silent
+                      tap or press Alt+S.
+                    </p>
+                  </div>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/15 px-3 py-1 font-mono text-[11px] font-bold tracking-wide text-emerald-400">
+                  ✓ ACTIVE
+                </span>
+              </div>
+
+              {/* Section B: Recent Sessions Duration Table */}
+              <div className="rounded-2xl border border-white/[0.08] bg-zinc-900/80 overflow-hidden">
+                <div className="flex items-center justify-between gap-3 border-b border-white/[0.07] bg-[#09090b]/80 px-6 py-4">
+                  <div className="flex items-center gap-2.5">
+                    <Clock className="h-4.5 w-4.5 text-[#a3e635]" />
+                    <h3 className="text-sm font-bold text-white">
+                      Recent Sessions
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onTabChange("history")}
+                    className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#a3e635] hover:text-[#bef264] transition-colors cursor-pointer"
+                  >
+                    VIEW ALL
+                  </button>
+                </div>
+
+                {recentSessions.length === 0 ? (
+                  <div className="px-6 py-8 text-center text-xs text-zinc-400">
+                    No recorded sessions yet. Click{" "}
+                    <span className="font-semibold text-[#a3e635]">Start</span>{" "}
+                    in the Crackpilot Desktop or Web overlay to track your live
+                    session duration automatically.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-white/[0.06] bg-[#09090b]/50 font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                          <th className="px-6 py-3 font-semibold">DATE</th>
+                          <th className="px-6 py-3 font-semibold">ROLE</th>
+                          <th className="px-6 py-3 font-semibold">DURATION</th>
+                          <th className="px-6 py-3 text-right font-semibold">
+                            STATUS
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05] text-xs">
+                        {recentSessions.slice(0, 6).map((sess) => {
+                          const isLive = sess.status === "active";
+                          return (
+                            <tr
+                              key={sess.id}
+                              className="hover:bg-white/[0.02] transition-colors"
+                            >
+                              <td className="px-6 py-3.5 text-zinc-300 whitespace-nowrap">
+                                {formatRecentSessionDate(sess.startedAt)}
+                              </td>
+                              <td className="px-6 py-3.5 font-medium text-white max-w-[260px] truncate">
+                                {sess.role || profile.role || "Interview Session"}
+                              </td>
+                              <td className="px-6 py-3.5 font-mono text-zinc-300 whitespace-nowrap tabular-nums">
+                                {formatRecentSessionDuration(sess.durationSeconds)}
+                              </td>
+                              <td className="px-6 py-3.5 text-right whitespace-nowrap">
+                                {isLive ? (
+                                  <span className="inline-flex items-center gap-1.5 rounded-full border border-[#a3e635]/40 bg-[#a3e635]/15 px-2.5 py-0.5 text-[11px] font-semibold text-[#a3e635]">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-[#a3e635] animate-pulse" />
+                                    Active
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400">
+                                    Completed
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
               {/* Software Keyboard Shortcuts Card */}
               <div
                 id="workspace-keyboard-shortcuts"
@@ -1219,6 +1376,13 @@ export function Dashboard({
                           role: customRoleInput.trim() || CUSTOM_ROLE_OPTION,
                           skills: p.role === (customRoleInput.trim() || CUSTOM_ROLE_OPTION) ? p.skills : "",
                         }));
+                      } else if (selected === ALL_TECHNOLOGIES_ROLE) {
+                        setIsCustomRoleSelected(false);
+                        setDraftProfile((p) => ({
+                          ...p,
+                          role: ALL_TECHNOLOGIES_ROLE,
+                          skills: mergeAllSkillsInCsv(p.skills, ALL_TECHNOLOGIES_SKILLS),
+                        }));
                       } else {
                         setIsCustomRoleSelected(false);
                         setDraftProfile((p) => ({
@@ -1230,9 +1394,52 @@ export function Dashboard({
                       }
                     }}
                     placeholder="Select specialization..."
-                    searchPlaceholder="Search 31 roles (e.g. SAP, Frontend, DevOps, Healthcare)..."
+                    searchPlaceholder="Search All Technologies or 30+ roles (e.g. SAP, Frontend, DevOps)..."
                     searchable
                   />
+
+                  {/* Quick Specialization Tabs (All Technologies first) */}
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {QUICK_ROLE_TABS.map((tab) => {
+                      const active =
+                        !isCustomRoleSelected && draftProfile.role === tab.role;
+                      return (
+                        <button
+                          key={tab.role}
+                          type="button"
+                          onClick={() => {
+                            setIsCustomRoleSelected(false);
+                            if (tab.role === ALL_TECHNOLOGIES_ROLE) {
+                              setDraftProfile((p) => ({
+                                ...p,
+                                role: ALL_TECHNOLOGIES_ROLE,
+                                skills: mergeAllSkillsInCsv(
+                                  p.skills,
+                                  ALL_TECHNOLOGIES_SKILLS
+                                ),
+                              }));
+                            } else {
+                              setDraftProfile((p) => ({
+                                ...p,
+                                role: tab.role,
+                                skills: p.role === tab.role ? p.skills : "",
+                              }));
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                            active
+                              ? "border-[#a3e635] bg-[#a3e635]/15 text-[#a3e635]"
+                              : "border-white/10 bg-[#09090b] text-zinc-300 hover:border-[#a3e635]/40 hover:text-white"
+                          }`}
+                        >
+                          {tab.role === ALL_TECHNOLOGIES_ROLE && (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          <span>{tab.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
 
                   {isCustomRoleSelected && (
                     <input
@@ -1277,9 +1484,29 @@ export function Dashboard({
                     ? CUSTOM_ROLE_OPTION
                     : draftProfile.role;
                   const suggestedSkills = getSuggestedSkillsForRole(activeRoleKey);
+                  const allTechnologiesSelected = ALL_TECHNOLOGIES_SKILLS.every(
+                    (s) => hasSkillInCsv(draftProfile.skills, s)
+                  );
+                  const suggestedSet = new Set(
+                    suggestedSkills.map((s) => s.trim().toLowerCase())
+                  );
+                  const customSelectedSkills = parseSkillsCsv(
+                    draftProfile.skills
+                  ).filter((s) => !suggestedSet.has(s.toLowerCase()));
+
+                  const commitCustomSkill = () => {
+                    const cleaned = parseSkillsCsv(customSkillDraft);
+                    if (cleaned.length === 0) return;
+                    setDraftProfile((p) => ({
+                      ...p,
+                      skills: mergeAllSkillsInCsv(p.skills, cleaned),
+                    }));
+                    setCustomSkillDraft("");
+                  };
+
                   return (
                     <div className="space-y-2.5 sm:col-span-2">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <label
                           htmlFor="core-skills-input"
                           className="text-xs font-medium text-zinc-300"
@@ -1287,47 +1514,148 @@ export function Dashboard({
                           Core Skills &amp; Tech Stack
                         </label>
                         <span className="text-[11px] text-zinc-500">
-                          Tap chips below to add/remove or type custom skills
+                          Click chips, press Enter / comma to add custom skills, or Clear to reset
                         </span>
                       </div>
 
-                      <div className="relative">
-                        <input
-                          id="core-skills-input"
-                          type="text"
-                          value={draftProfile.skills}
-                          onChange={(e) =>
-                            setDraftProfile((p) => ({
-                              ...p,
-                              skills: e.target.value,
-                            }))
-                          }
-                          placeholder={
-                            suggestedSkills.slice(0, 5).join(", ") ||
-                            "Select chips below or type your core skills..."
-                          }
-                          className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] pl-3.5 pr-16 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
-                        />
-                        {draftProfile.skills.trim() && (
+                      <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
+                        <div className="relative">
+                          <input
+                            id="core-skills-input"
+                            type="text"
+                            value={draftProfile.skills}
+                            onChange={(e) =>
+                              setDraftProfile((p) => ({
+                                ...p,
+                                skills: e.target.value,
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                setDraftProfile((p) => ({
+                                  ...p,
+                                  skills: parseSkillsCsv(p.skills).join(", "),
+                                }));
+                              }
+                            }}
+                            placeholder={
+                              suggestedSkills.slice(0, 5).join(", ") ||
+                              "Select chips below or type comma-separated core skills..."
+                            }
+                            className="w-full rounded-lg border border-white/10 bg-[#09090b] pl-3.5 pr-16 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
+                          />
+                          {draftProfile.skills.trim() && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDraftProfile((p) => ({ ...p, skills: "" }))
+                              }
+                              className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#181818] px-2 py-1 text-[11px] font-medium text-zinc-400 hover:border-white/25 hover:text-white transition-colors cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                              <span>Clear</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Add custom skill"
+                            value={customSkillDraft}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              if (raw.includes(",")) {
+                                const parts = parseSkillsCsv(raw);
+                                if (parts.length > 0) {
+                                  setDraftProfile((p) => ({
+                                    ...p,
+                                    skills: mergeAllSkillsInCsv(p.skills, parts),
+                                  }));
+                                }
+                                setCustomSkillDraft("");
+                              } else {
+                                setCustomSkillDraft(raw);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === ",") {
+                                e.preventDefault();
+                                commitCustomSkill();
+                              }
+                            }}
+                            placeholder="Add custom skill (Enter)"
+                            className="w-48 rounded-lg border border-white/10 bg-[#09090b] px-3 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={commitCustomSkill}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#a3e635]/40 bg-[#a3e635]/15 px-3 py-2.5 text-xs font-semibold text-[#a3e635] hover:bg-[#a3e635]/25 transition-colors cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            <span>Add</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {customSelectedSkills.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500 mr-1">
+                            Custom Tags:
+                          </span>
+                          {customSelectedSkills.map((tag) => (
+                            <button
+                              key={`custom-${tag}`}
+                              type="button"
+                              onClick={() =>
+                                setDraftProfile((p) => ({
+                                  ...p,
+                                  skills: toggleSkillInCsv(p.skills, tag),
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#a3e635] bg-[#a3e635]/15 px-2.5 py-1 text-xs font-medium text-[#a3e635] cursor-pointer"
+                            >
+                              <span>{tag}</span>
+                              <X className="h-3 w-3" />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="rounded-xl border border-white/[0.06] bg-[#09090b] p-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                            Suggested Core Skills for{" "}
+                            <span className="text-zinc-300">{activeRoleKey}</span>
+                          </p>
+                          <span className="font-mono text-[10px] text-zinc-500">
+                            {parseSkillsCsv(draftProfile.skills).length} selected
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-60 overflow-y-auto pr-1">
                           <button
                             type="button"
                             onClick={() =>
-                              setDraftProfile((p) => ({ ...p, skills: "" }))
+                              setDraftProfile((p) => ({
+                                ...p,
+                                skills: allTechnologiesSelected
+                                  ? ""
+                                  : mergeAllSkillsInCsv(
+                                      p.skills,
+                                      ALL_TECHNOLOGIES_SKILLS
+                                    ),
+                              }))
                             }
-                            className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded-md border border-white/10 bg-[#181818] px-2 py-1 text-[11px] font-medium text-zinc-400 hover:border-white/25 hover:text-white transition-colors cursor-pointer"
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-bold transition-colors cursor-pointer ${
+                              allTechnologiesSelected
+                                ? "border-[#a3e635] bg-[#a3e635] text-[#09090b]"
+                                : "border-[#a3e635]/50 bg-[#a3e635]/12 text-[#a3e635] hover:bg-[#a3e635]/20"
+                            }`}
                           >
-                            <X className="h-3 w-3" />
-                            <span>Clear</span>
+                            <Sparkles className="h-3 w-3" />
+                            <span>All Technologies (Select All)</span>
                           </button>
-                        )}
-                      </div>
-
-                      <div className="rounded-xl border border-white/[0.06] bg-[#0a0a0a] p-3 space-y-2">
-                        <p className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                          Suggested Core Skills for{" "}
-                          <span className="text-zinc-300">{activeRoleKey}</span>
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
                           {suggestedSkills.map((chip) => {
                             const selected = hasSkillInCsv(
                               draftProfile.skills,
@@ -1345,8 +1673,8 @@ export function Dashboard({
                                 }
                                 className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                                   selected
-                                    ? "border-[#b4f416] bg-[#b4f416]/15 text-[#b4f416]"
-                                    : "border-white/10 bg-[#141414] text-zinc-300 hover:border-[#b4f416]/45 hover:text-white"
+                                    ? "border-[#a3e635] bg-[#a3e635]/15 text-[#a3e635]"
+                                    : "border-white/10 bg-[#141414] text-zinc-300 hover:border-[#a3e635]/45 hover:text-white"
                                 }`}
                               >
                                 {selected && <Check className="h-3 w-3" />}

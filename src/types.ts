@@ -274,6 +274,8 @@ export interface InterviewSessionRecord {
   role: string;
   experience?: string;
   tokenKey?: string;
+  userEmail?: string;
+  status?: "active" | "completed";
   turns: SessionTranscriptTurn[];
 }
 

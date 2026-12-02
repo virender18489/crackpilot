@@ -355,6 +355,8 @@ export function SoftwareOverlay({
   const lastAskedRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const unsyncedSecondsRef = useRef<number>(0);
   const activeSessionRecordRef = useRef<InterviewSessionRecord | null>(null);
+  const sessionSegmentStartedAtRef = useRef<number>(0);
+  const sessionAccumulatedSecRef = useRef<number>(0);
   const lastTurnAnsweredAtRef = useRef<number>(0);
 
   // Live Pipeline & Latency Inspector refs
@@ -423,29 +425,70 @@ export function SoftwareOverlay({
       role: profileRef.current.role || "Technical Interview",
       experience: profileRef.current.experience || "",
       tokenKey: tokenStateRef.current?.token || "",
+      userEmail: tokenStateRef.current?.quota?.email || "",
+      status: "active",
       turns: [],
     };
     activeSessionRecordRef.current = record;
+    sessionAccumulatedSecRef.current = 0;
     return record;
   }, []);
 
-  const persistActiveSessionRecord = useCallback(() => {
-    const rec = activeSessionRecordRef.current;
-    if (!rec || rec.turns.length === 0) return;
-    const nowMs = Date.now();
-    const startedMs = Date.parse(rec.startedAt) || nowMs;
-    const updated: InterviewSessionRecord = {
-      ...rec,
-      role: profileRef.current.role || rec.role || "Technical Interview",
-      experience: profileRef.current.experience || rec.experience || "",
-      tokenKey: tokenStateRef.current?.token || rec.tokenKey || "",
-      endedAt: new Date(nowMs).toISOString(),
-      durationSeconds: Math.max(1, Math.round((nowMs - startedMs) / 1000)),
-      turns: [...rec.turns],
-    };
-    activeSessionRecordRef.current = updated;
-    void saveSessionRecord(updated);
-  }, []);
+  const persistActiveSessionRecord = useCallback(
+    (opts?: {
+      forcePersist?: boolean;
+      status?: "active" | "completed";
+      resetAfter?: boolean;
+    }) => {
+      const rec = activeSessionRecordRef.current;
+      if (!rec) return;
+      if (!opts?.forcePersist && rec.turns.length === 0) return;
+
+      const nowMs = Date.now();
+      const startedMs = Date.parse(rec.startedAt) || nowMs;
+      const segmentSec =
+        sessionSegmentStartedAtRef.current > 0
+          ? Math.max(0, Math.round((nowMs - sessionSegmentStartedAtRef.current) / 1000))
+          : 0;
+      const totalRunSec = sessionAccumulatedSecRef.current + segmentSec;
+      const nextStatus: "active" | "completed" = opts?.status || rec.status || "active";
+
+      if (nextStatus === "completed") {
+        sessionAccumulatedSecRef.current = totalRunSec;
+        sessionSegmentStartedAtRef.current = 0;
+      } else if (sessionSegmentStartedAtRef.current > 0) {
+        sessionAccumulatedSecRef.current = totalRunSec;
+        sessionSegmentStartedAtRef.current = nowMs;
+      }
+
+      const wallElapsedSec = Math.max(0, Math.round((nowMs - startedMs) / 1000));
+      const computedDuration =
+        nextStatus === "completed"
+          ? Math.max(1, totalRunSec || wallElapsedSec)
+          : Math.max(totalRunSec, rec.durationSeconds || 0);
+
+      const updated: InterviewSessionRecord = {
+        ...rec,
+        role: profileRef.current.role || rec.role || "Technical Interview",
+        experience: profileRef.current.experience || rec.experience || "",
+        tokenKey: tokenStateRef.current?.token || rec.tokenKey || "",
+        userEmail: tokenStateRef.current?.quota?.email || rec.userEmail || "",
+        status: nextStatus,
+        endedAt: new Date(nowMs).toISOString(),
+        durationSeconds: computedDuration,
+        turns: [...rec.turns],
+      };
+      activeSessionRecordRef.current = updated;
+      void saveSessionRecord(updated);
+
+      if (opts?.resetAfter) {
+        activeSessionRecordRef.current = null;
+        sessionSegmentStartedAtRef.current = 0;
+        sessionAccumulatedSecRef.current = 0;
+      }
+    },
+    []
+  );
 
   profileRef.current = profile;
   qaListRef.current = qaList;
@@ -1050,6 +1093,11 @@ export function SoftwareOverlay({
   const handleTimeExhausted = useCallback(() => {
     isEngineRunningRef.current = false;
     setIsEngineRunning(false);
+    persistActiveSessionRecord({
+      forcePersist: true,
+      status: "completed",
+      resetAfter: true,
+    });
     const curTok = tokenStateRef.current;
     const isFreeTrial =
       !curTok?.quota?.isAgentDemo &&
@@ -1076,7 +1124,7 @@ export function SoftwareOverlay({
         }
       });
     }
-  }, [applyQuotaSnapshot]);
+  }, [applyQuotaSnapshot, persistActiveSessionRecord]);
 
   // Background 20s quota sync with AdminStore (ONLY deducts elapsed seconds when Start actually ran)
   useEffect(() => {
@@ -3844,7 +3892,11 @@ export function SoftwareOverlay({
       isEngineRunningRef.current = false;
       setIsEngineRunning(false);
       flushElapsedSeconds();
-      persistActiveSessionRecord();
+      persistActiveSessionRecord({
+        forcePersist: true,
+        status: "completed",
+        resetAfter: true,
+      });
 
       if (glitchTimerRef.current !== null) {
         window.clearInterval(glitchTimerRef.current);
@@ -3927,9 +3979,11 @@ export function SoftwareOverlay({
 
     // Start session & countdown timer immediately
     ensureActiveSessionRecord();
+    sessionSegmentStartedAtRef.current = Date.now();
     isEngineRunningRef.current = true;
     setIsEngineRunning(true);
     setIsConnected(true);
+    persistActiveSessionRecord({ forcePersist: true, status: "active" });
     setQaList((prev) =>
       prev.map((q) =>
         q.id === "system-init"
@@ -3961,6 +4015,7 @@ export function SoftwareOverlay({
     connectEventStream,
     ensureActiveSessionRecord,
     pauseEngineSession,
+    persistActiveSessionRecord,
     promptsUsed,
     startSelectedAudioSource,
   ]);
@@ -4010,6 +4065,11 @@ export function SoftwareOverlay({
     };
     const onBeforeUnload = () => {
       flushElapsedSeconds();
+      persistActiveSessionRecord({
+        forcePersist: true,
+        status: "completed",
+        resetAfter: true,
+      });
       clearOverlayAuthStorage();
       setIsAuthenticated(false);
       setActiveSessionToken(null);
