@@ -1485,6 +1485,60 @@ async function lookupFirebaseAuthUserByEmail(
   }
 }
 
+async function ensureFirebaseAuthInitializedAndEmailEnabled(
+  projectId: string,
+  accessToken: string
+): Promise<{ ok: boolean; detail?: string }> {
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+  };
+  let lastDetail = "";
+  try {
+    const initRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v2/projects/${encodeURIComponent(projectId)}/identityPlatform:initializeAuth`,
+      {
+        method: "POST",
+        headers,
+        body: "{}",
+      }
+    );
+    if (!initRes.ok) {
+      lastDetail = await initRes.text().catch(() => `HTTP ${initRes.status}`);
+    }
+  } catch (err) {
+    lastDetail = err instanceof Error ? err.message : String(err);
+  }
+
+  try {
+    const patchRes = await fetch(
+      `https://identitytoolkit.googleapis.com/admin/v2/projects/${encodeURIComponent(projectId)}/config?updateMask=signIn.email.enabled,signIn.email.passwordRequired`,
+      {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          signIn: {
+            email: {
+              enabled: true,
+              passwordRequired: true,
+            },
+          },
+        }),
+      }
+    );
+    if (patchRes.ok) {
+      return { ok: true };
+    }
+    const patchErr = await patchRes.text().catch(() => `HTTP ${patchRes.status}`);
+    return { ok: false, detail: patchErr || lastDetail };
+  } catch (err) {
+    return {
+      ok: false,
+      detail: err instanceof Error ? err.message : String(err) || lastDetail,
+    };
+  }
+}
+
 async function createFirebaseAuthUserRecord(
   app: App,
   params: { email: string; displayName?: string }
@@ -1498,8 +1552,8 @@ async function createFirebaseAuthUserRecord(
     return { ok: false, error: "Firebase project credentials unavailable." };
   }
 
-  try {
-    const res = await fetch(
+  const doCreate = async () =>
+    fetch(
       `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts`,
       {
         method: "POST",
@@ -1514,9 +1568,31 @@ async function createFirebaseAuthUserRecord(
         }),
       }
     );
+
+  try {
+    let res = await doCreate();
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      return { ok: false, error: errText || `HTTP ${res.status}` };
+      if (errText.includes("CONFIGURATION_NOT_FOUND")) {
+        const initRes = await ensureFirebaseAuthInitializedAndEmailEnabled(
+          projectId,
+          accessToken
+        );
+        if (initRes.ok) {
+          res = await doCreate();
+        } else {
+          return {
+            ok: false,
+            error: `CONFIGURATION_NOT_FOUND (auto-init: ${initRes.detail || "failed"})`,
+          };
+        }
+      } else {
+        return { ok: false, error: errText || `HTTP ${res.status}` };
+      }
+    }
+    if (!res.ok) {
+      const retryErr = await res.text().catch(() => "");
+      return { ok: false, error: retryErr || `HTTP ${res.status}` };
     }
     const json = (await res.json()) as { localId?: string };
     return { ok: true, localId: json.localId };
@@ -2190,7 +2266,9 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
           handled: true,
           ok: false,
           status: 502,
-          error: "Could not initialize Firebase Authentication user for password reset.",
+          error: created.error.includes("CONFIGURATION_NOT_FOUND")
+            ? "Firebase Authentication is not enabled for this Firebase project yet. Enable Authentication -> Sign-in method -> Email/Password in Firebase Console, or add SMTP_USER/SMTP_PASS or RESEND_API_KEY in Vercel."
+            : "Could not initialize Firebase Authentication user for password reset.",
         };
       }
     }
