@@ -9,8 +9,150 @@ export const SCREEN_VISION_SYSTEM_PROMPT = `${HUMAN_STYLE_PROMPT}
 
 Screen task: You are reading a screenshot of the user's screen (such as a code editor, Notepad, terminal, or coding assessment). Ignore any CrackPilot UI overlay. Read all visible code or questions carefully. If code is shown, state the exact output first on its own line (like Output: Amit, John), then explain briefly how it works or how to fix a bug. If a multiple-choice or written question is shown, give the exact answer first, then a short explanation.`;
 
-export const GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct";
+export const GROQ_VISION_MODEL = "meta-llama/llama-4-maverick-17b-128e-instruct";
 export const GEMINI_VISION_MODEL = "gemini-2.5-flash";
+
+export const GEMINI_VISION_PRIORITY = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+  "gemini-2.0-flash-001",
+  "gemini-flash-latest",
+  "gemini-2.5-pro",
+  "gemini-pro-latest",
+] as const;
+
+export const GROQ_VISION_PRIORITY = [
+  "meta-llama/llama-4-maverick-17b-128e-instruct",
+  "meta-llama/llama-4-scout-17b-16e-instruct",
+  "llama-3.2-90b-vision-preview",
+  "llama-3.2-11b-vision-preview",
+] as const;
+
+const VISION_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface ModelCacheEntry {
+  keyFp: string;
+  models: string[];
+  fetchedAt: number;
+}
+
+let geminiVisionCache: ModelCacheEntry | null = null;
+let groqVisionCache: ModelCacheEntry | null = null;
+
+function keyFingerprint(key: string): string {
+  return `${key.slice(0, 8)}:${key.length}`;
+}
+
+export async function discoverGeminiVisionModels(apiKey: string): Promise<string[]> {
+  const cleanKey = (apiKey || "").trim();
+  if (!cleanKey) return [...GEMINI_VISION_PRIORITY];
+  const fp = keyFingerprint(cleanKey);
+  if (
+    geminiVisionCache &&
+    geminiVisionCache.keyFp === fp &&
+    Date.now() - geminiVisionCache.fetchedAt < VISION_CACHE_TTL_MS &&
+    geminiVisionCache.models.length > 0
+  ) {
+    return geminiVisionCache.models;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
+      { signal: controller.signal }
+    ).finally(() => clearTimeout(timer));
+
+    if (resp.ok) {
+      const payload = (await resp.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      const eligible = (payload.models || [])
+        .filter((m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes("generateContent")
+        )
+        .map((m) => String(m.name || "").replace(/^models\//, "").trim())
+        .filter((id) =>
+          /^gemini-/i.test(id) &&
+          !/(embedding|aqa|imagen|veo|tts|robotics|audio-only)/i.test(id)
+        );
+
+      if (eligible.length > 0) {
+        const eligibleSet = new Set(eligible);
+        const ordered: string[] = [];
+        for (const pref of GEMINI_VISION_PRIORITY) {
+          if (eligibleSet.has(pref)) ordered.push(pref);
+        }
+        for (const id of eligible) {
+          if (!ordered.includes(id)) ordered.push(id);
+        }
+        const selected = ordered.slice(0, 6);
+        geminiVisionCache = { keyFp: fp, models: selected, fetchedAt: Date.now() };
+        return selected;
+      }
+    }
+  } catch {
+    // Fall back to static Gemini priority list
+  }
+
+  return [...GEMINI_VISION_PRIORITY];
+}
+
+export async function discoverGroqVisionModels(apiKey: string): Promise<string[]> {
+  const cleanKey = (apiKey || "").trim();
+  if (!cleanKey) return [...GROQ_VISION_PRIORITY];
+  const fp = keyFingerprint(cleanKey);
+  if (
+    groqVisionCache &&
+    groqVisionCache.keyFp === fp &&
+    Date.now() - groqVisionCache.fetchedAt < VISION_CACHE_TTL_MS &&
+    groqVisionCache.models.length > 0
+  ) {
+    return groqVisionCache.models;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const resp = await fetch("https://api.groq.com/openai/v1/models", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${cleanKey}` },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timer));
+
+    if (resp.ok) {
+      const payload = (await resp.json()) as {
+        data?: Array<{ id?: string; active?: boolean }>;
+      };
+      const visionIds = (payload.data || [])
+        .filter((m) => m.active !== false && typeof m.id === "string")
+        .map((m) => m.id!.trim())
+        .filter((id) => /(?:llama-4|vision|maverick|scout|llava)/i.test(id))
+        .filter((id) => !/(guard|whisper|tts|playai)/i.test(id));
+
+      if (visionIds.length > 0) {
+        const activeSet = new Set(visionIds);
+        const ordered: string[] = [];
+        for (const pref of GROQ_VISION_PRIORITY) {
+          if (activeSet.has(pref)) ordered.push(pref);
+        }
+        for (const id of visionIds) {
+          if (!ordered.includes(id)) ordered.push(id);
+        }
+        const selected = ordered.slice(0, 5);
+        groqVisionCache = { keyFp: fp, models: selected, fetchedAt: Date.now() };
+        return selected;
+      }
+    }
+  } catch {
+    // Fall back to static Groq vision priority list
+  }
+
+  return [...GROQ_VISION_PRIORITY];
+}
 
 function readCleanKey(name: string): string {
   const raw = (process.env[name] || "").trim().replace(/^['"]|['"]$/g, "");
@@ -82,6 +224,7 @@ export interface StreamVisionParams {
 
 async function streamGeminiVision(params: {
   apiKey: string;
+  model: string;
   image: NormalizedImageInput;
   systemPrompt: string;
   userPrompt: string;
@@ -96,8 +239,17 @@ async function streamGeminiVision(params: {
     },
   });
 
+  const config: Record<string, unknown> = {
+    systemInstruction: params.systemPrompt,
+    temperature: HUMAN_STYLE_TEMPERATURE,
+    maxOutputTokens: 700,
+  };
+  if (params.model.startsWith("gemini-2.5-flash")) {
+    config.thinkingConfig = { thinkingBudget: 0 };
+  }
+
   const stream = await ai.models.generateContentStream({
-    model: GEMINI_VISION_MODEL,
+    model: params.model,
     contents: {
       parts: [
         {
@@ -111,12 +263,7 @@ async function streamGeminiVision(params: {
         },
       ],
     },
-    config: {
-      systemInstruction: params.systemPrompt,
-      temperature: HUMAN_STYLE_TEMPERATURE,
-      maxOutputTokens: 700,
-      thinkingConfig: { thinkingBudget: 0 },
-    },
+    config,
   });
 
   let metaSent = false;
@@ -125,7 +272,7 @@ async function streamGeminiVision(params: {
     if (!metaSent) {
       metaSent = true;
       params.sendEvent({
-        meta: { engine: "gemini", model: GEMINI_VISION_MODEL },
+        meta: { engine: "gemini", model: params.model },
       });
     }
     emittedChars += cleanText.length;
@@ -140,7 +287,7 @@ async function streamGeminiVision(params: {
   }
   cleaner.flush();
 
-  return { emittedChars, model: GEMINI_VISION_MODEL };
+  return { emittedChars, model: params.model };
 }
 
 async function streamOpenAICompatibleVision(params: {
@@ -272,50 +419,57 @@ export async function streamScreenVisionSSE(
 
   const errors: string[] = [];
 
-  // Primary Vision Model: Gemini 2.5 Flash (inlineData, thinkingBudget: 0, fast SSE)
+  // Primary Vision Engine: Dynamically discovered active Gemini Vision models
   if (geminiKey) {
-    try {
-      const { emittedChars } = await streamGeminiVision({
-        apiKey: geminiKey,
-        image: params.image,
-        systemPrompt,
-        userPrompt,
-        sendEvent: params.sendEvent,
-      });
-      if (emittedChars > 0) {
-        params.sendEvent({ done: true });
-        return;
+    const geminiCandidates = await discoverGeminiVisionModels(geminiKey);
+    for (const modelId of geminiCandidates) {
+      try {
+        const { emittedChars } = await streamGeminiVision({
+          apiKey: geminiKey,
+          model: modelId,
+          image: params.image,
+          systemPrompt,
+          userPrompt,
+          sendEvent: params.sendEvent,
+        });
+        if (emittedChars > 0) {
+          params.sendEvent({ done: true });
+          return;
+        }
+        errors.push(`Gemini (${modelId}) returned an empty response.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[Vision] Gemini (${modelId}) failed, trying next model:`, msg);
+        errors.push(`Gemini (${modelId}): ${msg.slice(0, 140)}`);
       }
-      errors.push("Gemini Vision returned an empty response.");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn("[Vision] Gemini 2.5 Flash failed, trying Groq Vision:", msg);
-      errors.push(`Gemini (${GEMINI_VISION_MODEL}): ${msg.slice(0, 140)}`);
     }
   }
 
-  // Secondary Vision Model: Groq Multimodal Llama 4 Scout
+  // Secondary Vision Engine: Dynamically discovered active Groq Vision models
   if (groqKey) {
-    try {
-      const { emittedChars } = await streamOpenAICompatibleVision({
-        url: "https://api.groq.com/openai/v1/chat/completions",
-        apiKey: groqKey,
-        model: GROQ_VISION_MODEL,
-        engine: "groq",
-        image: params.image,
-        systemPrompt,
-        userPrompt,
-        sendEvent: params.sendEvent,
-      });
-      if (emittedChars > 0) {
-        params.sendEvent({ done: true });
-        return;
+    const groqCandidates = await discoverGroqVisionModels(groqKey);
+    for (const modelId of groqCandidates) {
+      try {
+        const { emittedChars } = await streamOpenAICompatibleVision({
+          url: "https://api.groq.com/openai/v1/chat/completions",
+          apiKey: groqKey,
+          model: modelId,
+          engine: "groq",
+          image: params.image,
+          systemPrompt,
+          userPrompt,
+          sendEvent: params.sendEvent,
+        });
+        if (emittedChars > 0) {
+          params.sendEvent({ done: true });
+          return;
+        }
+        errors.push(`Groq (${modelId}) returned an empty response.`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[Vision] Groq (${modelId}) failed, trying next model:`, msg);
+        errors.push(`Groq (${modelId}): ${msg.slice(0, 140)}`);
       }
-      errors.push("Groq Vision returned an empty response.");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn("[Vision] Groq Vision failed:", msg);
-      errors.push(`Groq (${GROQ_VISION_MODEL}): ${msg.slice(0, 140)}`);
     }
   }
 

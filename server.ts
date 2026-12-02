@@ -30,6 +30,7 @@ import {
   streamGroqChatCompletion,
   warmGroqConnection,
 } from "./server/groqHelper.ts";
+import { streamScreenVisionSSE } from "./server/visionHelper.ts";
 import {
   MAX_KNOWLEDGE_ENTRIES,
   type MatchableKnowledgeEntry,
@@ -4535,104 +4536,16 @@ async function startServer() {
       }
     }
 
-    const systemPrompt = buildInterviewSystemPrompt({
-      role,
-      answerLanguage,
-      answerStyle,
-    });
-
-    const userInstruction =
-      "Inspect this captured screen image carefully. Find any question visible in a chat box, meeting chat, coding editor, assessment page, slide, or browser window. Give a direct, natural human-spoken answer matching the Answer Style rules.";
-
     try {
-      if (hasOpenAIKey()) {
-        sendEvent({ meta: { engine: "openai", model: "gpt-4o-mini" } });
-        const openaiRes = await fetch(
-          "https://api.openai.com/v1/chat/completions",
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-            },
-            body: JSON.stringify({
-              model: "gpt-4o-mini",
-              stream: true,
-              messages: [
-                { role: "system", content: systemPrompt },
-                {
-                  role: "user",
-                  content: [
-                    { type: "text", text: userInstruction },
-                    {
-                      type: "image_url",
-                      image_url: { url: `data:${mimeType};base64,${imageBase64}` },
-                    },
-                  ],
-                },
-              ],
-            }),
-          }
-        );
-
-        if (!openaiRes.ok || !openaiRes.body) {
-          const errText = await openaiRes.text();
-          throw new Error(`OpenAI Vision error (${openaiRes.status}): ${errText}`);
-        }
-
-        const reader = openaiRes.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith("data:")) continue;
-            const dataStr = trimmed.slice(5).trim();
-            if (dataStr === "[DONE]") continue;
-            try {
-              const parsed = JSON.parse(dataStr) as {
-                choices?: Array<{ delta?: { content?: string } }>;
-              };
-              const delta = parsed.choices?.[0]?.delta?.content;
-              if (delta) sendEvent({ chunk: delta });
-            } catch {
-              // Ignore partial chunks
-            }
-          }
-        }
-        sendEvent({ done: true });
-        res.end();
-        return;
-      }
-
-      const { model, stream } = await generateContentStreamResilient({
-        contents: {
-          parts: [
-            { inlineData: { mimeType, data: imageBase64 } },
-            { text: userInstruction },
-          ],
+      await streamScreenVisionSSE({
+        image: {
+          base64: imageBase64,
+          mimeType,
+          dataUrl: `data:${mimeType};base64,${imageBase64}`,
         },
-        config: {
-          systemInstruction: systemPrompt,
-          temperature: HUMAN_STYLE_TEMPERATURE,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
+        answerLanguage: answerLanguage || activeProfile.answerLanguage,
+        sendEvent,
       });
-      sendEvent({ meta: { engine: "gemini", model } });
-
-      const screenCleaner = createHumanResponseStreamCleaner((cleanText) => {
-        sendEvent({ chunk: cleanText });
-      });
-      for await (const chunk of stream) {
-        if (chunk.text) screenCleaner.push(chunk.text);
-      }
-      screenCleaner.flush();
-      sendEvent({ done: true });
       res.end();
     } catch (error) {
       const message =

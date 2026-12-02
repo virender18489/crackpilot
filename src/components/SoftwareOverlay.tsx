@@ -200,7 +200,9 @@ export function SoftwareOverlay({
   const [audioInputs, setAudioInputs] = useState<
     Array<{ deviceId: string; label: string }>
   >([]);
-  const [selectedAudioInput, setSelectedAudioInput] = useState<string>("system-loopback");
+  const [selectedAudioInput, setSelectedAudioInput] = useState<string>("call-both");
+  const [audioLevelPct, setAudioLevelPct] = useState<number>(0);
+  const [audioSilenceWarning, setAudioSilenceWarning] = useState<string | null>(null);
   const [hasSharedScreen, setHasSharedScreen] = useState(false);
   const [monitorAudio, setMonitorAudio] = useState(false);
 
@@ -334,6 +336,9 @@ export function SoftwareOverlay({
   const dgKeepAliveRef = useRef<number | null>(null);
   const dgReconnectTimerRef = useRef<number | null>(null);
   const dgPendingPcmQueueRef = useRef<ArrayBuffer[]>([]);
+  const dgAudioFramesSentRef = useRef<number>(0);
+  const audioZeroFrameWatchdogRef = useRef<number | null>(null);
+  const lastAudioLevelUiAtRef = useRef<number>(0);
   const prefetchedDgConfigRef = useRef<{
     fetchedAt: number;
     cfg: {
@@ -1950,6 +1955,13 @@ export function SoftwareOverlay({
     setIsListening(false);
     setListenMode(null);
     setMonitorAudio(false);
+    setAudioLevelPct(0);
+    setAudioSilenceWarning(null);
+    dgAudioFramesSentRef.current = 0;
+    if (audioZeroFrameWatchdogRef.current !== null) {
+      window.clearTimeout(audioZeroFrameWatchdogRef.current);
+      audioZeroFrameWatchdogRef.current = null;
+    }
     committedTextRef.current = [];
     transcriptAccRef.current.reset();
     currentUtteranceBufferRef.current = "";
@@ -2817,9 +2829,13 @@ export function SoftwareOverlay({
               for (const buf of queuedFrames) {
                 try {
                   ws.send(buf);
+                  dgAudioFramesSentRef.current += 1;
                 } catch {
                   break;
                 }
+              }
+              if (dgAudioFramesSentRef.current > 0) {
+                setAudioSilenceWarning(null);
               }
               // Stop Web Speech backup if running so Deepgram WS is single source of truth
               if (recognitionRef.current) {
@@ -3084,6 +3100,10 @@ export function SoftwareOverlay({
               pcm16.byteOffset + pcm16.byteLength
             );
             ws.send(byteView);
+            dgAudioFramesSentRef.current += 1;
+            if (dgAudioFramesSentRef.current === 1) {
+              setAudioSilenceWarning(null);
+            }
           } catch {
             // Ignore transient send error
           }
@@ -3115,6 +3135,17 @@ export function SoftwareOverlay({
             rms: Number(liveLevel.rms.toFixed(4)),
             signalState: nextSignalState,
           };
+          const nowLevelMs = Date.now();
+          if (nowLevelMs - lastAudioLevelUiAtRef.current >= 120) {
+            lastAudioLevelUiAtRef.current = nowLevelMs;
+            const normPct = Math.min(
+              100,
+              Math.max(0, Math.round(((liveLevel.db + 58) / 48) * 100))
+            );
+            setAudioLevelPct((prev) =>
+              Math.abs(prev - normPct) >= 5 ? normPct : prev
+            );
+          }
           if (showDiagnosticsPanelRef.current) {
             const nowDiagMs = Date.now();
             if (nowDiagMs - lastAudioDiagPushAtRef.current >= 240) {
@@ -3540,6 +3571,8 @@ export function SoftwareOverlay({
         await startCallAndMicAudio();
       } else if (sourceId === "system-loopback") {
         await startTabSystemAudio();
+      } else if (sourceId === "mic-only") {
+        await startMicrophoneAudio();
       } else {
         await startMicrophoneAudio(sourceId);
       }
@@ -4015,6 +4048,22 @@ export function SoftwareOverlay({
     });
 
     if (isEngineRunningRef.current && !isListeningRef.current) {
+      dgAudioFramesSentRef.current = 0;
+      setAudioSilenceWarning(null);
+      if (audioZeroFrameWatchdogRef.current !== null) {
+        window.clearTimeout(audioZeroFrameWatchdogRef.current);
+      }
+      audioZeroFrameWatchdogRef.current = window.setTimeout(() => {
+        if (
+          isEngineRunningRef.current &&
+          dgAudioFramesSentRef.current === 0 &&
+          !recognitionWorkingRef.current
+        ) {
+          setAudioSilenceWarning(
+            "No audio frames reached Deepgram in 3s — speak loudly, check Mic permission, or switch Audio mode."
+          );
+        }
+      }, 3000);
       await startSelectedAudioSource(selectedAudioInputRef.current);
     }
   }, [
@@ -5002,6 +5051,29 @@ export function SoftwareOverlay({
                 )
               )}
 
+              {(audioSilenceWarning || micDiagError) && isEngineRunning && (
+                <div className="rounded-lg border border-amber-400/45 bg-amber-950/60 px-3 py-1.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {micDiagError ? `${micDiagError}: ` : ""}
+                    {audioSilenceWarning ||
+                      "Microphone or audio stream could not capture input. Switch audio mode or grant Mic access."}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedAudioInput("mic-only");
+                      selectedAudioInputRef.current = "mic-only";
+                      setMicDiagError(null);
+                      setAudioSilenceWarning(null);
+                      void startSelectedAudioSource("mic-only");
+                    }}
+                    className="shrink-0 rounded bg-[#a3e635] px-2.5 py-0.5 text-[11px] font-bold text-[#09090b] hover:bg-[#bef264] cursor-pointer"
+                  >
+                    Switch to Mic Only
+                  </button>
+                </div>
+              )}
+
               {/* Compact Status Line */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -5073,41 +5145,70 @@ export function SoftwareOverlay({
                   )}
                 </button>
 
-                {/* Audio Isolation Toggle: System Only (Interviewer Audio) vs System + Mic */}
+                {/* Audio Mode Cycle Toggle: System + Mic -> Mic Only -> System Only + Live Audio Level Meter */}
                 <button
                   type="button"
                   onClick={() => {
                     const nextSource =
-                      selectedAudioInput === "system-loopback"
-                        ? "call-both"
-                        : "system-loopback";
+                      selectedAudioInput === "call-both"
+                        ? "mic-only"
+                        : selectedAudioInput === "mic-only"
+                          ? "system-loopback"
+                          : "call-both";
                     setSelectedAudioInput(nextSource);
                     selectedAudioInputRef.current = nextSource;
                     setMicDiagError(null);
+                    setAudioSilenceWarning(null);
+                    dgAudioFramesSentRef.current = 0;
                     if (isEngineRunningRef.current && isConnectedRef.current) {
                       void startSelectedAudioSource(nextSource);
                     }
                   }}
                   title={
-                    selectedAudioInput === "system-loopback"
-                      ? "Capturing System/Tab interviewer audio only (room mic muted to block background noise). Click to add Mic."
-                      : "Capturing System Audio + Laptop Microphone. Click to isolate System Only."
+                    selectedAudioInput === "call-both"
+                      ? "Capturing System + Microphone audio. Click to switch to Mic Only."
+                      : selectedAudioInput === "mic-only"
+                        ? "Capturing Microphone audio only. Click to switch to System Only."
+                        : "Capturing System/Tab audio only. Click to switch to System + Mic."
                   }
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
                     selectedAudioInput === "system-loopback"
-                      ? "border-[#a3e635]/60 bg-[#15200a] text-[#a3e635] hover:bg-[#1d2c0e]"
-                      : "border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                      ? "border-sky-400/50 bg-sky-950/40 text-sky-200 hover:bg-sky-900/40"
+                      : "border-[#a3e635]/60 bg-[#15200a] text-[#a3e635] hover:bg-[#1d2c0e]"
                   }`}
                 >
                   {selectedAudioInput === "system-loopback" ? (
-                    <Volume2 className="h-3.5 w-3.5" />
+                    <Volume2 className="h-3.5 w-3.5 shrink-0" />
                   ) : (
-                    <Mic className="h-3.5 w-3.5" />
+                    <Mic className="h-3.5 w-3.5 shrink-0" />
                   )}
                   <span>
-                    {selectedAudioInput === "system-loopback"
-                      ? "Audio: System Only"
-                      : "Audio: System + Mic"}
+                    {selectedAudioInput === "call-both"
+                      ? "Audio: System + Mic"
+                      : selectedAudioInput === "mic-only"
+                        ? "Audio: Mic Only"
+                        : "Audio: System Only"}
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="ml-0.5 inline-flex items-end gap-[2px] h-3.5 w-4 justify-center"
+                  >
+                    {[0.25, 0.5, 0.75, 1].map((threshold, idx) => {
+                      const activeBar =
+                        isListening && audioLevelPct >= threshold * 15;
+                      const heightPx = activeBar
+                        ? Math.max(4, Math.min(14, Math.round((audioLevelPct / 100) * (8 + idx * 2))))
+                        : 3;
+                      return (
+                        <span
+                          key={idx}
+                          style={{ height: `${heightPx}px` }}
+                          className={`w-[2px] rounded-full transition-all duration-100 ${
+                            activeBar ? "bg-[#a3e635]" : "bg-current opacity-35"
+                          }`}
+                        />
+                      );
+                    })}
                   </span>
                 </button>
 

@@ -18,6 +18,7 @@ import {
   HUMAN_STYLE_TEMPERATURE,
   cleanHumanResponse,
 } from "../src/lib/humanStyle.ts";
+import { discoverGeminiVisionModels } from "./visionHelper.ts";
 
 export {
   DEFAULT_ANSWER_STYLE,
@@ -453,6 +454,8 @@ const GEMINI_FALLBACK_MODELS = [
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
+  "gemini-flash-latest",
+  "gemini-2.5-pro",
 ] as const;
 
 function isFallbackEligibleError(err: unknown): boolean {
@@ -491,25 +494,31 @@ function adaptConfigForModel<
   if (model.startsWith("gemini-2.5-flash")) {
     return { ...withDefaults, thinkingConfig: { thinkingBudget: 0 } } as T;
   }
-  if (model.startsWith("gemini-4-")) {
+  if (model.startsWith("gemini-4-") || model.startsWith("gemini-3")) {
     const { temperature: _t, topP: _p, topK: _k, ...rest } = withDefaults;
     return {
       ...rest,
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     } as T;
   }
-  return {
-    ...withDefaults,
-    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-  } as T;
+  const { thinkingConfig: _tc, ...withoutThinking } = withDefaults;
+  return withoutThinking as T;
+}
+
+async function resolveActiveGeminiModels(): Promise<string[]> {
+  const rawKey = (process.env.GEMINI_API_KEY || "").trim().replace(/^['"]|['"]$/g, "");
+  if (!rawKey) return [...GEMINI_FALLBACK_MODELS];
+  const discovered = await discoverGeminiVisionModels(rawKey);
+  return discovered.length > 0 ? discovered : [...GEMINI_FALLBACK_MODELS];
 }
 
 export async function generateContentResilient(
   params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">
 ) {
   const ai = getGeminiClient();
+  const candidates = await resolveActiveGeminiModels();
   let lastErr: unknown;
-  for (const model of GEMINI_FALLBACK_MODELS) {
+  for (const model of candidates) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const config = adaptConfigForModel(model, params.config);
@@ -538,8 +547,9 @@ export async function generateContentStreamResilient(
   stream: Awaited<ReturnType<GoogleGenAI["models"]["generateContentStream"]>>;
 }> {
   const ai = getGeminiClient();
+  const candidates = await resolveActiveGeminiModels();
   let lastErr: unknown;
-  for (const model of GEMINI_FALLBACK_MODELS) {
+  for (const model of candidates) {
     try {
       const config = adaptConfigForModel(model, params.config);
       const stream = await ai.models.generateContentStream({
