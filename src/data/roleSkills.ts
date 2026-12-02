@@ -1,10 +1,8 @@
 import type { AnswerStyle, ProgrammingLanguage } from "../types";
 
-export const ALL_TECHNOLOGIES_ROLE = "All Technologies" as const;
 export const CUSTOM_ROLE_OPTION = "Other / Custom Specialization" as const;
 
 export const TARGET_JOB_ROLES = [
-  ALL_TECHNOLOGIES_ROLE,
   "Software Engineering & Algorithms (DSA / LeetCode)",
   "Frontend Development (React, Next.js, Vue, Web)",
   "Backend Engineering (Node.js, Java, Python, Go, C#)",
@@ -522,7 +520,6 @@ export const ROLE_SKILLS_MAP: Record<string, readonly string[]> = {
 };
 
 export const QUICK_ROLE_TABS: ReadonlyArray<{ label: string; role: string }> = [
-  { label: "All Technologies", role: ALL_TECHNOLOGIES_ROLE },
   { label: "Frontend", role: "Frontend Development (React, Next.js, Vue, Web)" },
   { label: "Backend", role: "Backend Engineering (Node.js, Java, Python, Go, C#)" },
   { label: "Full Stack", role: "Full Stack Web Development (MERN, MEAN, Java Fullstack)" },
@@ -551,9 +548,6 @@ export const ALL_TECHNOLOGIES_SKILLS: readonly string[] = (() => {
 })();
 
 export function getSuggestedSkillsForRole(role: string): readonly string[] {
-  if (role === ALL_TECHNOLOGIES_ROLE) {
-    return ALL_TECHNOLOGIES_SKILLS;
-  }
   return ROLE_SKILLS_MAP[role] || ROLE_SKILLS_MAP[CUSTOM_ROLE_OPTION];
 }
 
@@ -574,6 +568,18 @@ export function mergeAllSkillsInCsv(
     }
   }
   return next.join(", ");
+}
+
+export function removeSkillsFromCsv(
+  existingCsv: string,
+  skillsToRemove: readonly string[]
+): string {
+  const removeSet = new Set(
+    skillsToRemove.map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+  return parseSkillsCsv(existingCsv)
+    .filter((s) => !removeSet.has(s.toLowerCase()))
+    .join(", ");
 }
 
 export function parseSkillsCsv(csv: string): string[] {

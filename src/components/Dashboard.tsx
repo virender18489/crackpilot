@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
+  ChevronDown,
   Clock,
   Code2,
   Copy,
@@ -35,7 +36,6 @@ import {
 } from "../data/crackpilotPackages";
 import { SOFTWARE_SHORTCUTS } from "../constants/shortcuts";
 import {
-  ALL_TECHNOLOGIES_ROLE,
   ALL_TECHNOLOGIES_SKILLS,
   ANSWER_STYLES,
   CUSTOM_ROLE_OPTION,
@@ -49,6 +49,7 @@ import {
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
   parseSkillsCsv,
+  removeSkillsFromCsv,
   toggleSkillInCsv,
 } from "../data/roleSkills";
 import {
@@ -187,6 +188,8 @@ export function Dashboard({
     () => getLocalSessionHistory()
   );
   const [customSkillDraft, setCustomSkillDraft] = useState("");
+  const [showSkillDropdown, setShowSkillDropdown] = useState(false);
+  const skillDropdownRef = useRef<HTMLDivElement | null>(null);
 
   // Target Profile draft state
   const [draftProfile, setDraftProfile] = useState<TargetProfile>(profile);
@@ -211,6 +214,29 @@ export function Dashboard({
       setCustomRoleInput(profile.role);
     }
   }, [profile]);
+
+  useEffect(() => {
+    if (!showSkillDropdown) return;
+    const onMouseDown = (ev: MouseEvent) => {
+      if (
+        skillDropdownRef.current &&
+        !skillDropdownRef.current.contains(ev.target as Node)
+      ) {
+        setShowSkillDropdown(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setShowSkillDropdown(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showSkillDropdown]);
 
   useEffect(() => {
     if (user?.role === "agent" || activeTab !== "overview") return;
@@ -1376,13 +1402,6 @@ export function Dashboard({
                           role: customRoleInput.trim() || CUSTOM_ROLE_OPTION,
                           skills: p.role === (customRoleInput.trim() || CUSTOM_ROLE_OPTION) ? p.skills : "",
                         }));
-                      } else if (selected === ALL_TECHNOLOGIES_ROLE) {
-                        setIsCustomRoleSelected(false);
-                        setDraftProfile((p) => ({
-                          ...p,
-                          role: ALL_TECHNOLOGIES_ROLE,
-                          skills: mergeAllSkillsInCsv(p.skills, ALL_TECHNOLOGIES_SKILLS),
-                        }));
                       } else {
                         setIsCustomRoleSelected(false);
                         setDraftProfile((p) => ({
@@ -1394,11 +1413,11 @@ export function Dashboard({
                       }
                     }}
                     placeholder="Select specialization..."
-                    searchPlaceholder="Search All Technologies or 30+ roles (e.g. SAP, Frontend, DevOps)..."
+                    searchPlaceholder="Search 31 roles (e.g. SAP, Frontend, DevOps, Healthcare)..."
                     searchable
                   />
 
-                  {/* Quick Specialization Tabs (All Technologies first) */}
+                  {/* Clean Top Role Tabs */}
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {QUICK_ROLE_TABS.map((tab) => {
                       const active =
@@ -1409,22 +1428,11 @@ export function Dashboard({
                           type="button"
                           onClick={() => {
                             setIsCustomRoleSelected(false);
-                            if (tab.role === ALL_TECHNOLOGIES_ROLE) {
-                              setDraftProfile((p) => ({
-                                ...p,
-                                role: ALL_TECHNOLOGIES_ROLE,
-                                skills: mergeAllSkillsInCsv(
-                                  p.skills,
-                                  ALL_TECHNOLOGIES_SKILLS
-                                ),
-                              }));
-                            } else {
-                              setDraftProfile((p) => ({
-                                ...p,
-                                role: tab.role,
-                                skills: p.role === tab.role ? p.skills : "",
-                              }));
-                            }
+                            setDraftProfile((p) => ({
+                              ...p,
+                              role: tab.role,
+                              skills: p.role === tab.role ? p.skills : "",
+                            }));
                           }}
                           className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
                             active
@@ -1432,9 +1440,6 @@ export function Dashboard({
                               : "border-white/10 bg-[#09090b] text-zinc-300 hover:border-[#a3e635]/40 hover:text-white"
                           }`}
                         >
-                          {tab.role === ALL_TECHNOLOGIES_ROLE && (
-                            <Sparkles className="h-3 w-3" />
-                          )}
                           <span>{tab.label}</span>
                         </button>
                       );
@@ -1484,9 +1489,11 @@ export function Dashboard({
                     ? CUSTOM_ROLE_OPTION
                     : draftProfile.role;
                   const suggestedSkills = getSuggestedSkillsForRole(activeRoleKey);
-                  const allTechnologiesSelected = ALL_TECHNOLOGIES_SKILLS.every(
-                    (s) => hasSkillInCsv(draftProfile.skills, s)
-                  );
+                  const allVisibleSelected =
+                    suggestedSkills.length > 0 &&
+                    suggestedSkills.every((s) =>
+                      hasSkillInCsv(draftProfile.skills, s)
+                    );
                   const suggestedSet = new Set(
                     suggestedSkills.map((s) => s.trim().toLowerCase())
                   );
@@ -1494,8 +1501,20 @@ export function Dashboard({
                     draftProfile.skills
                   ).filter((s) => !suggestedSet.has(s.toLowerCase()));
 
-                  const commitCustomSkill = () => {
-                    const cleaned = parseSkillsCsv(customSkillDraft);
+                  const dropdownQuery = customSkillDraft.trim().toLowerCase();
+                  const dropdownOptions = ALL_TECHNOLOGIES_SKILLS.filter(
+                    (tech) =>
+                      !hasSkillInCsv(draftProfile.skills, tech) &&
+                      (!dropdownQuery ||
+                        tech.toLowerCase().includes(dropdownQuery))
+                  ).slice(0, 40);
+
+                  const commitCustomSkill = (explicitSkill?: string) => {
+                    const source =
+                      typeof explicitSkill === "string"
+                        ? explicitSkill
+                        : customSkillDraft;
+                    const cleaned = parseSkillsCsv(source);
                     if (cleaned.length === 0) return;
                     setDraftProfile((p) => ({
                       ...p,
@@ -1514,7 +1533,7 @@ export function Dashboard({
                           Core Skills &amp; Tech Stack
                         </label>
                         <span className="text-[11px] text-zinc-500">
-                          Click chips, press Enter / comma to add custom skills, or Clear to reset
+                          Click chips, pick from additional skills dropdown, or press Enter to add custom tags
                         </span>
                       </div>
 
@@ -1559,50 +1578,93 @@ export function Dashboard({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            aria-label="Add custom skill"
-                            value={customSkillDraft}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              if (raw.includes(",")) {
-                                const parts = parseSkillsCsv(raw);
-                                if (parts.length > 0) {
-                                  setDraftProfile((p) => ({
-                                    ...p,
-                                    skills: mergeAllSkillsInCsv(p.skills, parts),
-                                  }));
+                        <div
+                          ref={skillDropdownRef}
+                          className="relative flex items-center gap-1.5"
+                        >
+                          <div className="relative">
+                            <input
+                              type="text"
+                              aria-label="Add custom skill"
+                              value={customSkillDraft}
+                              onFocus={() => setShowSkillDropdown(true)}
+                              onClick={() => setShowSkillDropdown(true)}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setShowSkillDropdown(true);
+                                if (raw.includes(",")) {
+                                  const parts = parseSkillsCsv(raw);
+                                  if (parts.length > 0) {
+                                    setDraftProfile((p) => ({
+                                      ...p,
+                                      skills: mergeAllSkillsInCsv(p.skills, parts),
+                                    }));
+                                  }
+                                  setCustomSkillDraft("");
+                                } else {
+                                  setCustomSkillDraft(raw);
                                 }
-                                setCustomSkillDraft("");
-                              } else {
-                                setCustomSkillDraft(raw);
-                              }
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === ",") {
-                                e.preventDefault();
-                                commitCustomSkill();
-                              }
-                            }}
-                            placeholder="Add custom skill (Enter)"
-                            className="w-48 rounded-lg border border-white/10 bg-[#09090b] px-3 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
-                          />
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === ",") {
+                                  e.preventDefault();
+                                  commitCustomSkill();
+                                } else if (e.key === "Escape") {
+                                  setShowSkillDropdown(false);
+                                }
+                              }}
+                              placeholder="Add custom skill"
+                              className="w-52 rounded-lg border border-white/10 bg-[#09090b] pl-3 pr-7 py-2.5 text-xs text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
+                            />
+                            <ChevronDown className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-500" />
+                          </div>
                           <button
                             type="button"
-                            onClick={commitCustomSkill}
+                            onClick={() => commitCustomSkill()}
                             className="inline-flex items-center gap-1 rounded-lg border border-[#a3e635]/40 bg-[#a3e635]/15 px-3 py-2.5 text-xs font-semibold text-[#a3e635] hover:bg-[#a3e635]/25 transition-colors cursor-pointer"
                           >
                             <Plus className="h-3.5 w-3.5" />
                             <span>Add</span>
                           </button>
+
+                          {showSkillDropdown && (
+                            <div className="absolute left-0 top-full z-40 mt-1.5 w-64 rounded-xl border border-white/10 bg-[#09090b] shadow-2xl overflow-hidden">
+                              <div className="border-b border-white/[0.06] bg-zinc-900/90 px-3 py-1.5 font-mono text-[10px] uppercase tracking-wider text-zinc-400">
+                                Popular Technologies &amp; Tools
+                              </div>
+                              <div className="max-h-56 overflow-y-auto py-1">
+                                {dropdownOptions.length === 0 ? (
+                                  <div className="px-3 py-2 text-xs text-zinc-400">
+                                    {customSkillDraft.trim()
+                                      ? `Press Enter or click + Add to add "${customSkillDraft.trim()}"`
+                                      : "All listed technologies already selected."}
+                                  </div>
+                                ) : (
+                                  dropdownOptions.map((opt) => (
+                                    <button
+                                      key={`dd-${opt}`}
+                                      type="button"
+                                      onMouseDown={(ev) => {
+                                        ev.preventDefault();
+                                        commitCustomSkill(opt);
+                                      }}
+                                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-lime-400/15 hover:text-lime-400 transition-colors cursor-pointer"
+                                    >
+                                      <span className="truncate">{opt}</span>
+                                      <Plus className="h-3 w-3 shrink-0 opacity-75" />
+                                    </button>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
 
                       {customSelectedSkills.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500 mr-1">
-                            Custom Tags:
+                            Added Skills:
                           </span>
                           {customSelectedSkills.map((tag) => (
                             <button
@@ -1633,28 +1695,25 @@ export function Dashboard({
                             {parseSkillsCsv(draftProfile.skills).length} selected
                           </span>
                         </div>
-                        <div className="flex flex-wrap gap-1.5 max-h-60 overflow-y-auto pr-1">
+                        <div className="flex flex-wrap gap-1.5">
                           <button
                             type="button"
                             onClick={() =>
                               setDraftProfile((p) => ({
                                 ...p,
-                                skills: allTechnologiesSelected
-                                  ? ""
-                                  : mergeAllSkillsInCsv(
-                                      p.skills,
-                                      ALL_TECHNOLOGIES_SKILLS
-                                    ),
+                                skills: allVisibleSelected
+                                  ? removeSkillsFromCsv(p.skills, suggestedSkills)
+                                  : mergeAllSkillsInCsv(p.skills, suggestedSkills),
                               }))
                             }
                             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-bold transition-colors cursor-pointer ${
-                              allTechnologiesSelected
+                              allVisibleSelected
                                 ? "border-[#a3e635] bg-[#a3e635] text-[#09090b]"
                                 : "border-[#a3e635]/50 bg-[#a3e635]/12 text-[#a3e635] hover:bg-[#a3e635]/20"
                             }`}
                           >
                             <Sparkles className="h-3 w-3" />
-                            <span>All Technologies (Select All)</span>
+                            <span>All Technologies</span>
                           </button>
                           {suggestedSkills.map((chip) => {
                             const selected = hasSkillInCsv(
