@@ -10,23 +10,24 @@ export const SCREEN_VISION_SYSTEM_PROMPT = `${HUMAN_STYLE_PROMPT}
 Screen task: You are reading a screenshot of the user's screen (such as a code editor, Notepad, terminal, or coding assessment). Ignore any CrackPilot UI overlay. Read all visible code or questions carefully. If code is shown, state the exact output first on its own line (like Output: Amit, John), then explain briefly how it works or how to fix a bug. If a multiple-choice or written question is shown, give the exact answer first, then a short explanation.`;
 
 export const GROQ_VISION_MODEL = "meta-llama/llama-4-maverick-17b-128e-instruct";
-export const GEMINI_VISION_MODEL = "gemini-2.5-flash";
+export const GEMINI_VISION_MODEL = "gemini-3.5-flash-lite";
 
 export const GEMINI_VISION_PRIORITY = [
-  "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-flash-latest",
   "gemini-2.0-flash",
   "gemini-2.0-flash-001",
-  "gemini-flash-latest",
-  "gemini-2.5-pro",
   "gemini-pro-latest",
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-pro",
 ] as const;
 
 export const GROQ_VISION_PRIORITY = [
   "meta-llama/llama-4-maverick-17b-128e-instruct",
   "meta-llama/llama-4-scout-17b-16e-instruct",
-  "llama-3.2-90b-vision-preview",
-  "llama-3.2-11b-vision-preview",
 ] as const;
 
 const VISION_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -86,10 +87,14 @@ export async function discoverGeminiVisionModels(apiKey: string): Promise<string
         for (const pref of GEMINI_VISION_PRIORITY) {
           if (eligibleSet.has(pref)) ordered.push(pref);
         }
+        // Prefer any newer active gemini-3.x / gemini-4.x flash/pro models next
+        for (const id of eligible) {
+          if (!ordered.includes(id) && /^gemini-[34]/i.test(id)) ordered.push(id);
+        }
         for (const id of eligible) {
           if (!ordered.includes(id)) ordered.push(id);
         }
-        const selected = ordered.slice(0, 6);
+        const selected = ordered.slice(0, 10);
         geminiVisionCache = { keyFp: fp, models: selected, fetchedAt: Date.now() };
         return selected;
       }
@@ -146,6 +151,9 @@ export async function discoverGroqVisionModels(apiKey: string): Promise<string[]
         groqVisionCache = { keyFp: fp, models: selected, fetchedAt: Date.now() };
         return selected;
       }
+      // Groq responded cleanly with 0 active vision models enabled on this API key
+      groqVisionCache = { keyFp: fp, models: [], fetchedAt: Date.now() };
+      return [];
     }
   } catch {
     // Fall back to static Groq vision priority list
@@ -233,6 +241,7 @@ async function streamGeminiVision(params: {
   const ai = new GoogleGenAI({
     apiKey: params.apiKey,
     httpOptions: {
+      apiVersion: "v1beta",
       headers: {
         "User-Agent": "aistudio-build",
       },

@@ -337,6 +337,7 @@ export function SoftwareOverlay({
   const dgReconnectTimerRef = useRef<number | null>(null);
   const dgPendingPcmQueueRef = useRef<ArrayBuffer[]>([]);
   const dgAudioFramesSentRef = useRef<number>(0);
+  const audioCapturedFramesRef = useRef<number>(0);
   const audioZeroFrameWatchdogRef = useRef<number | null>(null);
   const lastAudioLevelUiAtRef = useRef<number>(0);
   const prefetchedDgConfigRef = useRef<{
@@ -1958,6 +1959,7 @@ export function SoftwareOverlay({
     setAudioLevelPct(0);
     setAudioSilenceWarning(null);
     dgAudioFramesSentRef.current = 0;
+    audioCapturedFramesRef.current = 0;
     if (audioZeroFrameWatchdogRef.current !== null) {
       window.clearTimeout(audioZeroFrameWatchdogRef.current);
       audioZeroFrameWatchdogRef.current = null;
@@ -3122,6 +3124,12 @@ export function SoftwareOverlay({
           if (monoInput.length === 0) return;
 
           const liveLevel = computeRmsAndDb(monoInput);
+          if (liveLevel.rms > 0.00001) {
+            audioCapturedFramesRef.current += 1;
+            if (audioCapturedFramesRef.current === 1) {
+              setAudioSilenceWarning(null);
+            }
+          }
           const nextSignalState: AudioInputDiagnostics["signalState"] =
             liveLevel.db > -2
               ? "Clipping"
@@ -4049,18 +4057,24 @@ export function SoftwareOverlay({
 
     if (isEngineRunningRef.current && !isListeningRef.current) {
       dgAudioFramesSentRef.current = 0;
+      audioCapturedFramesRef.current = 0;
       setAudioSilenceWarning(null);
       if (audioZeroFrameWatchdogRef.current !== null) {
         window.clearTimeout(audioZeroFrameWatchdogRef.current);
       }
       audioZeroFrameWatchdogRef.current = window.setTimeout(() => {
+        const wsNeedsFrames =
+          dgWsActiveRef.current && dgAudioFramesSentRef.current === 0;
+        const noAudioAtAll =
+          dgAudioFramesSentRef.current === 0 &&
+          audioCapturedFramesRef.current === 0;
         if (
           isEngineRunningRef.current &&
-          dgAudioFramesSentRef.current === 0 &&
+          (wsNeedsFrames || noAudioAtAll) &&
           !recognitionWorkingRef.current
         ) {
           setAudioSilenceWarning(
-            "No audio frames reached Deepgram in 3s — speak loudly, check Mic permission, or switch Audio mode."
+            "No audio frames reached Deepgram in 3s — speak clearly, check Mic permission, or switch Audio mode."
           );
         }
       }, 3000);

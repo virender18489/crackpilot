@@ -443,6 +443,7 @@ function getGeminiClient(): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: "v1beta",
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -451,10 +452,13 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 const GEMINI_FALLBACK_MODELS = [
+  "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
+  "gemini-3.5-flash",
+  "gemini-flash-latest",
+  "gemini-2.0-flash",
   "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
-  "gemini-flash-latest",
   "gemini-2.5-pro",
 ] as const;
 
@@ -493,13 +497,6 @@ function adaptConfigForModel<
   };
   if (model.startsWith("gemini-2.5-flash")) {
     return { ...withDefaults, thinkingConfig: { thinkingBudget: 0 } } as T;
-  }
-  if (model.startsWith("gemini-4-") || model.startsWith("gemini-3")) {
-    const { temperature: _t, topP: _p, topK: _k, ...rest } = withDefaults;
-    return {
-      ...rest,
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-    } as T;
   }
   const { thinkingConfig: _tc, ...withoutThinking } = withDefaults;
   return withoutThinking as T;
