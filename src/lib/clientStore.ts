@@ -794,6 +794,69 @@ export async function loginAccount(params: {
   return res.data.user;
 }
 
+export async function requestPasswordReset(email: string): Promise<{ message: string }> {
+  const cleanEmail = email.trim();
+  const res = await tryApiJson<{ ok?: boolean; message?: string; error?: string }>(
+    "/api/auth/forgot-password",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: 15_000,
+      body: JSON.stringify({ email: cleanEmail }),
+    }
+  );
+  if (!res.reachable) {
+    throw new Error(
+      res.reason === "timeout"
+        ? "Reset request timed out. Please try again."
+        : "Authentication server is unreachable. Please check your connection and try again."
+    );
+  }
+  if (!res.ok) {
+    throw new Error(res.data.error || "Could not send password reset link.");
+  }
+  return {
+    message:
+      res.data.message ||
+      "If an account exists for that email address, check your inbox for password reset instructions.",
+  };
+}
+
+export async function confirmPasswordReset(params: {
+  email: string;
+  token: string;
+  newPassword: string;
+  confirmPassword: string;
+}): Promise<{ message: string }> {
+  const res = await tryApiJson<{ ok?: boolean; message?: string; error?: string }>(
+    "/api/auth/reset-password",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      timeoutMs: 15_000,
+      body: JSON.stringify({
+        email: params.email.trim(),
+        token: params.token.trim(),
+        newPassword: params.newPassword,
+        confirmPassword: params.confirmPassword,
+      }),
+    }
+  );
+  if (!res.reachable) {
+    throw new Error(
+      res.reason === "timeout"
+        ? "Password reset request timed out. Please try again."
+        : "Authentication server is unreachable. Please check your connection and try again."
+    );
+  }
+  if (!res.ok) {
+    throw new Error(res.data.error || "Could not reset password.");
+  }
+  return {
+    message: res.data.message || "Password has been reset successfully.",
+  };
+}
+
 export async function logoutAccount(): Promise<void> {
   const agentToken = getAgentBearerToken();
   await tryApiJson("/api/auth/logout", {

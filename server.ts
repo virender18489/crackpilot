@@ -68,6 +68,10 @@ import {
   updateWorkspaceUserPassword,
   verifyWorkspaceSessionToken,
 } from "./server/userAuthStore.ts";
+import {
+  handleForgotPasswordRequest,
+  handleResetPasswordRequest,
+} from "./server/passwordResetService.ts";
 import { shouldBackendIgnoreTranscript } from "./src/lib/questionFilter.ts";
 import type {
   ActiveProblemContext,
@@ -2208,6 +2212,42 @@ async function startServer() {
     }
     res.json({ ok: true, message: result.message });
   };
+
+  app.post("/api/auth/forgot-password", async (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `auth-forgot:${ip}`, limit: 15, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: "Too many reset requests. Please try again later." });
+      return;
+    }
+    const body = (req.body || {}) as { email?: string };
+    const result = await handleForgotPasswordRequest({ email: body.email });
+    res.status(result.status).json(result.payload);
+  });
+
+  app.post("/api/auth/reset-password", async (req, res) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `auth-reset:${ip}`, limit: 20, windowMs: 5 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ ok: false, error: "Too many attempts. Please try again later." });
+      return;
+    }
+    const body = (req.body || {}) as {
+      email?: string;
+      token?: string;
+      newPassword?: string;
+      confirmPassword?: string;
+    };
+    const result = await handleResetPasswordRequest({
+      email: body.email,
+      token: body.token,
+      newPassword: body.newPassword,
+      confirmPassword: body.confirmPassword,
+    });
+    res.status(result.status).json(result.payload);
+  });
 
   app.post("/api/auth/update-password", handleWorkspaceUpdatePassword);
   app.post("/api/user/password", handleWorkspaceUpdatePassword);

@@ -1,6 +1,7 @@
 export type RootView =
   | "landing"
   | "login"
+  | "reset_password"
   | "dashboard"
   | "software"
   | "admin"

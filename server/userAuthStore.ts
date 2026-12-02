@@ -6,6 +6,8 @@ export interface StoredWorkspaceCredential {
   email: string;
   name: string;
   passwordHash: string;
+  resetTokenHash?: string;
+  resetTokenExpiresAt?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -397,5 +399,109 @@ export function updateWorkspaceUserPassword(params: {
   return {
     ok: true,
     message: "Password updated successfully!",
+  };
+}
+
+export const PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+export function createLocalPasswordResetToken(email: string):
+  | { found: true; rawToken: string; expiresAt: number; name: string }
+  | { found: false } {
+  const key = normalizeEmail(email || "");
+  if (!key) return { found: false };
+  const db = loadDb();
+  const existing = db.users[key];
+  if (!existing) return { found: false };
+
+  const rawToken = crypto.randomBytes(32).toString("hex");
+  const tokenHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+  const expiresAt = Date.now() + PASSWORD_RESET_TTL_MS;
+
+  existing.resetTokenHash = tokenHash;
+  existing.resetTokenExpiresAt = expiresAt;
+  existing.updatedAt = new Date().toISOString();
+  saveDb(db);
+  recordUserAuthActivity(key, "Password Reset Requested");
+
+  return {
+    found: true,
+    rawToken,
+    expiresAt,
+    name: existing.name,
+  };
+}
+
+export function resetLocalWorkspacePassword(params: {
+  email: string;
+  token: string;
+  newPassword: string;
+}):
+  | { ok: true; message: string }
+  | { ok: false; status: number; error: string } {
+  const key = normalizeEmail(params.email || "");
+  const rawToken = typeof params.token === "string" ? params.token.trim() : "";
+  const newPassword = typeof params.newPassword === "string" ? params.newPassword : "";
+
+  if (!key || !key.includes("@") || !rawToken) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Reset token and valid email address are required.",
+    };
+  }
+  if (newPassword.length < 6) {
+    return {
+      ok: false,
+      status: 400,
+      error: "New password must be at least 6 characters.",
+    };
+  }
+
+  const db = loadDb();
+  const existing = db.users[key];
+  if (!existing || !existing.resetTokenHash || typeof existing.resetTokenExpiresAt !== "number") {
+    return {
+      ok: false,
+      status: 400,
+      error: "Invalid or expired password reset link.",
+    };
+  }
+
+  if (existing.resetTokenExpiresAt <= Date.now()) {
+    return {
+      ok: false,
+      status: 400,
+      error: "This password reset link has expired. Please request a new one.",
+    };
+  }
+
+  const candidateHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+  if (!timingSafeEqualHex(candidateHash, existing.resetTokenHash)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Invalid or expired password reset link.",
+    };
+  }
+
+  existing.passwordHash = hashPassword(newPassword);
+  delete existing.resetTokenHash;
+  delete existing.resetTokenExpiresAt;
+  existing.updatedAt = new Date().toISOString();
+  saveDb(db);
+  recordUserAuthActivity(key, "Password Reset Completed");
+
+  return {
+    ok: true,
+    message: "Password has been reset successfully. You can now sign in.",
   };
 }

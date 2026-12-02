@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowLeft, CheckCircle2, Sparkles } from "lucide-react";
-import { loginAccount } from "../lib/clientStore";
+import { loginAccount, requestPasswordReset } from "../lib/clientStore";
 import type { UserAccount } from "../types";
 
 interface LoginViewProps {
@@ -44,10 +44,17 @@ export function LoginView({
 
     if (mode === "forgot") {
       setSubmitting(true);
-      window.setTimeout(() => {
-        setSubmitting(false);
+      try {
+        await requestPasswordReset(email.trim());
         setResetSent(true);
-      }, 350);
+      } catch (err) {
+        console.error("[Crackpilot LoginView] Password reset request failed:", err);
+        setError(
+          err instanceof Error ? err.message : "Could not send password reset link."
+        );
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 

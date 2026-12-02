@@ -55,6 +55,10 @@ import {
   verifyWorkspaceSessionToken,
 } from "../server/userAuthStore.ts";
 import {
+  handleForgotPasswordRequest,
+  handleResetPasswordRequest,
+} from "../server/passwordResetService.ts";
+import {
   authenticateOrRegisterFirestoreWorkspaceUser,
   checkAndIncrementFirestoreUsage,
   deleteFirestoreInterviewSession,
@@ -138,7 +142,13 @@ export default async function handler(
   const method = (req.method || "GET").toUpperCase();
   const ip = getClientIpFromReq(req);
 
-  if (method === "POST" && (route === "auth/login" || route === "session/start")) {
+  if (
+    method === "POST" &&
+    (route === "auth/login" ||
+      route === "auth/forgot-password" ||
+      route === "auth/reset-password" ||
+      route === "session/start")
+  ) {
     const rl = checkRateLimit({ key: `ws-${route}:${ip}`, limit: 30, windowMs: 5 * 60_000 });
     if (!rl.allowed) {
       appLog("warn", "security", "Workspace auth rate limit exceeded", { ip, route });
@@ -351,6 +361,34 @@ export default async function handler(
         token: null,
       })
     );
+    return;
+  }
+
+  // 2b-i. /api/auth/forgot-password (POST)
+  if (route === "auth/forgot-password" && method === "POST") {
+    const body = await readJsonBody<{ email?: string }>(req);
+    const result = await handleForgotPasswordRequest({ email: body.email });
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.payload));
+    return;
+  }
+
+  // 2b-i2. /api/auth/reset-password (POST)
+  if (route === "auth/reset-password" && method === "POST") {
+    const body = await readJsonBody<{
+      email?: string;
+      token?: string;
+      newPassword?: string;
+      confirmPassword?: string;
+    }>(req);
+    const result = await handleResetPasswordRequest({
+      email: body.email,
+      token: body.token,
+      newPassword: body.newPassword,
+      confirmPassword: body.confirmPassword,
+    });
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.payload));
     return;
   }
 

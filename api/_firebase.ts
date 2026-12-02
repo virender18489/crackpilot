@@ -1615,6 +1615,212 @@ export async function updateFirestoreWorkspacePassword(params: {
   }
 }
 
+const FIRESTORE_PASSWORD_RESET_TTL_MS = 30 * 60 * 1000;
+
+function hashResetTokenHex(rawToken: string): string {
+  return crypto.createHash("sha256").update(rawToken).digest("hex");
+}
+
+function timingSafeHexMatch(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+  } catch {
+    return false;
+  }
+}
+
+export async function createFirestorePasswordResetToken(email: string): Promise<
+  | { handled: true; found: true; rawToken: string; expiresAt: number; name?: string }
+  | { handled: true; found: false }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore) return { handled: false };
+
+  const key = (email || "").trim().toLowerCase();
+  if (!key || !key.includes("@")) {
+    return { handled: true, found: false };
+  }
+
+  try {
+    const workspaceRef = firestore.collection(WORKSPACE_USERS_COLLECTION).doc(key);
+    const workspaceSnap = await workspaceRef.get();
+
+    let targetRef = workspaceRef;
+    let userName: string | undefined;
+
+    if (workspaceSnap.exists) {
+      const data = workspaceSnap.data() as { name?: string };
+      userName = data.name;
+    } else {
+      // Fallback check in `users` collection in case user doc exists there
+      const legacySnap = await firestore
+        .collection(USERS_COLLECTION)
+        .where("email", "==", key)
+        .limit(1)
+        .get();
+      if (legacySnap.empty) {
+        return { handled: true, found: false };
+      }
+      targetRef = legacySnap.docs[0].ref;
+      const legacyData = legacySnap.docs[0].data() as { userName?: string; name?: string };
+      userName = legacyData.userName || legacyData.name;
+    }
+
+    const rawToken = crypto.randomBytes(32).toString("hex");
+    const resetTokenHash = hashResetTokenHex(rawToken);
+    const resetTokenExpiresAt = Date.now() + FIRESTORE_PASSWORD_RESET_TTL_MS;
+
+    await targetRef.set(
+      {
+        resetTokenHash,
+        resetTokenExpiresAt,
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    return {
+      handled: true,
+      found: true,
+      rawToken,
+      expiresAt: resetTokenExpiresAt,
+      name: userName,
+    };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] Password reset token creation failed:", err);
+    return { handled: false };
+  }
+}
+
+export async function verifyAndResetFirestorePassword(params: {
+  email: string;
+  token: string;
+  newPassword: string;
+}): Promise<
+  | { handled: true; ok: true; message: string }
+  | { handled: true; ok: false; status: number; error: string }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore) return { handled: false };
+
+  const key = (params.email || "").trim().toLowerCase();
+  const rawToken = typeof params.token === "string" ? params.token.trim() : "";
+  const newPassword = typeof params.newPassword === "string" ? params.newPassword : "";
+
+  if (!key || !key.includes("@") || !rawToken) {
+    return {
+      handled: true,
+      ok: false,
+      status: 400,
+      error: "Reset token and valid email address are required.",
+    };
+  }
+  if (newPassword.length < 6) {
+    return {
+      handled: true,
+      ok: false,
+      status: 400,
+      error: "New password must be at least 6 characters.",
+    };
+  }
+
+  try {
+    type ResetDocShape = {
+      id?: string;
+      name?: string;
+      userName?: string;
+      resetTokenHash?: string;
+      resetTokenExpiresAt?: number;
+    };
+    const workspaceRef = firestore.collection(WORKSPACE_USERS_COLLECTION).doc(key);
+    const workspaceSnap = await workspaceRef.get();
+    let targetRef = workspaceRef;
+    let data: ResetDocShape | null = null;
+    let isLegacyUsersDoc = false;
+
+    if (workspaceSnap.exists) {
+      data = (workspaceSnap.data() as ResetDocShape | undefined) || null;
+    } else {
+      const legacySnap = await firestore
+        .collection(USERS_COLLECTION)
+        .where("email", "==", key)
+        .limit(1)
+        .get();
+      if (!legacySnap.empty) {
+        targetRef = legacySnap.docs[0].ref;
+        data = (legacySnap.docs[0].data() as ResetDocShape | undefined) || null;
+        isLegacyUsersDoc = true;
+      }
+    }
+
+    if (!data || !data.resetTokenHash || typeof data.resetTokenExpiresAt !== "number") {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "Invalid or expired password reset link.",
+      };
+    }
+
+    if (data.resetTokenExpiresAt <= Date.now()) {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "This password reset link has expired. Please request a new one.",
+      };
+    }
+
+    const candidateHash = hashResetTokenHex(rawToken);
+    if (!timingSafeHexMatch(candidateHash, data.resetTokenHash)) {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "Invalid or expired password reset link.",
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextPasswordHash = hashWorkspacePass(newPassword);
+
+    await targetRef.update({
+      passwordHash: nextPasswordHash,
+      resetTokenHash: FieldValue.delete(),
+      resetTokenExpiresAt: FieldValue.delete(),
+      updatedAt: nowIso,
+    });
+
+    // Ensure workspace_users doc exists & has the updated passwordHash if token was stored on legacy `users` doc
+    if (isLegacyUsersDoc) {
+      const cleanName = (data.userName || data.name || key.split("@")[0] || "Candidate").trim();
+      await workspaceRef.set(
+        {
+          id: data.id || `usr-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 8)}`,
+          email: key,
+          name: cleanName.charAt(0).toUpperCase() + cleanName.slice(1),
+          passwordHash: nextPasswordHash,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        { merge: true }
+      );
+    }
+
+    return {
+      handled: true,
+      ok: true,
+      message: "Password has been reset successfully. You can now sign in.",
+    };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] Password reset verification failed:", err);
+    return { handled: false };
+  }
+}
+
 export async function saveFirestoreInterviewSession(
   session: InterviewSessionRecord
 ): Promise<InterviewSessionRecord | null> {

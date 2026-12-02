@@ -5,6 +5,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { LandingPage } from "./components/LandingPage";
 import { LoginView } from "./components/LoginView";
 import { NotFoundPage } from "./components/NotFoundPage";
+import { ResetPasswordView } from "./components/ResetPasswordView";
 import {
   ReferralPortal,
   type PortalSubView,
@@ -135,6 +136,7 @@ function getViewFromLocation(): RootView {
     )
       return "dashboard";
     if (pathname === "/login" || mode === "login") return "login";
+    if (pathname === "/reset-password" || mode === "reset-password") return "reset_password";
     if (isDesktopApp()) return "software";
     if (pathname === "" || pathname === "/" || pathname === "/index.html") {
       return "landing";
@@ -538,6 +540,15 @@ export default function App() {
           }}
         />
       </ErrorBoundary>
+    );
+  }
+
+  if (view === "reset_password") {
+    return (
+      <ResetPasswordView
+        onBackHome={() => navigateClean("landing", "/")}
+        onGoLogin={() => navigateClean("login", "/login")}
+      />
     );
   }
 
