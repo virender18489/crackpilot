@@ -77,8 +77,10 @@ import {
 } from "../lib/clientStore";
 import {
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
+  FAST_COMPLETE_QUESTION_TRIGGER_MS,
   MAX_UTTERANCE_DISPATCH_MS,
   MicrophoneNoiseGate,
+  QUESTION_MARK_DISPATCH_MS,
   SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
   computeRmsAndDb,
@@ -89,6 +91,7 @@ import {
   INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
   evaluateQuestionGate,
   hasTrailingIncompleteWord,
+  isBackgroundNoiseFiller,
 } from "../lib/questionFilter";
 import { encodePcm16WavBlob } from "../lib/wavEncoder";
 import type {
@@ -2125,11 +2128,27 @@ export function SoftwareOverlay({
   const syncLivePreviewCard = useCallback((text: string) => {
     const normalized = text.replace(/\s+/g, " ").trim();
     if (!normalized) return;
+
+    const phonetic = sanitizePhoneticQuestion(normalized, profileRef.current);
     const cleaned =
-      extractCleanInterviewQuestion(normalized, profileRef.current, {
+      extractCleanInterviewQuestion(phonetic || normalized, profileRef.current, {
         finalizePunctuation: false,
-      }) || normalized;
+      }) ||
+      phonetic ||
+      normalized;
+
     if (!liveQaCardIdRef.current) {
+      // Minimum Question Gate: NEVER create a Q card for 1-word fillers ("Sorry.", "Okay.", "Yes.")
+      if (isBackgroundNoiseFiller(normalized) || isBackgroundNoiseFiller(cleaned)) {
+        return;
+      }
+      const meaningfulWords = cleaned
+        .split(/\s+/)
+        .map((w) => w.replace(/[^a-zA-Z0-9.#+]/g, ""))
+        .filter((w) => w.length > 0);
+      if (meaningfulWords.length < 2) {
+        return;
+      }
       const id = `qa-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       liveQaCardIdRef.current = id;
       setQaList((prev) => [
@@ -2702,19 +2721,44 @@ export function SoftwareOverlay({
               setHasBufferedSpeech(transcriptAccRef.current.hasContent());
 
               const display = transcriptAccRef.current.getDisplayText();
+              if (display) {
+                syncLivePreviewCard(display);
+              }
+
+              if (
+                transcriptAccRef.current.hasContent() &&
+                maxUtteranceTimerRef.current === null
+              ) {
+                maxUtteranceTimerRef.current = window.setTimeout(() => {
+                  maxUtteranceTimerRef.current = null;
+                  if (transcriptAccRef.current.hasContent()) {
+                    pendingFinalizeRef.current = {
+                      fastMode: false,
+                      forceFinalize: true,
+                    };
+                    commitPendingAnswerIfReady();
+                  }
+                }, MAX_UTTERANCE_DISPATCH_MS);
+              }
 
               if (pauseTriggerTimerRef.current !== null) {
                 window.clearTimeout(pauseTriggerTimerRef.current);
               }
               if (transcriptAccRef.current.hasContent()) {
-                const waitMs = hasTrailingIncompleteWord(display)
+                const wordCount = display.split(/\s+/).filter(Boolean).length;
+                const isIncomplete = hasTrailingIncompleteWord(display);
+                const waitMs = isIncomplete
                   ? SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS +
                     INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
-                  : SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
+                  : cleanedFinal && wordCount >= 2
+                    ? display.trim().endsWith("?")
+                      ? QUESTION_MARK_DISPATCH_MS
+                      : FAST_COMPLETE_QUESTION_TRIGGER_MS
+                    : SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
                 pauseTriggerTimerRef.current = window.setTimeout(() => {
                   pendingFinalizeRef.current = {
                     fastMode: false,
-                    forceFinalize: hasTrailingIncompleteWord(display),
+                    forceFinalize: isIncomplete,
                   };
                   commitPendingAnswerIfReady();
                 }, waitMs);
@@ -3215,44 +3259,8 @@ export function SoftwareOverlay({
             return;
           }
           if (ws && ws.readyState === WebSocket.OPEN) {
-            if (enableMicNoiseGate) {
-              // Real-time RMS / Decibel Noise Gate via Web Audio AnalyserNode:
-              // blocks soft distant room voices from reaching Deepgram as active speech.
-              let analyserRms = 0;
-              try {
-                analyser.getFloatTimeDomainData(analyserTimeDomainBuf);
-                analyserRms = computeRmsAndDb(analyserTimeDomainBuf).rms;
-              } catch {
-                analyserRms = 0;
-              }
-              const frameRms = computeRmsAndDb(monoInput).rms;
-              const gateDecision = noiseGateRef.current.processFrame(
-                monoInput,
-                Date.now(),
-                Math.max(analyserRms, frameRms)
-              );
-
-              if (!gateDecision.shouldStreamToStt) {
-                return;
-              }
-
-              if (gateDecision.sendDigitalSilence) {
-                const silenceLen = Math.max(
-                  1,
-                  Math.floor(monoInput.length / (ctx.sampleRate / 16000))
-                );
-                sendPcm16ToDeepgram(ws, new Int16Array(silenceLen));
-                return;
-              }
-
-              for (const preFrame of gateDecision.preRollFrames) {
-                sendPcm16ToDeepgram(
-                  ws,
-                  downsampleFloat32ToInt16(preFrame, ctx.sampleRate, 16000)
-                );
-              }
-            }
-
+            // Stream continuous 16kHz Linear16 PCM straight to Deepgram's neural VAD
+            // without aggressive RMS noise-gate syllable chopping ("Py-" / "No-").
             const pcm16 = downsampleFloat32ToInt16(
               monoInput,
               ctx.sampleRate,
@@ -4505,10 +4513,10 @@ export function SoftwareOverlay({
           </>
         )}
 
-        {/* Fixed-Height Top Header (shrink-0 h-11, never wraps) */}
-        <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 overflow-hidden whitespace-nowrap border-b border-slate-700/60 bg-[#0d1220]/95 px-3">
-          {/* Left Brand + Drag Zone */}
-          <div className="app-drag flex flex-1 h-full items-center gap-1.5 min-w-0 pl-1 overflow-hidden">
+        {/* Fixed-Height Top Header (shrink-0 h-11, never wraps or clips version badge) */}
+        <header className="relative z-30 flex h-11 shrink-0 items-center justify-between gap-2 whitespace-nowrap border-b border-slate-700/60 bg-[#0d1220]/95 px-3">
+          {/* Left Brand + Version Pill + Drag Zone */}
+          <div className="app-drag flex h-full items-center gap-1.5 pl-1 shrink-0">
             <span className="flex h-5 w-5 items-center justify-center rounded bg-[#c6f527] text-[11px] font-extrabold text-[#050709] shrink-0">
               C
             </span>
@@ -4838,7 +4846,7 @@ export function SoftwareOverlay({
                     <h2 className="text-base font-semibold text-white">
                       Authenticate Crackpilot
                     </h2>
-                    <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-[#b4f416]">
+                    <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-[#b4f416] whitespace-nowrap shrink-0">
                       <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
                       <span className="text-slate-500">•</span>
                       <span className="text-emerald-300">live</span>

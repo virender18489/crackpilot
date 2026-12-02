@@ -579,21 +579,50 @@ function getFileExtension(mimeType: string): string {
   return "webm";
 }
 
+const PRIORITY_KEYWORD_BOOSTS: ReadonlyArray<readonly [string, number]> = [
+  ["Python", 4],
+  ["Node.js", 4],
+  ["Next.js", 4],
+  ["React.js", 4],
+  ["Cybersecurity", 4],
+  ["JavaScript", 4],
+  ["TypeScript", 4],
+  ["API", 4],
+  ["SQL", 3],
+  ["Docker", 3],
+  ["AWS", 3],
+];
+
+function appendDeepgramNova2Keywords(
+  params: URLSearchParams,
+  profile?: SttProfileContext
+): void {
+  const seen = new Set<string>();
+  for (const [term, boost] of PRIORITY_KEYWORD_BOOSTS) {
+    seen.add(term.toLowerCase());
+    params.append("keywords", `${term}:${boost}`);
+  }
+  const profileTerms = extractDynamicTechKeyterms(profile, 60);
+  for (const term of profileTerms) {
+    const key = term.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    params.append("keywords", `${term}:3`);
+  }
+}
+
 export function buildDeepgramListenUrl(
   langCode: "en-IN" | "en" = "en-IN",
   includeKeyterms = true,
   profile?: SttProfileContext
 ): string {
   const params = new URLSearchParams();
-  params.set("model", "nova-3");
+  params.set("model", "nova-2");
   params.set("language", langCode);
   params.set("smart_format", "true");
   params.set("punctuate", "true");
   if (includeKeyterms) {
-    const terms = extractDynamicTechKeyterms(profile, 75);
-    for (const term of terms) {
-      params.append("keyterm", term);
-    }
+    appendDeepgramNova2Keywords(params, profile);
   }
   return `https://api.deepgram.com/v1/listen?${params.toString()}`;
 }
@@ -604,7 +633,7 @@ export function buildDeepgramLiveWsUrl(
   profile?: SttProfileContext
 ): string {
   const params = new URLSearchParams();
-  params.set("model", "nova-3");
+  params.set("model", "nova-2");
   params.set("language", langCode);
   params.set("encoding", "linear16");
   params.set("sample_rate", "16000");
@@ -616,10 +645,7 @@ export function buildDeepgramLiveWsUrl(
   params.set("endpointing", String(DEEPGRAM_ENDPOINTING_MS));
   params.set("utterance_end_ms", String(DEEPGRAM_UTTERANCE_END_MS));
   if (includeKeyterms) {
-    const terms = extractDynamicTechKeyterms(profile, 75);
-    for (const term of terms) {
-      params.append("keyterm", term);
-    }
+    appendDeepgramNova2Keywords(params, profile);
   }
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 }

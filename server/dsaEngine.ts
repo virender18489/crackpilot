@@ -312,7 +312,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       : "Detailed Explanation (In-Depth Human Answer)";
 
   const contextNotes: string[] = [
-    "STRICT AUDIO AUTOCORRECT & DIRECT ANSWER RULE (MANDATORY): NEVER mention, complain about, or refer to voice transcription errors, garbled audio, jumbled words, microphone quality, or background noise (NEVER say 'voice transcription is getting jumbled', 'garbled by the microphone', 'audio is unclear', or ask to repeat). Silently autocorrect phonetic STT splits and slips using context (e.g., 'S p a' -> Single Page Application / SPA, 'SPI' -> API, 'left Wear and cost' -> let, var, and const, 'virtual dumb' -> Virtual DOM), ignore stray noise fragments, and answer directly in 2 to 3 natural, conversational first-person sentences.",
+    "STRICT AUDIO AUTOCORRECT & DIRECT ANSWER RULE (MANDATORY): NEVER mention, complain about, or refer to voice transcription errors, garbled audio, jumbled words, microphone quality, or background noise (NEVER say 'transcription glitch', 'audio interference', 'garbled', or ask to repeat). Silently autocorrect phonetic STT slips ('what is 5' -> Python, 'not here' -> Node.js, 'next diaz' -> Next.js, 'cyber secure' -> Cybersecurity, 's p a' -> SPA, 's p i' -> API).",
     langRule,
   ];
 
@@ -324,19 +324,19 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     contextNotes.push(CODE_CREATION_TWO_PART_RULES);
   } else if (threeWayComparison) {
     contextNotes.push(
-      "Format note: Explain all three briefly in 2 to 3 short first-person spoken sentences (~45-55 words total), using 'I' and contractions naturally with zero third-person textbook definitions."
+      "Format note: Compare all three naturally in 80 to 100 words total, split into TWO short spoken first-person paragraphs (~40-45 words each) separated by a blank line. Use 'I' and everyday contractions, zero third-person definitions, and zero banned corporate buzzwords."
     );
   } else if (comparisonMode) {
     contextNotes.push(
-      "Format note: Compare them directly in 2 to 3 short first-person spoken sentences (~40-55 words total, e.g., 'In my workflow, I treat QA testing as...'), never starting with a third-person dictionary definition."
+      "Format note: Compare them directly in 80 to 100 words total, split into TWO short spoken first-person paragraphs (~40-45 words each) separated by a blank line (e.g., 'Honestly, in my work...'). Never start with a third-person dictionary definition or use banned buzzwords."
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     contextNotes.push(
-      "Length & voice note: Keep the reply to 2 to 3 short first-person conversational sentences MAX (~40-55 words total) using 'I', 'my', or 'I've'. NEVER begin with a third-person Wikipedia definition."
+      "Length & voice note: Write 80 to 100 words total split into TWO short first-person spoken paragraphs (~40-45 words / 2 sentences each) separated by a blank line. Paragraph 1 = direct everyday answer; Paragraph 2 = practical project example. NEVER stop at 30 words and NEVER use AI buzzwords."
     );
   } else {
     contextNotes.push(
-      "Length & voice note: Speak strictly in first person ('I', 'In my experience') in 2 to 3 crisp conversational sentences (~40-55 words total) with a quick practical detail. NEVER begin with a third-person definition."
+      "Length & voice note: Write 80 to 100 words total split into TWO short first-person spoken paragraphs (~40-45 words / 2 sentences each) separated by a blank line. Paragraph 1 = direct everyday answer; Paragraph 2 = real-world project context. Zero textbook openers or banned buzzwords."
     );
   }
 
