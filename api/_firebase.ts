@@ -1,6 +1,5 @@
 import crypto from "crypto";
 import { cert, getApp, getApps, initializeApp, type App } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
 import {
   FieldValue,
   getFirestore,
@@ -1448,6 +1447,84 @@ async function getFirebaseAdminAccessToken(app: App): Promise<string | null> {
   }
 }
 
+interface IdentityToolkitUserRecord {
+  localId?: string;
+  email?: string;
+  displayName?: string;
+  validSince?: string;
+}
+
+async function lookupFirebaseAuthUserByEmail(
+  app: App,
+  email: string
+): Promise<IdentityToolkitUserRecord | null> {
+  const projectId = (
+    readCleanEnv("FIREBASE_PROJECT_ID") ||
+    (app.options.projectId || "")
+  ).trim();
+  const accessToken = await getFirebaseAdminAccessToken(app);
+  if (!projectId || !accessToken) return null;
+
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ email: [email] }),
+      }
+    );
+    if (!res.ok) return null;
+    const json = (await res.json()) as { users?: IdentityToolkitUserRecord[] };
+    return json.users?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function createFirebaseAuthUserRecord(
+  app: App,
+  params: { email: string; displayName?: string }
+): Promise<{ ok: true; localId?: string } | { ok: false; error: string }> {
+  const projectId = (
+    readCleanEnv("FIREBASE_PROJECT_ID") ||
+    (app.options.projectId || "")
+  ).trim();
+  const accessToken = await getFirebaseAdminAccessToken(app);
+  if (!projectId || !accessToken) {
+    return { ok: false, error: "Firebase project credentials unavailable." };
+  }
+
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email: params.email,
+          displayName: params.displayName?.trim() || params.email.split("@")[0],
+          emailVerified: false,
+        }),
+      }
+    );
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      return { ok: false, error: errText || `HTTP ${res.status}` };
+    }
+    const json = (await res.json()) as { localId?: string };
+    return { ok: true, localId: json.localId };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 async function resolveFirebaseWebApiKey(app: App): Promise<string | null> {
   const explicit = readExplicitFirebaseWebApiKey();
   if (explicit) return explicit;
@@ -1634,14 +1711,12 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
         firebaseApp
       ) {
         try {
-          const authUser = await getAuth(firebaseApp).getUserByEmail(key);
-          const validAfterMs = authUser.tokensValidAfterTime
-            ? Date.parse(authUser.tokensValidAfterTime)
+          const authUser = await lookupFirebaseAuthUserByEmail(firebaseApp, key);
+          const validSinceSec = Number(authUser?.validSince || 0);
+          const validAfterMs = Number.isFinite(validSinceSec) && validSinceSec > 0
+            ? validSinceSec * 1000
             : 0;
-          if (
-            Number.isFinite(validAfterMs) &&
-            validAfterMs > data.firebasePasswordResetPendingAt
-          ) {
+          if (validAfterMs > data.firebasePasswordResetPendingAt) {
             passwordVerified = false;
           }
         } catch {
@@ -1698,8 +1773,8 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
           let fbName = key.split("@")[0] || "Candidate";
           if (firebaseApp) {
             try {
-              const authUser = await getAuth(firebaseApp).getUserByEmail(key);
-              if (authUser.displayName?.trim()) {
+              const authUser = await lookupFirebaseAuthUserByEmail(firebaseApp, key);
+              if (authUser?.displayName?.trim()) {
                 fbName = authUser.displayName.trim();
               }
             } catch {
@@ -2092,17 +2167,8 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
       }
     }
 
-    const auth = getAuth(firebaseApp);
-    let authUserExists = false;
-    try {
-      await auth.getUserByEmail(key);
-      authUserExists = true;
-    } catch (authErr: unknown) {
-      const code = (authErr as { code?: string })?.code || "";
-      if (code !== "auth/user-not-found") {
-        console.error("[AUTH_RESET_EMAIL_ERROR]", authErr);
-      }
-    }
+    const existingAuthUser = await lookupFirebaseAuthUserByEmail(firebaseApp, key);
+    const authUserExists = Boolean(existingAuthUser);
 
     if (!foundInFirestore && !authUserExists) {
       return {
@@ -2114,14 +2180,12 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
     }
 
     if (!authUserExists && foundInFirestore) {
-      try {
-        await auth.createUser({
-          email: key,
-          displayName: displayName?.trim() || key.split("@")[0],
-          emailVerified: false,
-        });
-      } catch (createErr) {
-        console.error("[AUTH_RESET_EMAIL_ERROR]", createErr);
+      const created = await createFirebaseAuthUserRecord(firebaseApp, {
+        email: key,
+        displayName,
+      });
+      if (!created.ok) {
+        console.error("[AUTH_RESET_EMAIL_ERROR]", new Error(created.error));
         return {
           handled: true,
           ok: false,
