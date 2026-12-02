@@ -30,6 +30,12 @@ export interface FirestoreUserDocument {
   tokenUpper?: string;
   userName: string;
   email: string;
+  phone?: string;
+  payerPhone?: string;
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  paidAmount?: number;
+  paidAt?: string | null;
   note: string;
   accountType: AccountType;
   planTier?: PlanTier;
@@ -43,6 +49,7 @@ export interface FirestoreUserDocument {
   capturesUsed: number;
   remainingSeconds: number;
   totalMinutesGranted: number;
+  customQuotaSet?: boolean;
   nextRefillAt?: number | null;
   targetProfile: TargetProfile | null;
   createdAt: string;
@@ -295,12 +302,33 @@ export function generateCrackpilotTokenId(): string {
 
 const MIN_TESTING_QUOTA_LIMIT = 100;
 
+function normalizePhoneClean(raw?: string): string {
+  return (raw || "").trim().slice(0, 40);
+}
+
+function stripPhoneDigits(raw?: string): string {
+  return (raw || "").replace(/[^0-9]/g, "");
+}
+
 function docToAdminAccount(docData: Partial<FirestoreUserDocument>, docId: string): AdminAccountRecord {
   const token = (docData.token || docId).trim();
   const remainingSeconds = Math.max(0, Math.floor(Number(docData.remainingSeconds ?? 14400)));
-  const promptLimit = Math.max(MIN_TESTING_QUOTA_LIMIT, Math.floor(Number(docData.promptLimit ?? MIN_TESTING_QUOTA_LIMIT)));
+  const hasExplicitPrompt =
+    typeof docData.promptLimit === "number" && Number.isFinite(docData.promptLimit) && docData.promptLimit >= 0;
+  const hasExplicitCapture =
+    typeof docData.captureLimit === "number" && Number.isFinite(docData.captureLimit) && docData.captureLimit >= 0;
+  const isCustom =
+    Boolean(docData.customQuotaSet) ||
+    (hasExplicitPrompt && docData.promptLimit === 0) ||
+    (hasExplicitCapture && docData.captureLimit === 0);
+
+  const promptLimit = isCustom && hasExplicitPrompt
+    ? Math.max(0, Math.floor(Number(docData.promptLimit)))
+    : Math.max(MIN_TESTING_QUOTA_LIMIT, Math.floor(Number(docData.promptLimit ?? MIN_TESTING_QUOTA_LIMIT)));
   const promptsUsed = Math.max(0, Math.floor(Number(docData.promptsUsed ?? 0)));
-  const captureLimit = Math.max(MIN_TESTING_QUOTA_LIMIT, Math.floor(Number(docData.captureLimit ?? promptLimit)));
+  const captureLimit = isCustom && hasExplicitCapture
+    ? Math.max(0, Math.floor(Number(docData.captureLimit)))
+    : Math.max(MIN_TESTING_QUOTA_LIMIT, Math.floor(Number(docData.captureLimit ?? promptLimit)));
   const capturesUsed = Math.max(0, Math.floor(Number(docData.capturesUsed ?? 0)));
   const isActive = docData.isActive !== false;
   const derivedStatus: AccountStatus =
@@ -336,6 +364,12 @@ function docToAdminAccount(docData: Partial<FirestoreUserDocument>, docId: strin
     token,
     label: docData.userName || "Candidate Session",
     email: docData.email || "",
+    phone: docData.phone || "",
+    payerPhone: docData.payerPhone || "",
+    paymentMethod: docData.paymentMethod || "",
+    razorpayPaymentId: docData.razorpayPaymentId || "",
+    paidAmount: typeof docData.paidAmount === "number" ? docData.paidAmount : undefined,
+    paidAt: docData.paidAt ?? null,
     accountType: docData.accountType === "DEMO" ? "DEMO" : "REGULAR",
     planTier,
     planType,
@@ -343,13 +377,14 @@ function docToAdminAccount(docData: Partial<FirestoreUserDocument>, docId: strin
     status: derivedStatus,
     remainingSeconds,
     totalMinutesGranted: Math.max(
-      1,
+      0,
       Math.round(Number(docData.totalMinutesGranted ?? Math.ceil(remainingSeconds / 60)))
     ),
     capturesUsed,
     captureLimit,
     promptsUsed,
     promptLimit,
+    customQuotaSet: isCustom,
     createdAt: docData.createdAt || new Date().toISOString(),
     expiresAt: docData.expiresAt ?? null,
     nextRefillAt: planTier === "pro" ? null : (docData.nextRefillAt ?? null),
@@ -367,6 +402,9 @@ export function buildFirestoreQuotaSnapshot(
     acc.expiresAt && !Number.isNaN(Date.parse(acc.expiresAt)) && Date.parse(acc.expiresAt) <= nowMs
   );
 
+  const hasPromptHeadroom = acc.promptLimit > 0 && acc.promptsUsed < acc.promptLimit;
+  const hasCaptureHeadroom = acc.captureLimit > 0 && acc.capturesUsed < acc.captureLimit;
+
   let effectiveStatus: AccountStatus = acc.status;
   let blockedReason: string | null = null;
 
@@ -380,12 +418,10 @@ export function buildFirestoreQuotaSnapshot(
       acc.accountType === "DEMO"
         ? "Your demo session has expired. Contact Crackpilot to upgrade to a full plan."
         : "This token has expired. Generate a new 48h token from Dashboard → Overview.";
-  } else if (acc.remainingSeconds <= 0) {
+  } else if (acc.remainingSeconds <= 0 && !hasPromptHeadroom && !hasCaptureHeadroom) {
     effectiveStatus = "Expired";
     blockedReason =
-      "Your session time quota (00:00) is exhausted. Purchase more hours or contact Admin.";
-  } else if (acc.promptsUsed >= acc.promptLimit) {
-    blockedReason = `Your prompt limit (${acc.promptsUsed}/${acc.promptLimit}) has been reached. Upgrade or ask Admin to reset usage.`;
+      "Your session time, question prompts, and screenshot credits are exhausted. Contact Admin to add credits.";
   }
 
   const nextRefillAt = acc.planTier === "pro" ? null : (acc.nextRefillAt ?? null);
@@ -398,6 +434,8 @@ export function buildFirestoreQuotaSnapshot(
     token: acc.token,
     label: acc.label,
     email: acc.email,
+    phone: acc.phone || "",
+    payerPhone: acc.payerPhone || "",
     accountType: acc.accountType,
     planTier: acc.planTier,
     planType: acc.planType,
@@ -493,6 +531,12 @@ export async function upsertFirestoreUser(
       tokenUpper: cleanToken,
       userName: account.label,
       email: account.email || "",
+      phone: account.phone || "",
+      payerPhone: account.payerPhone || "",
+      paymentMethod: account.paymentMethod || "",
+      razorpayPaymentId: account.razorpayPaymentId || "",
+      ...(typeof account.paidAmount === "number" ? { paidAmount: account.paidAmount } : {}),
+      paidAt: account.paidAt ?? null,
       note: account.notes || "",
       accountType: account.accountType,
       planTier: account.planTier,
@@ -506,6 +550,7 @@ export async function upsertFirestoreUser(
       capturesUsed: account.capturesUsed,
       remainingSeconds: account.remainingSeconds,
       totalMinutesGranted: account.totalMinutesGranted,
+      customQuotaSet: Boolean(account.customQuotaSet),
       nextRefillAt: account.planTier === "pro" ? null : (account.nextRefillAt ?? null),
       createdAt: account.createdAt,
       updatedAt: nowIso,
@@ -516,6 +561,7 @@ export async function upsertFirestoreUser(
       payload.targetProfile = targetProfile;
     }
     await ref.set(payload, { merge: true });
+    VERIFIED_QUOTA_CACHE.delete(cleanToken);
     return true;
   } catch (err) {
     console.warn("[Crackpilot Firebase] upsertFirestoreUser failed:", err);
@@ -541,6 +587,9 @@ export async function getFirestoreUserRecord(token: string): Promise<{
     data: Partial<FirestoreUserDocument>,
     account: AdminAccountRecord
   ) => {
+    if (data.customQuotaSet || data.promptLimit === 0 || data.captureLimit === 0) {
+      return;
+    }
     const rawPrompt = Number(data.promptLimit ?? 0);
     const rawCapture = Number(data.captureLimit ?? 0);
     if (rawPrompt < MIN_TESTING_QUOTA_LIMIT || rawCapture < MIN_TESTING_QUOTA_LIMIT) {
@@ -645,6 +694,7 @@ export async function getFirestoreUserRecord(token: string): Promise<{
 export async function syncFirestoreUserToken(params: {
   token: string;
   email?: string;
+  phone?: string;
   userName?: string;
   plan?: string;
   planTier?: PlanTier;
@@ -674,6 +724,10 @@ export async function syncFirestoreUserToken(params: {
     if (params.email && !existing.account.email) {
       patch.email = params.email.trim().toLowerCase();
       existing.account.email = params.email.trim().toLowerCase();
+    }
+    if (params.phone && !existing.account.phone) {
+      patch.phone = normalizePhoneClean(params.phone);
+      existing.account.phone = normalizePhoneClean(params.phone);
     }
     if (
       params.userName &&
@@ -751,6 +805,8 @@ export async function syncFirestoreUserToken(params: {
     token: clean,
     label: (params.userName || "Candidate Session").trim().slice(0, 80),
     email: (params.email || "").trim().toLowerCase().slice(0, 120),
+    phone: normalizePhoneClean(params.phone),
+    payerPhone: "",
     accountType: normalizedPlanType === "Demo" ? "DEMO" : "REGULAR",
     planTier: resolvedTier,
     planType: normalizedPlanType,
@@ -948,6 +1004,38 @@ export async function prepareFirestoreUsageGate(
     };
   }
 
+  if (action === "answer" && found.account.promptLimit <= 0) {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
+    return {
+      allowed: false,
+      status: 403,
+      reason:
+        "Question generation is disabled (0 question quota) on your plan. Contact Admin to add questions.",
+      quota: preQuota,
+    };
+  }
+
+  if (action === "answer" && found.account.promptsUsed >= found.account.promptLimit) {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
+    return {
+      allowed: false,
+      status: 403,
+      reason: `Your prompt limit (${found.account.promptsUsed}/${found.account.promptLimit}) has been reached. Upgrade or ask Admin to reset usage.`,
+      quota: preQuota,
+    };
+  }
+
+  if (action === "capture" && found.account.captureLimit <= 0) {
+    VERIFIED_QUOTA_CACHE.delete(cacheKey);
+    return {
+      allowed: false,
+      status: 403,
+      reason:
+        "Screen capture is disabled (0 capture quota) on your plan. Contact Admin to add captures.",
+      quota: preQuota,
+    };
+  }
+
   if (action === "capture" && found.account.capturesUsed >= found.account.captureLimit) {
     VERIFIED_QUOTA_CACHE.delete(cacheKey);
     return {
@@ -960,11 +1048,12 @@ export async function prepareFirestoreUsageGate(
 
   const nowIso = new Date().toISOString();
   const updatePayload: Record<string, unknown> = {
-    promptsUsed: FieldValue.increment(1),
     lastActiveAt: nowIso,
   };
   if (action === "capture") {
     updatePayload.capturesUsed = FieldValue.increment(1);
+  } else {
+    updatePayload.promptsUsed = FieldValue.increment(1);
   }
 
   const targetDocId = found.docId || clean;
@@ -979,7 +1068,10 @@ export async function prepareFirestoreUsageGate(
 
   const updatedAccount: AdminAccountRecord = {
     ...found.account,
-    promptsUsed: found.account.promptsUsed + 1,
+    promptsUsed:
+      action === "answer"
+        ? found.account.promptsUsed + 1
+        : found.account.promptsUsed,
     capturesUsed:
       action === "capture"
         ? found.account.capturesUsed + 1
@@ -1183,9 +1275,11 @@ export async function listFirestoreAdminUsers(opts?: {
       return false;
     }
     if (q) {
+      const qDigits = stripPhoneDigits(q);
       const hay =
-        `${acc.token} ${acc.label} ${acc.email} ${acc.planType} ${acc.paymentStatus} ${acc.status} ${acc.notes || ""}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+        `${acc.token} ${acc.label} ${acc.email} ${acc.phone || ""} ${acc.payerPhone || ""} ${acc.paymentMethod || ""} ${acc.razorpayPaymentId || ""} ${acc.planType} ${acc.paymentStatus} ${acc.status} ${acc.notes || ""}`.toLowerCase();
+      const hayDigits = `${stripPhoneDigits(acc.phone)} ${stripPhoneDigits(acc.payerPhone)}`;
+      if (!hay.includes(q) && (!qDigits || !hayDigits.includes(qDigits))) return false;
     }
     return true;
   });
@@ -1197,6 +1291,8 @@ export async function createFirestoreAdminUser(params: {
   token?: string;
   label: string;
   email?: string;
+  phone?: string;
+  payerPhone?: string;
   accountType?: AccountType;
   planType?: PlanType;
   paymentStatus?: PaymentStatus;
@@ -1211,9 +1307,14 @@ export async function createFirestoreAdminUser(params: {
   if (!firestore) return null;
 
   const token = (params.token || generateCrackpilotTokenId()).trim();
-  const minutes = Math.max(1, Math.floor(Number(params.minutes ?? 240)));
-  const promptLimit = Math.max(1, Math.floor(Number(params.promptLimit ?? params.captureLimit ?? 80)));
-  const captureLimit = Math.max(1, Math.floor(Number(params.captureLimit ?? promptLimit)));
+  const rawMins = Number(params.minutes);
+  const minutes = Number.isFinite(rawMins) ? Math.max(0, Math.floor(rawMins)) : 240;
+  const rawPrompts = params.promptLimit === undefined
+    ? Number(params.captureLimit ?? 80)
+    : Number(params.promptLimit);
+  const promptLimit = Number.isFinite(rawPrompts) ? Math.max(0, Math.floor(rawPrompts)) : 80;
+  const rawCaps = Number(params.captureLimit ?? promptLimit);
+  const captureLimit = Number.isFinite(rawCaps) ? Math.max(0, Math.floor(rawCaps)) : promptLimit;
   const nowIso = new Date().toISOString();
   const expiresAt =
     params.expiryHours === null
@@ -1233,11 +1334,20 @@ export async function createFirestoreAdminUser(params: {
         ? "pro"
         : "pro";
 
+  const cleanPhone = normalizePhoneClean(params.phone);
+  const cleanPayerPhone =
+    normalizePhoneClean(params.payerPhone) ||
+    (resolvedPayment === "Paid" ? cleanPhone : "");
+
   const record: AdminAccountRecord = {
     id: `usr-${crypto.randomBytes(4).toString("hex")}`,
     token: token.toUpperCase(),
     label: params.label.trim() || "Candidate Session",
     email: (params.email || "").trim().toLowerCase(),
+    phone: cleanPhone,
+    payerPhone: cleanPayerPhone,
+    paymentMethod: resolvedPayment === "Paid" ? "Admin Confirmed" : "",
+    paidAt: resolvedPayment === "Paid" ? nowIso : null,
     accountType: params.accountType === "DEMO" ? "DEMO" : "REGULAR",
     planTier: resolvedTier,
     planType: resolvedPlanType,
@@ -1249,6 +1359,7 @@ export async function createFirestoreAdminUser(params: {
     captureLimit,
     promptsUsed: 0,
     promptLimit,
+    customQuotaSet: true,
     createdAt: nowIso,
     expiresAt,
     nextRefillAt: null,
@@ -1277,13 +1388,21 @@ export async function updateFirestoreUserStatus(
     isActive: status === "Active",
     lastActiveAt: new Date().toISOString(),
   });
+  VERIFIED_QUOTA_CACHE.delete(clean.toUpperCase());
   const fresh = await ref.get();
   return docToAdminAccount(fresh.data() as Partial<FirestoreUserDocument>, fresh.id);
 }
 
 export async function updateFirestoreUserPayment(
   token: string,
-  paymentStatus: PaymentStatus
+  paymentStatus: PaymentStatus,
+  meta?: {
+    payerPhone?: string;
+    phone?: string;
+    paymentMethod?: string;
+    razorpayPaymentId?: string;
+    paidAmount?: number;
+  }
 ): Promise<AdminAccountRecord | null> {
   const firestore = getDb();
   const clean = (token || "").trim();
@@ -1298,15 +1417,41 @@ export async function updateFirestoreUserPayment(
     snap.id
   );
   const nextPlan: PlanType =
-    paymentStatus === "Paid" && current.planType === "Starter"
+    paymentStatus === "Paid" && (current.planType === "Starter" || current.planType === "Demo" || current.planType === "Free Trial")
       ? "Pro Plan"
       : current.planType;
 
-  await ref.update({
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = {
     paymentStatus,
     planType: nextPlan,
-    lastActiveAt: new Date().toISOString(),
-  });
+    planTier: paymentStatus === "Paid" ? "pro" : current.planTier,
+    lastActiveAt: nowIso,
+    updatedAt: nowIso,
+  };
+  if (meta?.phone !== undefined && meta.phone.trim()) {
+    patch.phone = normalizePhoneClean(meta.phone);
+  }
+  if (meta?.payerPhone !== undefined) {
+    patch.payerPhone = normalizePhoneClean(meta.payerPhone);
+  } else if (paymentStatus === "Paid" && !current.payerPhone && current.phone) {
+    patch.payerPhone = current.phone;
+  }
+  if (meta?.paymentMethod !== undefined) {
+    patch.paymentMethod = meta.paymentMethod.trim().slice(0, 60);
+  } else if (paymentStatus === "Paid" && !current.paymentMethod) {
+    patch.paymentMethod = "Admin Confirmed";
+  }
+  if (meta?.razorpayPaymentId !== undefined) {
+    patch.razorpayPaymentId = meta.razorpayPaymentId.trim().slice(0, 80);
+  }
+  if (typeof meta?.paidAmount === "number" && Number.isFinite(meta.paidAmount)) {
+    patch.paidAmount = meta.paidAmount;
+  }
+  patch.paidAt = paymentStatus === "Paid" ? (current.paidAt || nowIso) : null;
+
+  await ref.update(patch);
+  VERIFIED_QUOTA_CACHE.delete(clean.toUpperCase());
   const fresh = await ref.get();
   return docToAdminAccount(fresh.data() as Partial<FirestoreUserDocument>, fresh.id);
 }
@@ -1315,8 +1460,11 @@ export async function adjustFirestoreUserQuotas(
   token: string,
   opts: {
     deltaMinutes?: number;
+    setMinutes?: number;
     deltaCaptures?: number;
+    setCaptures?: number;
     deltaPrompts?: number;
+    setPrompts?: number;
     resetUsed?: boolean;
     extendExpiryHours?: number;
   }
@@ -1326,7 +1474,7 @@ export async function adjustFirestoreUserQuotas(
   if (!firestore || !clean) return null;
 
   const ref = firestore.collection(USERS_COLLECTION).doc(clean);
-  return await firestore.runTransaction(async (tx) => {
+  const updated = await firestore.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) return null;
     const acc = docToAdminAccount(
@@ -1343,7 +1491,12 @@ export async function adjustFirestoreUserQuotas(
     let status = acc.status;
     let expiresAt = acc.expiresAt;
 
-    if (typeof opts.deltaMinutes === "number" && Number.isFinite(opts.deltaMinutes)) {
+    if (typeof opts.setMinutes === "number" && Number.isFinite(opts.setMinutes)) {
+      const mins = Math.max(0, Math.min(43200, Math.round(opts.setMinutes)));
+      remainingSeconds = mins * 60;
+      totalMinutesGranted = Math.max(totalMinutesGranted, mins);
+      if (mins > 0 && status === "Expired") status = "Active";
+    } else if (typeof opts.deltaMinutes === "number" && Number.isFinite(opts.deltaMinutes)) {
       remainingSeconds = Math.max(0, remainingSeconds + Math.round(opts.deltaMinutes * 60));
       totalMinutesGranted = Math.max(
         totalMinutesGranted,
@@ -1353,11 +1506,15 @@ export async function adjustFirestoreUserQuotas(
         status = "Active";
       }
     }
-    if (typeof opts.deltaCaptures === "number" && Number.isFinite(opts.deltaCaptures)) {
-      captureLimit = Math.max(1, captureLimit + Math.round(opts.deltaCaptures));
+    if (typeof opts.setCaptures === "number" && Number.isFinite(opts.setCaptures)) {
+      captureLimit = Math.max(0, Math.min(50000, Math.round(opts.setCaptures)));
+    } else if (typeof opts.deltaCaptures === "number" && Number.isFinite(opts.deltaCaptures)) {
+      captureLimit = Math.max(0, Math.min(50000, captureLimit + Math.round(opts.deltaCaptures)));
     }
-    if (typeof opts.deltaPrompts === "number" && Number.isFinite(opts.deltaPrompts)) {
-      promptLimit = Math.max(1, promptLimit + Math.round(opts.deltaPrompts));
+    if (typeof opts.setPrompts === "number" && Number.isFinite(opts.setPrompts)) {
+      promptLimit = Math.max(0, Math.min(50000, Math.round(opts.setPrompts)));
+    } else if (typeof opts.deltaPrompts === "number" && Number.isFinite(opts.deltaPrompts)) {
+      promptLimit = Math.max(0, Math.min(50000, promptLimit + Math.round(opts.deltaPrompts)));
     }
     if (opts.resetUsed) {
       capturesUsed = 0;
@@ -1386,10 +1543,12 @@ export async function adjustFirestoreUserQuotas(
       promptLimit,
       capturesUsed,
       promptsUsed,
+      customQuotaSet: true,
       status,
       isActive: status === "Active",
       expiresAt,
       lastActiveAt: nowIso,
+      updatedAt: nowIso,
     });
 
     return {
@@ -1400,11 +1559,14 @@ export async function adjustFirestoreUserQuotas(
       promptLimit,
       capturesUsed,
       promptsUsed,
+      customQuotaSet: true,
       status,
       expiresAt,
       lastActiveAt: nowIso,
     };
   });
+  VERIFIED_QUOTA_CACHE.delete(clean.toUpperCase());
+  return updated;
 }
 
 export async function deleteFirestoreUser(token: string): Promise<boolean> {
@@ -1416,6 +1578,7 @@ export async function deleteFirestoreUser(token: string): Promise<boolean> {
   const snap = await ref.get();
   if (!snap.exists) return false;
   await ref.delete();
+  VERIFIED_QUOTA_CACHE.delete(clean.toUpperCase());
   return true;
 }
 
@@ -1748,13 +1911,14 @@ function verifyWorkspacePass(password: string, storedHash: string): boolean {
 export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
   email: string;
   name?: string;
+  phone?: string;
   password?: string;
   mode?: "signin" | "signup";
 }): Promise<
   | {
       handled: true;
       ok: true;
-      user: { id: string; email: string; name: string; role: "user" };
+      user: { id: string; email: string; name: string; role: "user"; phone?: string };
     }
   | { handled: true; ok: false; status: number; error: string }
   | { handled: false }
@@ -1842,6 +2006,15 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
         data.name ||
         key.split("@")[0] ||
         "Candidate";
+      const dataPhone = (data as { phone?: string }).phone || "";
+      const cleanPhone = normalizePhoneClean(params.phone) || dataPhone;
+      if (params.phone && normalizePhoneClean(params.phone) && !dataPhone) {
+        try {
+          await ref.set({ phone: normalizePhoneClean(params.phone), updatedAt: new Date().toISOString() }, { merge: true });
+        } catch {
+          // Non-fatal
+        }
+      }
       return {
         handled: true,
         ok: true,
@@ -1850,6 +2023,7 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
           email: key,
           name: resolvedName.charAt(0).toUpperCase() + resolvedName.slice(1),
           role: "user",
+          ...(cleanPhone ? { phone: cleanPhone } : {}),
         },
       };
     }
@@ -1910,13 +2084,15 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
     }
 
     const now = new Date().toISOString();
-    const id = `usr-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
+    const id = `usr-${crypto.randomBytes(4).toString("hex")}`;
     const cleanName = (params.name && params.name.trim()) || key.split("@")[0] || "Candidate";
     const formattedName = cleanName.charAt(0).toUpperCase() + cleanName.slice(1);
+    const cleanPhone = normalizePhoneClean(params.phone);
     await ref.set({
       id,
       email: key,
       name: formattedName,
+      phone: cleanPhone,
       passwordHash: hashWorkspacePass(rawPassword),
       createdAt: now,
       updatedAt: now,
@@ -1952,6 +2128,7 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
         email: key,
         name: formattedName,
         role: "user",
+        ...(cleanPhone ? { phone: cleanPhone } : {}),
       },
     };
   } catch (err) {
@@ -2731,4 +2908,86 @@ export async function verifyFirestoreSuperAdminPassword(params: {
     valid: idMatches && passMatches,
     subject,
   };
+}
+
+// =========================================================================
+// Firestore Agent Partner Persistence (Vercel + Express Parity)
+// =========================================================================
+const ADMIN_AGENTS_COLLECTION = "admin_agents";
+
+export async function listFirestoreAdminAgents(): Promise<
+  Array<{
+    id: string;
+    name: string;
+    email: string;
+    status: "Active" | "Suspended";
+    passwordSalt?: string;
+    passwordHash?: string;
+    createdAt: string;
+    updatedAt: string;
+  }>
+> {
+  const firestore = getDb();
+  if (!firestore) return [];
+  try {
+    const snap = await firestore.collection(ADMIN_AGENTS_COLLECTION).get();
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        id: String(data.id || d.id),
+        name: String(data.name || "Agent"),
+        email: String(data.email || "").toLowerCase(),
+        status: data.status === "Suspended" ? "Suspended" : "Active",
+        passwordSalt: typeof data.passwordSalt === "string" ? data.passwordSalt : undefined,
+        passwordHash: typeof data.passwordHash === "string" ? data.passwordHash : undefined,
+        createdAt: String(data.createdAt || new Date().toISOString()),
+        updatedAt: String(data.updatedAt || new Date().toISOString()),
+      };
+    });
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] listFirestoreAdminAgents failed:", err);
+    return [];
+  }
+}
+
+export async function saveFirestoreAdminAgent(agent: {
+  id: string;
+  name: string;
+  email: string;
+  status: "Active" | "Suspended";
+  passwordSalt?: string;
+  passwordHash?: string;
+  createdAt: string;
+  updatedAt: string;
+}): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore || !agent.id) return false;
+  try {
+    await firestore
+      .collection(ADMIN_AGENTS_COLLECTION)
+      .doc(agent.id)
+      .set(agent, { merge: true });
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] saveFirestoreAdminAgent failed:", err);
+    return false;
+  }
+}
+
+export async function updateFirestoreAdminAgentStatus(
+  id: string,
+  status: "Active" | "Suspended"
+): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore || !id) return false;
+  try {
+    const ref = firestore.collection(ADMIN_AGENTS_COLLECTION).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) return false;
+    await ref.update({ status, updatedAt: new Date().toISOString() });
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] updateFirestoreAdminAgentStatus failed:", err);
+    return false;
+  }
 }

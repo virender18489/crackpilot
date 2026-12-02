@@ -53,6 +53,7 @@ import {
 import {
   createServerRazorpayOrder,
   deleteInterviewSession,
+  fetchRazorpayPaymentDetails,
   getRazorpayConfigStatus,
   listBillingInvoices,
   listInterviewSessions,
@@ -755,13 +756,15 @@ async function startServer() {
         res.status(429).json({ ok: false, error: "Too many login attempts. Please try again later." });
         return;
       }
-      const { email, name, password, mode } = req.body as {
+      const { email, name, phone, password, mode } = req.body as {
         email?: string;
         name?: string;
+        phone?: string;
         password?: string;
         mode?: "signin" | "signup";
       };
       const cleanEmail = (email || "").trim().toLowerCase();
+      const cleanPhone = typeof phone === "string" ? phone.trim().slice(0, 40) : "";
       if (!cleanEmail || !cleanEmail.includes("@")) {
         res.status(400).json({ ok: false, error: "Valid email address is required." });
         return;
@@ -816,11 +819,12 @@ async function startServer() {
       "Candidate"
     ).trim();
 
-    let verifiedSessionUser: { id: string; name: string; email: string; role: "user" } | null = null;
+    let verifiedSessionUser: { id: string; name: string; email: string; role: "user"; phone?: string } | null = null;
     if (isFirebaseConfigured()) {
       const fbCheck = await authenticateOrRegisterFirestoreWorkspaceUser({
         email: cleanEmail,
         name: cleanName,
+        phone: cleanPhone || undefined,
         password,
         mode: authMode,
       });
@@ -837,6 +841,7 @@ async function startServer() {
       const credCheck = registerOrVerifyUserLogin({
         email: cleanEmail,
         name: cleanName,
+        phone: cleanPhone || undefined,
         password,
         mode: authMode,
       });
@@ -849,6 +854,7 @@ async function startServer() {
         name: credCheck.user.name,
         email: cleanEmail,
         role: "user",
+        ...(credCheck.user.phone || cleanPhone ? { phone: credCheck.user.phone || cleanPhone } : {}),
       };
     }
 
@@ -1598,6 +1604,8 @@ async function startServer() {
     const {
       label,
       email,
+      phone,
+      payerPhone,
       password,
       planType,
       paymentStatus,
@@ -1609,6 +1617,8 @@ async function startServer() {
     } = req.body as {
       label?: string;
       email?: string;
+      phone?: string;
+      payerPhone?: string;
       password?: string;
       planType?: PlanType;
       paymentStatus?: PaymentStatus;
@@ -1634,11 +1644,22 @@ async function startServer() {
         : "Pro Plan";
     const validPayment: PaymentStatus = paymentStatus === "Paid" ? "Paid" : "Pending";
     const isDemo = validPlan === "Demo";
-    const resolvedMinutes = Number(minutes) > 0 ? Number(minutes) : isDemo ? 30 : 240;
+    const resolvedMinutes =
+      typeof minutes === "number" && Number.isFinite(minutes) && minutes >= 0
+        ? Math.floor(minutes)
+        : isDemo
+          ? 30
+          : 240;
     const resolvedCaptureLimit =
-      Number(captureLimit) > 0 ? Number(captureLimit) : isDemo ? 15 : 80;
+      typeof captureLimit === "number" && Number.isFinite(captureLimit) && captureLimit >= 0
+        ? Math.floor(captureLimit)
+        : isDemo
+          ? 15
+          : 80;
     const resolvedPromptLimit =
-      Number(promptLimit) > 0 ? Number(promptLimit) : resolvedCaptureLimit;
+      typeof promptLimit === "number" && Number.isFinite(promptLimit) && promptLimit >= 0
+        ? Math.floor(promptLimit)
+        : resolvedCaptureLimit;
     const resolvedExpiryHours =
       expiryHours === null ? 48 : Number(expiryHours) > 0 ? Number(expiryHours) : 48;
     const resolvedPassword =
@@ -1650,6 +1671,8 @@ async function startServer() {
       const fbAccount = await createFirestoreAdminUser({
         label: cleanLabel,
         email: typeof email === "string" ? email : "",
+        phone: typeof phone === "string" ? phone : "",
+        payerPhone: typeof payerPhone === "string" ? payerPhone : "",
         accountType: isDemo ? "DEMO" : "REGULAR",
         planType: validPlan,
         paymentStatus: validPayment,
@@ -1674,6 +1697,8 @@ async function startServer() {
     const { account, generatedPassword } = createManagedAccount({
       label: cleanLabel,
       email: typeof email === "string" ? email : "",
+      phone: typeof phone === "string" ? phone : "",
+      payerPhone: typeof payerPhone === "string" ? payerPhone : "",
       password: resolvedPassword,
       accountType: isDemo ? "DEMO" : "REGULAR",
       planType: validPlan,
@@ -1699,6 +1724,7 @@ async function startServer() {
     const {
       label,
       email,
+      phone,
       accountType,
       minutes,
       captureLimit,
@@ -1708,6 +1734,7 @@ async function startServer() {
     } = req.body as {
       label?: string;
       email?: string;
+      phone?: string;
       accountType?: AccountType;
       minutes?: number;
       captureLimit?: number;
@@ -1722,10 +1749,18 @@ async function startServer() {
       (type === "DEMO"
         ? `Live Demo #${crypto.randomBytes(2).toString("hex").toUpperCase()}`
         : "New User");
-    const resolvedMinutes = Number(minutes) > 0 ? Number(minutes) : 30;
-    const resolvedCaptureLimit = Number(captureLimit) > 0 ? Number(captureLimit) : 15;
+    const resolvedMinutes =
+      typeof minutes === "number" && Number.isFinite(minutes) && minutes >= 0
+        ? Math.floor(minutes)
+        : 30;
+    const resolvedCaptureLimit =
+      typeof captureLimit === "number" && Number.isFinite(captureLimit) && captureLimit >= 0
+        ? Math.floor(captureLimit)
+        : 15;
     const resolvedPromptLimit =
-      Number(promptLimit) > 0 ? Number(promptLimit) : resolvedCaptureLimit;
+      typeof promptLimit === "number" && Number.isFinite(promptLimit) && promptLimit >= 0
+        ? Math.floor(promptLimit)
+        : resolvedCaptureLimit;
     const resolvedExpiryHours =
       expiryHours === null ? 48 : Number(expiryHours) > 0 ? Number(expiryHours) : 24;
     const generatedPassword = `CP-${crypto.randomBytes(4).toString("hex")}`;
@@ -1734,6 +1769,7 @@ async function startServer() {
       const fbAccount = await createFirestoreAdminUser({
         label: cleanLabel,
         email: typeof email === "string" ? email : "",
+        phone: typeof phone === "string" ? phone : "",
         accountType: type,
         planType: type === "DEMO" ? "Demo" : "Starter",
         paymentStatus: "Pending",
@@ -1758,6 +1794,7 @@ async function startServer() {
     const created = createManagedAccount({
       label: cleanLabel,
       email: typeof email === "string" ? email : "",
+      phone: typeof phone === "string" ? phone : "",
       password: generatedPassword,
       accountType: type,
       planType: type === "DEMO" ? "Demo" : "Starter",
@@ -1807,15 +1844,37 @@ async function startServer() {
 
   app.patch("/api/admin/accounts/:token/payment", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
-    const { paymentStatus } = req.body as { paymentStatus?: PaymentStatus };
+    const {
+      paymentStatus,
+      payerPhone,
+      phone,
+      paymentMethod,
+      razorpayPaymentId,
+      paidAmount,
+    } = req.body as {
+      paymentStatus?: PaymentStatus;
+      payerPhone?: string;
+      phone?: string;
+      paymentMethod?: string;
+      razorpayPaymentId?: string;
+      paidAmount?: number;
+    };
     if (paymentStatus !== "Paid" && paymentStatus !== "Pending") {
       res.status(400).json({ error: "paymentStatus must be Paid or Pending." });
       return;
     }
+    const paymentMeta = {
+      payerPhone: typeof payerPhone === "string" ? payerPhone : undefined,
+      phone: typeof phone === "string" ? phone : undefined,
+      paymentMethod: typeof paymentMethod === "string" ? paymentMethod : undefined,
+      razorpayPaymentId: typeof razorpayPaymentId === "string" ? razorpayPaymentId : undefined,
+      paidAmount: typeof paidAmount === "number" ? paidAmount : undefined,
+    };
     if (isFirebaseConfigured()) {
       const updated = await updateFirestoreUserPayment(
         req.params.token,
-        paymentStatus
+        paymentStatus,
+        paymentMeta
       );
       if (!updated) {
         res.status(404).json({ error: "Account token not found." });
@@ -1826,7 +1885,7 @@ async function startServer() {
       res.json({ ok: true, account: updated, quota, source: "firebase" });
       return;
     }
-    const updated = updateAccountPaymentStatus(req.params.token, paymentStatus);
+    const updated = updateAccountPaymentStatus(req.params.token, paymentStatus, paymentMeta);
     if (!updated) {
       res.status(404).json({ error: "Account token not found." });
       return;
@@ -1840,22 +1899,31 @@ async function startServer() {
     if (!verifyAdminCsrf(req, res)) return;
     const {
       deltaMinutes,
+      setMinutes,
       deltaCaptures,
+      setCaptures,
       deltaPrompts,
+      setPrompts,
       resetUsed,
       extendExpiryHours,
     } = req.body as {
       deltaMinutes?: number;
+      setMinutes?: number;
       deltaCaptures?: number;
+      setCaptures?: number;
       deltaPrompts?: number;
+      setPrompts?: number;
       resetUsed?: boolean;
       extendExpiryHours?: number;
     };
 
     const opts = {
       deltaMinutes: typeof deltaMinutes === "number" ? deltaMinutes : undefined,
+      setMinutes: typeof setMinutes === "number" ? setMinutes : undefined,
       deltaCaptures: typeof deltaCaptures === "number" ? deltaCaptures : undefined,
+      setCaptures: typeof setCaptures === "number" ? setCaptures : undefined,
       deltaPrompts: typeof deltaPrompts === "number" ? deltaPrompts : undefined,
+      setPrompts: typeof setPrompts === "number" ? setPrompts : undefined,
       resetUsed: Boolean(resetUsed),
       extendExpiryHours:
         typeof extendExpiryHours === "number" ? extendExpiryHours : undefined,
@@ -2898,12 +2966,17 @@ async function startServer() {
   });
 
   // Admin-Only Direct Credit Allocation (unauthenticated clients must complete verified Razorpay payment)
-  app.post("/api/checkout/apply", requireAdminAuth, (req, res) => {
+  app.post("/api/checkout/apply", requireAdminAuth, async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const {
       durationMinutes,
       captureQuota,
       token: requestedToken,
+      email,
+      phone,
+      payerPhone,
+      paymentMethod,
+      totalAmount,
     } = (req.body || {}) as {
       durationMinutes?: number;
       captureQuota?: number;
@@ -2911,6 +2984,10 @@ async function startServer() {
       totalAmount?: number;
       planLabel?: string;
       token?: string;
+      email?: string;
+      phone?: string;
+      payerPhone?: string;
+      paymentMethod?: string;
     };
 
     const mins = Math.max(30, Math.min(2400, Math.round(Number(durationMinutes) || 30)));
@@ -2926,7 +3003,11 @@ async function startServer() {
       acc = registerRegularToken({
         token: targetToken,
         label: currentUser?.name || "Candidate Session",
-        email: currentUser?.email || "",
+        email: (typeof email === "string" ? email : currentUser?.email) || "",
+        phone: typeof phone === "string" ? phone : "",
+        payerPhone: typeof payerPhone === "string" ? payerPhone : typeof phone === "string" ? phone : "",
+        paymentMethod: typeof paymentMethod === "string" ? paymentMethod : "Razorpay",
+        paidAmount: typeof totalAmount === "number" ? totalAmount : undefined,
         minutes: mins,
         captureLimit: captures,
         promptLimit: captures,
@@ -2940,6 +3021,17 @@ async function startServer() {
           deltaCaptures: captures,
           deltaPrompts: captures,
         }) || acc;
+      acc =
+        updateAccountPaymentStatus(targetToken, "Paid", {
+          phone: typeof phone === "string" ? phone : undefined,
+          payerPhone: typeof payerPhone === "string" ? payerPhone : undefined,
+          paymentMethod: typeof paymentMethod === "string" ? paymentMethod : undefined,
+          paidAmount: typeof totalAmount === "number" ? totalAmount : undefined,
+        }) || acc;
+    }
+
+    if (isFirebaseConfigured()) {
+      await upsertFirestoreUser(acc);
     }
 
     const quota = buildQuotaSnapshot(acc);
@@ -3161,7 +3253,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/razorpay/verify-payment", (req, res) => {
+  app.post("/api/razorpay/verify-payment", async (req, res) => {
     const ip = getClientIp(req);
     const rl = checkRateLimit({ key: `rzp-verify:${ip}`, limit: 25, windowMs: 5 * 60_000 });
     if (!rl.allowed) {
@@ -3176,6 +3268,9 @@ async function startServer() {
         razorpay_signature?: string;
         token?: string;
         email?: string;
+        contactPhone?: string;
+        payerPhone?: string;
+        phone?: string;
       };
 
       const verification = verifyServerRazorpayPayment({
@@ -3195,8 +3290,13 @@ async function startServer() {
       }
 
       const { order, invoice } = verification;
+      const rzpDetails = await fetchRazorpayPaymentDetails(invoice.paymentId);
+      const bodyPhone = (body.payerPhone || body.contactPhone || body.phone || "").trim();
+      const payerPhone = rzpDetails?.contact || rzpDetails?.vpa || bodyPhone || "";
+
       const buyerEmail = (
         body.email ||
+        rzpDetails?.email ||
         order.email ||
         currentUser?.email ||
         "candidate@crackpilot.app"
@@ -3253,6 +3353,11 @@ async function startServer() {
           captures: order.captureQuota,
           label: currentUser?.name || "Candidate Session",
           email: buyerEmail,
+          phone: bodyPhone || rzpDetails?.contact || "",
+          payerPhone,
+          paymentMethod: rzpDetails?.method || "Razorpay",
+          razorpayPaymentId: invoice.paymentId,
+          paidAmount: rzpDetails?.paidAmount ?? order.amount,
         });
         if (isFirebaseConfigured()) {
           void upsertFirestoreUser(creditedAccount, activeProfile);
@@ -4447,7 +4552,6 @@ async function startServer() {
       if (effectiveToken && quotaCheck.account) {
         const updatedQuota = consumeAccountUsage(effectiveToken, {
           addCaptures: 1,
-          addPrompts: 1,
         });
         if (updatedQuota) {
           broadcastEvent({
@@ -4617,7 +4721,6 @@ async function startServer() {
       if (effectiveToken && quotaCheck.account) {
         const updatedQuota = consumeAccountUsage(effectiveToken, {
           addCaptures: 1,
-          addPrompts: 1,
         });
         if (updatedQuota) {
           broadcastEvent({

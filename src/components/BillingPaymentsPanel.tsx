@@ -348,6 +348,7 @@ export function BillingPaymentsPanel({
         ...payload,
         token: tokenState?.token,
         email: user?.email,
+        contactPhone: contactPhone || user?.phone || "",
       });
       if (result.token) {
         onTokenChange(result.token);

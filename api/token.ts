@@ -92,6 +92,7 @@ export default async function handler(
     let body: {
       token?: string;
       email?: string;
+      phone?: string;
       userName?: string;
       name?: string;
       plan?: string;
@@ -118,6 +119,7 @@ export default async function handler(
     }
 
     const email = (body.email || "").trim().toLowerCase();
+    const phone = (body.phone || "").trim().slice(0, 40);
     const userName = (body.userName || body.name || "Candidate Session").trim();
 
     if (isFirebaseConfigured()) {
@@ -127,6 +129,7 @@ export default async function handler(
       const synced = await syncFirestoreUserToken({
         token: cleanToken,
         email,
+        phone,
         userName,
         plan: existingFb?.account.planType || "Free Trial",
         planTier:
@@ -253,6 +256,7 @@ export default async function handler(
     let body: {
       name?: string;
       email?: string;
+      phone?: string;
       minutes?: number;
       promptLimit?: number;
       captureLimit?: number;
@@ -267,6 +271,7 @@ export default async function handler(
     const rawToken = generateCrackpilotTokenId();
     const label = (body.name || "Candidate Session").trim();
     const email = (body.email || "").trim().toLowerCase();
+    const phone = (body.phone || "").trim().slice(0, 40);
     const userCredits = email ? getOrInitUserTrialCredits(email) : null;
     const isPro = userCredits?.planTier === "pro";
     const minutes =
@@ -293,6 +298,7 @@ export default async function handler(
         token: rawToken,
         label,
         email,
+        phone,
         accountType: "REGULAR",
         planType: isPro ? "Pro Plan" : "Free Trial",
         paymentStatus: isPro ? "Paid" : "Pending",

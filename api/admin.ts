@@ -36,10 +36,19 @@ import {
   deleteFirestoreUser,
   getFirestoreSuperAdminConfig,
   isFirebaseConfigured,
+  listFirestoreAdminAgents,
   listFirestoreAdminUsers,
+  saveFirestoreAdminAgent,
+  updateFirestoreAdminAgentStatus,
   updateFirestoreUserPayment,
   updateFirestoreUserStatus,
 } from "./_firebase.ts";
+import {
+  createAgentAccount,
+  listAllAgentsForAdmin,
+  updateAgentStatus,
+  updateCouponPayoutStatus,
+} from "../server/agentStore.ts";
 import {
   handleAdminForgotPasswordRequest,
   handleAdminResetPasswordRequest,
@@ -425,6 +434,8 @@ export default async function handler(
       let body: {
         label?: string;
         email?: string;
+        phone?: string;
+        payerPhone?: string;
         password?: string;
         planType?: PlanType;
         paymentStatus?: PaymentStatus;
@@ -460,13 +471,19 @@ export default async function handler(
         body.paymentStatus === "Paid" ? "Paid" : "Pending";
       const isDemo = validPlan === "Demo";
       const minutes =
-        Number(body.minutes) > 0 ? Number(body.minutes) : isDemo ? 30 : 240;
+        typeof body.minutes === "number" && Number.isFinite(body.minutes) && body.minutes >= 0
+          ? Math.floor(body.minutes)
+          : isDemo
+            ? 30
+            : 240;
       const captureLimit =
-        Number(body.captureLimit) > 0
-          ? Number(body.captureLimit)
+        typeof body.captureLimit === "number" && Number.isFinite(body.captureLimit) && body.captureLimit >= 0
+          ? Math.floor(body.captureLimit)
           : 100;
       const promptLimit =
-        Number(body.promptLimit) > 0 ? Number(body.promptLimit) : captureLimit;
+        typeof body.promptLimit === "number" && Number.isFinite(body.promptLimit) && body.promptLimit >= 0
+          ? Math.floor(body.promptLimit)
+          : captureLimit;
       const expiryHours =
         body.expiryHours === null
           ? 48
@@ -482,6 +499,8 @@ export default async function handler(
         const acc = await createFirestoreAdminUser({
           label: cleanLabel,
           email: typeof body.email === "string" ? body.email : "",
+          phone: typeof body.phone === "string" ? body.phone : "",
+          payerPhone: typeof body.payerPhone === "string" ? body.payerPhone : "",
           accountType: isDemo ? "DEMO" : "REGULAR",
           planType: validPlan,
           paymentStatus: validPayment,
@@ -509,6 +528,8 @@ export default async function handler(
       const created = createManagedAccount({
         label: cleanLabel,
         email: typeof body.email === "string" ? body.email : "",
+        phone: typeof body.phone === "string" ? body.phone : "",
+        payerPhone: typeof body.payerPhone === "string" ? body.payerPhone : "",
         password: generatedPassword,
         accountType: isDemo ? "DEMO" : "REGULAR",
         planType: validPlan,
@@ -537,6 +558,7 @@ export default async function handler(
       let body: {
         label?: string;
         email?: string;
+        phone?: string;
         accountType?: AccountType;
         minutes?: number;
         captureLimit?: number;
@@ -559,11 +581,18 @@ export default async function handler(
         (type === "DEMO"
           ? `Live Demo #${crypto.randomBytes(2).toString("hex").toUpperCase()}`
           : "New User");
-      const minutes = Number(body.minutes) > 0 ? Number(body.minutes) : 30;
+      const minutes =
+        typeof body.minutes === "number" && Number.isFinite(body.minutes) && body.minutes >= 0
+          ? Math.floor(body.minutes)
+          : 30;
       const captureLimit =
-        Number(body.captureLimit) > 0 ? Number(body.captureLimit) : 100;
+        typeof body.captureLimit === "number" && Number.isFinite(body.captureLimit) && body.captureLimit >= 0
+          ? Math.floor(body.captureLimit)
+          : 15;
       const promptLimit =
-        Number(body.promptLimit) > 0 ? Number(body.promptLimit) : captureLimit;
+        typeof body.promptLimit === "number" && Number.isFinite(body.promptLimit) && body.promptLimit >= 0
+          ? Math.floor(body.promptLimit)
+          : captureLimit;
       const expiryHours =
         body.expiryHours === null
           ? 48
@@ -576,6 +605,7 @@ export default async function handler(
         const acc = await createFirestoreAdminUser({
           label: cleanLabel,
           email: typeof body.email === "string" ? body.email : "",
+          phone: typeof body.phone === "string" ? body.phone : "",
           accountType: type,
           planType: type === "DEMO" ? "Demo" : "Starter",
           paymentStatus: "Pending",
@@ -603,6 +633,7 @@ export default async function handler(
       const created = createManagedAccount({
         label: cleanLabel,
         email: typeof body.email === "string" ? body.email : "",
+        phone: typeof body.phone === "string" ? body.phone : "",
         password: generatedPassword,
         accountType: type,
         planType: type === "DEMO" ? "Demo" : "Starter",
@@ -722,7 +753,14 @@ export default async function handler(
 
       if (subAction === "payment" && method === "PATCH") {
         if (!requireAdmin(req, res, true)) return;
-        let body: { paymentStatus?: PaymentStatus } = {};
+        let body: {
+          paymentStatus?: PaymentStatus;
+          payerPhone?: string;
+          phone?: string;
+          paymentMethod?: string;
+          razorpayPaymentId?: string;
+          paidAmount?: number;
+        } = {};
         try {
           body = await readJsonBody(req);
         } catch {
@@ -737,10 +775,18 @@ export default async function handler(
           );
           return;
         }
+        const paymentMeta = {
+          payerPhone: typeof body.payerPhone === "string" ? body.payerPhone : undefined,
+          phone: typeof body.phone === "string" ? body.phone : undefined,
+          paymentMethod: typeof body.paymentMethod === "string" ? body.paymentMethod : undefined,
+          razorpayPaymentId: typeof body.razorpayPaymentId === "string" ? body.razorpayPaymentId : undefined,
+          paidAmount: typeof body.paidAmount === "number" ? body.paidAmount : undefined,
+        };
         if (isFirebaseConfigured()) {
           const updated = await updateFirestoreUserPayment(
             targetToken,
-            body.paymentStatus
+            body.paymentStatus,
+            paymentMeta
           );
           if (!updated) {
             res.statusCode = 404;
@@ -763,7 +809,8 @@ export default async function handler(
         }
         const updated = updateAccountPaymentStatus(
           targetToken,
-          body.paymentStatus
+          body.paymentStatus,
+          paymentMeta
         );
         if (!updated) {
           res.statusCode = 404;
@@ -785,8 +832,11 @@ export default async function handler(
         if (!requireAdmin(req, res, true)) return;
         let body: {
           deltaMinutes?: number;
+          setMinutes?: number;
           deltaCaptures?: number;
+          setCaptures?: number;
           deltaPrompts?: number;
+          setPrompts?: number;
           resetUsed?: boolean;
           extendExpiryHours?: number;
         } = {};
@@ -802,14 +852,20 @@ export default async function handler(
             typeof body.deltaMinutes === "number"
               ? body.deltaMinutes
               : undefined,
+          setMinutes:
+            typeof body.setMinutes === "number" ? body.setMinutes : undefined,
           deltaCaptures:
             typeof body.deltaCaptures === "number"
               ? body.deltaCaptures
               : undefined,
+          setCaptures:
+            typeof body.setCaptures === "number" ? body.setCaptures : undefined,
           deltaPrompts:
             typeof body.deltaPrompts === "number"
               ? body.deltaPrompts
               : undefined,
+          setPrompts:
+            typeof body.setPrompts === "number" ? body.setPrompts : undefined,
           resetUsed: Boolean(body.resetUsed),
           extendExpiryHours:
             typeof body.extendExpiryHours === "number"
@@ -854,6 +910,171 @@ export default async function handler(
         return;
       }
     }
+  }
+
+  // /api/admin/agents & /api/admin/agents/:id/status (Express parity + Firestore sync)
+  if (segments[0] === "agents") {
+    if (segments.length === 1 && method === "GET") {
+      if (!requireAdmin(req, res, false)) return;
+      res.setHeader("Cache-Control", "no-store");
+      const localData = listAllAgentsForAdmin();
+      const fbAgents = isFirebaseConfigured()
+        ? await listFirestoreAdminAgents()
+        : [];
+      const agentMap = new Map<string, (typeof localData.agents)[number]>();
+      for (const a of localData.agents) agentMap.set(a.id, a);
+      for (const fa of fbAgents) {
+        if (!agentMap.has(fa.id)) {
+          agentMap.set(fa.id, {
+            id: fa.id,
+            name: fa.name,
+            email: fa.email,
+            status: fa.status,
+            createdAt: fa.createdAt,
+            demosCreated: 0,
+            convertedSales: 0,
+            totalCommissionEarned: 0,
+            pendingPayout: 0,
+            paidPayout: 0,
+          });
+        }
+      }
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          agents: Array.from(agentMap.values()),
+          coupons: localData.coupons,
+          missingSaleReports: localData.missingSaleReports,
+        })
+      );
+      return;
+    }
+
+    if (segments.length === 1 && method === "POST") {
+      if (!requireAdmin(req, res, true)) return;
+      let body: {
+        name?: string;
+        email?: string;
+        password?: string;
+        status?: "Active" | "Suspended";
+      } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      const result = createAgentAccount({
+        name: String(body.name || ""),
+        email: String(body.email || ""),
+        password: String(body.password || ""),
+        status: body.status === "Suspended" ? "Suspended" : "Active",
+      });
+      if (!result.ok) {
+        res.statusCode = result.status;
+        res.end(JSON.stringify({ ok: false, error: result.error }));
+        return;
+      }
+      if (isFirebaseConfigured()) {
+        await saveFirestoreAdminAgent({
+          id: result.agent.id,
+          name: result.agent.name,
+          email: result.agent.email,
+          status: result.agent.status,
+          createdAt: result.agent.createdAt,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, agent: result.agent }));
+      return;
+    }
+
+    if (segments.length === 3 && segments[2] === "status" && method === "PATCH") {
+      if (!requireAdmin(req, res, true)) return;
+      let body: { status?: "Active" | "Suspended" } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      if (body.status !== "Active" && body.status !== "Suspended") {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid agent status." }));
+        return;
+      }
+      const agentId = segments[1];
+      const updated = updateAgentStatus(agentId, body.status);
+      const fbUpdated = isFirebaseConfigured()
+        ? await updateFirestoreAdminAgentStatus(agentId, body.status)
+        : false;
+      if (!updated && !fbUpdated) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: "Agent not found." }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          agent: updated || { id: agentId, status: body.status },
+        })
+      );
+      return;
+    }
+  }
+
+  // /api/admin/coupons/:code/payout
+  if (segments[0] === "coupons" && segments.length === 3 && segments[2] === "payout" && method === "PATCH") {
+    if (!requireAdmin(req, res, true)) return;
+    let body: { payoutStatus?: "NONE" | "PENDING" | "PAID" } = {};
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+      return;
+    }
+    if (
+      body.payoutStatus !== "NONE" &&
+      body.payoutStatus !== "PENDING" &&
+      body.payoutStatus !== "PAID"
+    ) {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Invalid payout status." }));
+      return;
+    }
+    const updated = updateCouponPayoutStatus(segments[1], body.payoutStatus);
+    if (!updated) {
+      res.statusCode = 404;
+      res.end(JSON.stringify({ ok: false, error: "Coupon not found." }));
+      return;
+    }
+    res.statusCode = 200;
+    res.end(JSON.stringify({ ok: true, coupon: updated }));
+    return;
+  }
+
+  // /api/admin/payouts (GET)
+  if (segments[0] === "payouts" && method === "GET") {
+    if (!requireAdmin(req, res, false)) return;
+    res.setHeader("Cache-Control", "no-store");
+    const localData = listAllAgentsForAdmin();
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        ok: true,
+        coupons: localData.coupons.filter(
+          (c) => c.payoutStatus === "PENDING" || c.payoutStatus === "PAID"
+        ),
+        missingSaleReports: localData.missingSaleReports,
+      })
+    );
+    return;
   }
 
   res.statusCode = 404;

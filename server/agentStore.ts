@@ -25,7 +25,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const DATA_DIR = path.resolve(__dirname, "data");
-const DEFAULT_STORE_PATH = path.resolve(DATA_DIR, "agent-partner-store.json");
+const DEFAULT_STORE_PATH = process.env.VERCEL
+  ? "/tmp/crackpilot-data/agent-partner-store.json"
+  : path.resolve(DATA_DIR, "agent-partner-store.json");
 
 interface StoredAgentAccount {
   id: string;

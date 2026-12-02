@@ -10,6 +10,8 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  MessageSquare,
+  Phone,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -55,10 +57,12 @@ interface AdminAuthStatusResponse {
 interface GeneratedCredentialBanner {
   label: string;
   email: string;
+  phone?: string;
   password: string;
   token: string;
   planType: PlanType;
   minutes: number;
+  promptLimit: number;
   captureLimit: number;
   isDemo: boolean;
 }
@@ -184,7 +188,9 @@ export function AdminPanel({
 
   // 1-Click Demo ID Generator controls
   const [demoLabel, setDemoLabel] = useState("");
+  const [demoPhone, setDemoPhone] = useState("");
   const [demoMinutes, setDemoMinutes] = useState<number>(30);
+  const [demoPrompts, setDemoPrompts] = useState<number>(15);
   const [demoCaptures, setDemoCaptures] = useState<number>(15);
   const [demoExpiryHours, setDemoExpiryHours] = useState<number>(24);
   const [creatingDemo, setCreatingDemo] = useState(false);
@@ -193,18 +199,27 @@ export function AdminPanel({
   const [showCreateUserModal, setShowCreateUserModal] = useState(false);
   const [newUserName, setNewUserName] = useState("");
   const [newUserEmail, setNewUserEmail] = useState("");
+  const [newUserPhone, setNewUserPhone] = useState("");
+  const [newUserPayerPhone, setNewUserPayerPhone] = useState("");
   const [newUserPassword, setNewUserPassword] = useState("");
   const [newUserPlan, setNewUserPlan] = useState<PlanType>("Pro Plan");
   const [newUserMinutes, setNewUserMinutes] = useState<number>(240);
+  const [newUserPrompts, setNewUserPrompts] = useState<number>(80);
   const [newUserCaptures, setNewUserCaptures] = useState<number>(80);
   const [newUserPayment, setNewUserPayment] = useState<PaymentStatus>("Paid");
   const [creatingUser, setCreatingUser] = useState(false);
 
-  // Inline Edit Quotas modal / row custom adjustments & delete confirm
+  // Inline Edit Quotas modal / payment modal / delete confirm
   const [quotaModalAccount, setQuotaModalAccount] =
     useState<AdminAccountRecord | null>(null);
   const [customMinutesDelta, setCustomMinutesDelta] = useState<string>("60");
+  const [customPromptsDelta, setCustomPromptsDelta] = useState<string>("25");
   const [customCapturesDelta, setCustomCapturesDelta] = useState<string>("20");
+  const [paymentModalAccount, setPaymentModalAccount] =
+    useState<AdminAccountRecord | null>(null);
+  const [paymentModalPhone, setPaymentModalPhone] = useState<string>("");
+  const [paymentModalMethod, setPaymentModalMethod] = useState<string>("UPI / Razorpay");
+  const [paymentModalAmount, setPaymentModalAmount] = useState<string>("");
   const [busyToken, setBusyToken] = useState<string | null>(null);
   const [confirmDeleteToken, setConfirmDeleteToken] = useState<string | null>(
     null
@@ -253,9 +268,11 @@ export function AdminPanel({
             return false;
           }
           if (lower) {
+            const qDigits = lower.replace(/[^0-9]/g, "");
             const hay =
-              `${acc.token} ${acc.label} ${acc.email} ${acc.planType} ${acc.paymentStatus} ${acc.status}`.toLowerCase();
-            if (!hay.includes(lower)) return false;
+              `${acc.token} ${acc.label} ${acc.email} ${acc.phone || ""} ${acc.payerPhone || ""} ${acc.paymentMethod || ""} ${acc.razorpayPaymentId || ""} ${acc.planType} ${acc.paymentStatus} ${acc.status}`.toLowerCase();
+            const hayDigits = `${(acc.phone || "").replace(/[^0-9]/g, "")} ${(acc.payerPhone || "").replace(/[^0-9]/g, "")}`;
+            if (!hay.includes(lower) && (!qDigits || !hayDigits.includes(qDigits))) return false;
           }
           return true;
         });
@@ -567,8 +584,10 @@ export function AdminPanel({
 
     const resolvedLabel =
       demoLabel.trim() || `Live Demo #${randomHex(4)}`;
-    const mins = Math.max(1, Number(demoMinutes) || 30);
-    const caps = Math.max(1, Number(demoCaptures) || 15);
+    const resolvedPhone = demoPhone.trim();
+    const mins = Math.max(0, Math.floor(Number.isFinite(demoMinutes) ? demoMinutes : 30));
+    const prompts = Math.max(0, Math.floor(Number.isFinite(demoPrompts) ? demoPrompts : 15));
+    const caps = Math.max(0, Math.floor(Number.isFinite(demoCaptures) ? demoCaptures : 15));
     const expHrs = Math.max(1, Number(demoExpiryHours) || 24);
 
     if (!backendAvailable) {
@@ -580,6 +599,8 @@ export function AdminPanel({
         token,
         label: resolvedLabel,
         email,
+        phone: resolvedPhone,
+        payerPhone: "",
         accountType: "DEMO",
         planType: "Demo",
         paymentStatus: "Pending",
@@ -589,7 +610,8 @@ export function AdminPanel({
         capturesUsed: 0,
         captureLimit: caps,
         promptsUsed: 0,
-        promptLimit: caps,
+        promptLimit: prompts,
+        customQuotaSet: true,
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + expHrs * 3600 * 1000).toISOString(),
         lastActiveAt: null,
@@ -605,6 +627,7 @@ export function AdminPanel({
           token: record.token,
           label: record.label,
           email: record.email,
+          phone: record.phone,
           accountType: "DEMO",
           planTier: "free_trial",
           planType: "Demo",
@@ -615,7 +638,7 @@ export function AdminPanel({
           capturesUsed: 0,
           captureLimit: caps,
           promptsUsed: 0,
-          promptLimit: caps,
+          promptLimit: prompts,
           expiresAt: record.expiresAt,
           blockedReason: null,
         },
@@ -623,14 +646,17 @@ export function AdminPanel({
       setGeneratedCreds({
         label: record.label,
         email: record.email,
+        phone: record.phone,
         password,
         token: record.token,
         planType: "Demo",
         minutes: mins,
+        promptLimit: prompts,
         captureLimit: caps,
         isDemo: true,
       });
       setDemoLabel("");
+      setDemoPhone("");
       setCreatingDemo(false);
       void fetchAccounts();
       return;
@@ -643,8 +669,10 @@ export function AdminPanel({
         headers: adminHeaders,
         body: JSON.stringify({
           label: resolvedLabel,
+          phone: resolvedPhone,
           accountType: "DEMO",
           minutes: mins,
+          promptLimit: prompts,
           captureLimit: caps,
           expiryHours: expHrs,
         }),
@@ -662,16 +690,19 @@ export function AdminPanel({
       setGeneratedCreds({
         label: data.account.label,
         email: data.account.email,
+        phone: data.account.phone,
         password: data.generatedPassword || "(hidden)",
         token: data.account.token,
         planType: data.account.planType,
         minutes: Math.round(data.account.remainingSeconds / 60),
+        promptLimit: data.account.promptLimit,
         captureLimit: data.account.captureLimit,
         isDemo: true,
       });
       setDemoLabel("");
+      setDemoPhone("");
       setBannerNotice(
-        `Demo ID created for ${data.account.label} (${mins}m · ${caps} captures).`
+        `Demo ID created for ${data.account.label} (${mins}m · ${prompts} prompts · ${caps} captures).`
       );
       await fetchAccounts();
     } catch (err) {
@@ -695,8 +726,11 @@ export function AdminPanel({
     setErrorNotice(null);
     setBannerNotice(null);
 
-    const mins = Math.max(1, Number(newUserMinutes) || 240);
-    const caps = Math.max(1, Number(newUserCaptures) || 80);
+    const mins = Math.max(0, Math.floor(Number.isFinite(newUserMinutes) ? newUserMinutes : 240));
+    const prompts = Math.max(0, Math.floor(Number.isFinite(newUserPrompts) ? newUserPrompts : 80));
+    const caps = Math.max(0, Math.floor(Number.isFinite(newUserCaptures) ? newUserCaptures : 80));
+    const cleanPhone = newUserPhone.trim();
+    const cleanPayerPhone = newUserPayerPhone.trim();
 
     if (!backendAvailable) {
       const token = generateLocalToken();
@@ -710,6 +744,10 @@ export function AdminPanel({
         token,
         label: newUserName.trim(),
         email,
+        phone: cleanPhone,
+        payerPhone: cleanPayerPhone || (newUserPayment === "Paid" ? cleanPhone : ""),
+        paymentMethod: newUserPayment === "Paid" ? "Admin Confirmed" : "",
+        paidAt: newUserPayment === "Paid" ? new Date().toISOString() : null,
         accountType: isDemo ? "DEMO" : "REGULAR",
         planType: newUserPlan,
         paymentStatus: newUserPayment,
@@ -719,7 +757,8 @@ export function AdminPanel({
         capturesUsed: 0,
         captureLimit: caps,
         promptsUsed: 0,
-        promptLimit: caps,
+        promptLimit: prompts,
+        customQuotaSet: true,
         createdAt: new Date().toISOString(),
         expiresAt: new Date(Date.now() + 48 * 3600 * 1000).toISOString(),
         lastActiveAt: null,
@@ -735,6 +774,8 @@ export function AdminPanel({
           token: record.token,
           label: record.label,
           email: record.email,
+          phone: record.phone,
+          payerPhone: record.payerPhone,
           accountType: record.accountType,
           planTier: newUserPayment === "Paid" ? "pro" : "free_trial",
           planType: record.planType,
@@ -745,7 +786,7 @@ export function AdminPanel({
           capturesUsed: 0,
           captureLimit: caps,
           promptsUsed: 0,
-          promptLimit: caps,
+          promptLimit: prompts,
           expiresAt: record.expiresAt,
           blockedReason: null,
         },
@@ -753,16 +794,20 @@ export function AdminPanel({
       setGeneratedCreds({
         label: record.label,
         email: record.email,
+        phone: record.phone,
         password,
         token: record.token,
         planType: record.planType,
         minutes: mins,
+        promptLimit: prompts,
         captureLimit: caps,
         isDemo,
       });
       setShowCreateUserModal(false);
       setNewUserName("");
       setNewUserEmail("");
+      setNewUserPhone("");
+      setNewUserPayerPhone("");
       setNewUserPassword("");
       setCreatingUser(false);
       void fetchAccounts();
@@ -777,10 +822,13 @@ export function AdminPanel({
         body: JSON.stringify({
           label: newUserName.trim(),
           email: newUserEmail.trim(),
+          phone: cleanPhone,
+          payerPhone: cleanPayerPhone,
           password: newUserPassword.trim(),
           planType: newUserPlan,
           paymentStatus: newUserPayment,
           minutes: mins,
+          promptLimit: prompts,
           captureLimit: caps,
           expiryHours: 48,
         }),
@@ -800,16 +848,20 @@ export function AdminPanel({
       setGeneratedCreds({
         label: data.account.label,
         email: data.account.email,
+        phone: data.account.phone,
         password: data.generatedPassword || "(set)",
         token: data.account.token,
         planType: data.account.planType,
         minutes: Math.round(data.account.remainingSeconds / 60),
+        promptLimit: data.account.promptLimit,
         captureLimit: data.account.captureLimit,
         isDemo: data.account.accountType === "DEMO",
       });
       setShowCreateUserModal(false);
       setNewUserName("");
       setNewUserEmail("");
+      setNewUserPhone("");
+      setNewUserPayerPhone("");
       setNewUserPassword("");
       setBannerNotice(
         `User "${data.account.label}" created with 48h token ${data.account.token}.`
@@ -824,12 +876,16 @@ export function AdminPanel({
     }
   };
 
-  // Inline quota mutation (+time, +captures, resetUsed)
+  // Inline quota mutation (+time, -time, set 0, +prompts, -prompts, set 0, +captures, -captures, set 0, resetUsed)
   const handleAdjustQuotas = async (
     token: string,
     patch: {
       deltaMinutes?: number;
+      setMinutes?: number;
       deltaCaptures?: number;
+      setCaptures?: number;
+      deltaPrompts?: number;
+      setPrompts?: number;
       resetUsed?: boolean;
     },
     successLabel: string
@@ -841,25 +897,36 @@ export function AdminPanel({
       const all = readLocalAdminRecords().map((acc) => {
         if (acc.token !== token) return acc;
         const nextSec =
-          typeof patch.deltaMinutes === "number"
-            ? Math.max(0, acc.remainingSeconds + patch.deltaMinutes * 60)
-            : acc.remainingSeconds;
+          typeof patch.setMinutes === "number"
+            ? Math.max(0, Math.round(patch.setMinutes) * 60)
+            : typeof patch.deltaMinutes === "number"
+              ? Math.max(0, acc.remainingSeconds + Math.round(patch.deltaMinutes) * 60)
+              : acc.remainingSeconds;
         const nextCap =
-          typeof patch.deltaCaptures === "number"
-            ? Math.max(0, acc.captureLimit + patch.deltaCaptures)
-            : acc.captureLimit;
+          typeof patch.setCaptures === "number"
+            ? Math.max(0, Math.round(patch.setCaptures))
+            : typeof patch.deltaCaptures === "number"
+              ? Math.max(0, acc.captureLimit + Math.round(patch.deltaCaptures))
+              : acc.captureLimit;
         const nextPrompt =
-          typeof patch.deltaCaptures === "number" && patch.deltaCaptures > 0
-            ? Math.max(nextCap, acc.promptLimit + patch.deltaCaptures)
-            : acc.promptLimit;
-        return {
+          typeof patch.setPrompts === "number"
+            ? Math.max(0, Math.round(patch.setPrompts))
+            : typeof patch.deltaPrompts === "number"
+              ? Math.max(0, acc.promptLimit + Math.round(patch.deltaPrompts))
+              : acc.promptLimit;
+        const nextRecord = {
           ...acc,
           remainingSeconds: nextSec,
           captureLimit: nextCap,
           promptLimit: nextPrompt,
           capturesUsed: patch.resetUsed ? 0 : acc.capturesUsed,
           promptsUsed: patch.resetUsed ? 0 : acc.promptsUsed,
+          customQuotaSet: true,
         };
+        if (quotaModalAccount && quotaModalAccount.token === token) {
+          setQuotaModalAccount(nextRecord);
+        }
+        return nextRecord;
       });
       writeLocalAdminRecords(all);
       setBannerNotice(successLabel);
@@ -900,13 +967,21 @@ export function AdminPanel({
     }
   };
 
-  // 1-Click Mark Payment Paid / Pending
+  // Mark Payment Paid / Pending with optional Payer Phone / UPI confirmation
   const handleTogglePayment = async (
     account: AdminAccountRecord,
-    nextPayment: PaymentStatus
+    nextPayment: PaymentStatus,
+    meta?: {
+      payerPhone?: string;
+      paymentMethod?: string;
+      paidAmount?: number;
+    }
   ) => {
     setBusyToken(account.token);
     setErrorNotice(null);
+
+    const cleanPayerPhone = (meta?.payerPhone ?? "").trim();
+    const cleanMethod = (meta?.paymentMethod ?? "").trim();
 
     if (!backendAvailable) {
       const all = readLocalAdminRecords().map((acc) => {
@@ -915,26 +990,42 @@ export function AdminPanel({
           return {
             ...acc,
             paymentStatus: "Paid" as PaymentStatus,
+            payerPhone: cleanPayerPhone || acc.payerPhone || acc.phone || "",
+            paymentMethod: cleanMethod || acc.paymentMethod || "Admin Confirmed",
+            paidAmount:
+              typeof meta?.paidAmount === "number" ? meta.paidAmount : acc.paidAmount,
+            paidAt: acc.paidAt || new Date().toISOString(),
             planType:
               acc.planType === "Starter" || acc.planType === "Demo"
                 ? ("Pro Plan" as PlanType)
                 : acc.planType,
             accountType: "REGULAR" as const,
             status: "Active" as AccountStatus,
-            remainingSeconds: Math.max(acc.remainingSeconds, 240 * 60),
-            captureLimit: Math.max(acc.captureLimit, 80),
-            promptLimit: Math.max(acc.promptLimit, 80),
+            remainingSeconds: acc.customQuotaSet
+              ? acc.remainingSeconds
+              : Math.max(acc.remainingSeconds, 240 * 60),
+            captureLimit: acc.customQuotaSet
+              ? acc.captureLimit
+              : Math.max(acc.captureLimit, 80),
+            promptLimit: acc.customQuotaSet
+              ? acc.promptLimit
+              : Math.max(acc.promptLimit, 80),
           };
         }
-        return { ...acc, paymentStatus: "Pending" as PaymentStatus };
+        return {
+          ...acc,
+          paymentStatus: "Pending" as PaymentStatus,
+          paidAt: null,
+        };
       });
       writeLocalAdminRecords(all);
       setBannerNotice(
         nextPayment === "Paid"
-          ? `${account.label} marked PAID / PRO — credits unlocked.`
+          ? `${account.label} marked PAID / PRO${cleanPayerPhone ? ` (📞 ${cleanPayerPhone})` : ""}.`
           : `${account.label} marked Pending.`
       );
       setBusyToken(null);
+      setPaymentModalAccount(null);
       await fetchAccounts();
       return;
     }
@@ -946,7 +1037,12 @@ export function AdminPanel({
           method: "PATCH",
           credentials: "include",
           headers: adminHeaders,
-          body: JSON.stringify({ paymentStatus: nextPayment }),
+          body: JSON.stringify({
+            paymentStatus: nextPayment,
+            ...(cleanPayerPhone ? { payerPhone: cleanPayerPhone } : {}),
+            ...(cleanMethod ? { paymentMethod: cleanMethod } : {}),
+            ...(typeof meta?.paidAmount === "number" ? { paidAmount: meta.paidAmount } : {}),
+          }),
         }
       );
       const data = (await resp.json()) as { ok?: boolean; error?: string };
@@ -955,9 +1051,10 @@ export function AdminPanel({
       }
       setBannerNotice(
         nextPayment === "Paid"
-          ? `${account.label} marked PAID / PRO — full credits unlocked.`
+          ? `${account.label} marked PAID / PRO${cleanPayerPhone ? ` (📞 ${cleanPayerPhone})` : ""} — full credits unlocked.`
           : `${account.label} payment set to Pending.`
       );
+      setPaymentModalAccount(null);
       await fetchAccounts();
     } catch (err) {
       setErrorNotice(
@@ -1658,25 +1755,38 @@ export function AdminPanel({
             onSubmit={handleCreateDemoId}
             className="grid gap-3 md:grid-cols-12 items-end"
           >
-            <label className="md:col-span-3 space-y-1">
+            <label className="md:col-span-2 space-y-1">
               <span className="text-[11px] font-medium text-zinc-400">
-                Label / Prospect Name (optional)
+                Label / Name (opt.)
               </span>
               <input
                 type="text"
                 value={demoLabel}
                 onChange={(e) => setDemoLabel(e.target.value)}
-                placeholder="e.g. Rahul Live Demo"
+                placeholder="Rahul Demo"
                 className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
               />
             </label>
 
-            <div className="md:col-span-3 space-y-1">
+            <label className="md:col-span-2 space-y-1">
               <span className="text-[11px] font-medium text-zinc-400">
-                Session Time (mins)
+                Phone (optional)
               </span>
-              <div className="flex items-center gap-1.5">
-                {[15, 30, 60].map((m) => (
+              <input
+                type="tel"
+                value={demoPhone}
+                onChange={(e) => setDemoPhone(e.target.value)}
+                placeholder="+91 9876543210"
+                className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
+              />
+            </label>
+
+            <div className="md:col-span-2 space-y-1">
+              <span className="text-[11px] font-medium text-zinc-400">
+                Session Mins (0+)
+              </span>
+              <div className="flex items-center gap-1">
+                {[15, 30].map((m) => (
                   <button
                     key={m}
                     type="button"
@@ -1692,27 +1802,58 @@ export function AdminPanel({
                 ))}
                 <input
                   type="number"
-                  min={1}
+                  min={0}
                   max={43200}
                   value={demoMinutes}
                   onChange={(e) => setDemoMinutes(Number(e.target.value))}
                   aria-label="Custom demo minutes"
-                  className="w-20 rounded-lg border border-white/10 bg-[#0a0a0a] px-2.5 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
+                  className="w-16 rounded-lg border border-white/10 bg-[#0a0a0a] px-2 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="md:col-span-3 space-y-1">
+            <div className="md:col-span-2 space-y-1">
               <span className="text-[11px] font-medium text-zinc-400">
-                Screenshot Limit
+                Questions (0+)
               </span>
-              <div className="flex items-center gap-1.5">
-                {[10, 20].map((c) => (
+              <div className="flex items-center gap-1">
+                {[0, 15].map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => setDemoPrompts(p)}
+                    className={`rounded-lg border px-2 py-2 text-[11px] font-semibold cursor-pointer ${
+                      demoPrompts === p
+                        ? "border-[#b4f416] bg-[#b4f416]/15 text-[#b4f416]"
+                        : "border-white/10 bg-[#0a0a0a] text-zinc-300 hover:border-white/25"
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+                <input
+                  type="number"
+                  min={0}
+                  max={5000}
+                  value={demoPrompts}
+                  onChange={(e) => setDemoPrompts(Number(e.target.value))}
+                  aria-label="Custom demo question prompts"
+                  className="w-16 rounded-lg border border-white/10 bg-[#0a0a0a] px-2 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="md:col-span-2 space-y-1">
+              <span className="text-[11px] font-medium text-zinc-400">
+                Screenshots (0+)
+              </span>
+              <div className="flex items-center gap-1">
+                {[0, 15].map((c) => (
                   <button
                     key={c}
                     type="button"
                     onClick={() => setDemoCaptures(c)}
-                    className={`rounded-lg border px-2.5 py-2 text-[11px] font-semibold cursor-pointer ${
+                    className={`rounded-lg border px-2 py-2 text-[11px] font-semibold cursor-pointer ${
                       demoCaptures === c
                         ? "border-[#b4f416] bg-[#b4f416]/15 text-[#b4f416]"
                         : "border-white/10 bg-[#0a0a0a] text-zinc-300 hover:border-white/25"
@@ -1723,22 +1864,22 @@ export function AdminPanel({
                 ))}
                 <input
                   type="number"
-                  min={1}
+                  min={0}
                   max={5000}
                   value={demoCaptures}
                   onChange={(e) => setDemoCaptures(Number(e.target.value))}
                   aria-label="Custom demo screenshot captures"
-                  className="w-20 rounded-lg border border-white/10 bg-[#0a0a0a] px-2.5 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
+                  className="w-16 rounded-lg border border-white/10 bg-[#0a0a0a] px-2 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="md:col-span-3 flex items-center gap-2">
+            <div className="md:col-span-2 flex items-center gap-1.5">
               <select
                 value={demoExpiryHours}
                 onChange={(e) => setDemoExpiryHours(Number(e.target.value))}
                 aria-label="Demo expiry duration"
-                className="rounded-lg border border-white/10 bg-[#0a0a0a] px-2.5 py-2 text-xs text-zinc-200 focus:border-[#b4f416] focus:outline-none cursor-pointer"
+                className="rounded-lg border border-white/10 bg-[#0a0a0a] px-2 py-2 text-xs text-zinc-200 focus:border-[#b4f416] focus:outline-none cursor-pointer"
               >
                 <option value={6}>6h</option>
                 <option value={24}>24h</option>
@@ -1747,10 +1888,10 @@ export function AdminPanel({
               <button
                 type="submit"
                 disabled={creatingDemo}
-                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#b4f416] px-4 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] transition-colors cursor-pointer disabled:opacity-60"
+                className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-[#b4f416] px-3 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] transition-colors cursor-pointer disabled:opacity-60"
               >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>{creatingDemo ? "Creating..." : "Create Demo ID"}</span>
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>{creatingDemo ? "..." : "Create Demo"}</span>
               </button>
             </div>
           </form>
@@ -1776,25 +1917,26 @@ export function AdminPanel({
               ))}
             </div>
 
-            <div className="relative w-full sm:w-72">
+            <div className="relative w-full sm:w-80">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search email, name, token..."
+                placeholder="Search email, phone, name, token..."
                 className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] py-2 pl-9 pr-3 text-xs text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
               />
             </div>
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1040px] text-left text-xs">
+            <table className="w-full min-w-[1260px] text-left text-xs">
               <thead>
                 <tr className="border-b border-white/[0.08] bg-[#0d0d0d] font-mono text-[10px] uppercase tracking-wider text-zinc-400">
                   <th className="px-4 py-3">User Info</th>
                   <th className="px-4 py-3">Auth Token</th>
                   <th className="px-4 py-3">Session Time</th>
+                  <th className="px-4 py-3">Question Prompts</th>
                   <th className="px-4 py-3">Screenshot Credits</th>
                   <th className="px-4 py-3">Payment Status</th>
                   <th className="px-4 py-3 text-right">Actions</th>
@@ -1804,13 +1946,13 @@ export function AdminPanel({
                 {accounts.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-5 py-12 text-center text-zinc-500"
                     >
                       No accounts match this filter yet. Use{" "}
                       <strong className="text-zinc-300">Create New User ID</strong>{" "}
                       or{" "}
-                      <strong className="text-zinc-300">Create Demo ID</strong>{" "}
+                      <strong className="text-zinc-300">Create Demo</strong>{" "}
                       above to provision credentials.
                     </td>
                   </tr>
@@ -1822,13 +1964,14 @@ export function AdminPanel({
                     );
                     const isBusy = busyToken === acc.token;
                     const isPaid = acc.paymentStatus === "Paid";
+                    const payerDisplay = acc.payerPhone || acc.phone || "";
 
                     return (
                       <tr
                         key={acc.token}
                         className="hover:bg-white/[0.02] transition-colors align-top"
                       >
-                        {/* User Info */}
+                        {/* User Info (Name, Email, Phone) */}
                         <td className="px-4 py-3.5 space-y-1">
                           <div className="flex items-center gap-2">
                             <span className="font-semibold text-white">
@@ -1847,6 +1990,12 @@ export function AdminPanel({
                           <p className="font-mono text-[11px] text-zinc-400">
                             {acc.email || "—"}
                           </p>
+                          {(acc.phone || acc.payerPhone) && (
+                            <p className="inline-flex items-center gap-1 font-mono text-[11px] text-zinc-300">
+                              <Phone className="h-3 w-3 text-[#b4f416]" />
+                              <span>{acc.phone || acc.payerPhone}</span>
+                            </p>
+                          )}
                           <div className="flex items-center gap-2 pt-0.5">
                             <span
                               className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -1901,7 +2050,7 @@ export function AdminPanel({
                           </div>
                         </td>
 
-                        {/* Remaining Time + Quick Add */}
+                        {/* Column A: Session Time (+2m, +5m, +30m, -5m, 0, Custom) */}
                         <td className="px-4 py-3.5 space-y-1.5">
                           <div className="font-mono text-sm font-bold tabular-nums text-white">
                             {minsLeft}{" "}
@@ -1911,9 +2060,10 @@ export function AdminPanel({
                           </div>
                           <div className="flex flex-wrap items-center gap-1">
                             {[
+                              { label: "+2m", delta: 2 },
+                              { label: "+5m", delta: 5 },
                               { label: "+30m", delta: 30 },
-                              { label: "+60m", delta: 60 },
-                              { label: "+240m", delta: 240 },
+                              { label: "-5m", delta: -5 },
                             ].map((btn) => (
                               <button
                                 key={btn.label}
@@ -1923,10 +2073,14 @@ export function AdminPanel({
                                   void handleAdjustQuotas(
                                     acc.token,
                                     { deltaMinutes: btn.delta },
-                                    `Added ${btn.label} to ${acc.label}.`
+                                    `Adjusted time by ${btn.label} for ${acc.label}.`
                                   )
                                 }
-                                className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#b4f416] hover:border-[#b4f416]/60 hover:bg-[#b4f416]/10 cursor-pointer disabled:opacity-40"
+                                className={`rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] font-semibold cursor-pointer disabled:opacity-40 ${
+                                  btn.delta < 0
+                                    ? "text-rose-300 hover:border-rose-400/50 hover:bg-rose-500/10"
+                                    : "text-[#b4f416] hover:border-[#b4f416]/60 hover:bg-[#b4f416]/10"
+                                }`}
                               >
                                 {btn.label}
                               </button>
@@ -1934,9 +2088,25 @@ export function AdminPanel({
                             <button
                               type="button"
                               disabled={isBusy}
+                              title="Set session timer to 0 minutes"
+                              onClick={() =>
+                                void handleAdjustQuotas(
+                                  acc.token,
+                                  { setMinutes: 0 },
+                                  `Set session time to 0m for ${acc.label}.`
+                                )
+                              }
+                              className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] text-amber-300 hover:border-amber-400/50 cursor-pointer disabled:opacity-40"
+                            >
+                              Set 0
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
                               onClick={() => {
                                 setQuotaModalAccount(acc);
                                 setCustomMinutesDelta("60");
+                                setCustomPromptsDelta("25");
                                 setCustomCapturesDelta("20");
                               }}
                               className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white cursor-pointer"
@@ -1946,33 +2116,151 @@ export function AdminPanel({
                           </div>
                         </td>
 
-                        {/* Screenshot Credits + Quick Add + Reset */}
+                        {/* Column B: Question Prompts (Voice/Text AI Answers) */}
                         <td className="px-4 py-3.5 space-y-1.5">
                           <div className="font-mono text-sm font-bold tabular-nums text-white">
-                            {acc.capturesUsed}{" "}
-                            <span className="text-zinc-500">/</span>{" "}
-                            <span className="text-[#b4f416]">
-                              {acc.captureLimit}
-                            </span>
+                            {acc.promptLimit === 0 ? (
+                              <span className="inline-flex items-center rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 border border-amber-500/30">
+                                Disabled (0)
+                              </span>
+                            ) : (
+                              <>
+                                {acc.promptsUsed}{" "}
+                                <span className="text-zinc-500">/</span>{" "}
+                                <span className="text-[#b4f416]">
+                                  {acc.promptLimit}
+                                </span>
+                              </>
+                            )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1">
-                            {[20, 50, 80].map((delta) => (
+                            {[
+                              { label: "+10", delta: 10 },
+                              { label: "+50", delta: 50 },
+                              { label: "-10", delta: -10 },
+                            ].map((btn) => (
                               <button
-                                key={delta}
+                                key={btn.label}
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() =>
                                   void handleAdjustQuotas(
                                     acc.token,
-                                    { deltaCaptures: delta },
-                                    `Added +${delta} screenshot credits to ${acc.label}.`
+                                    { deltaPrompts: btn.delta },
+                                    `Adjusted question prompts by ${btn.label} for ${acc.label}.`
                                   )
                                 }
-                                className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-200 hover:border-[#b4f416]/60 hover:text-[#b4f416] cursor-pointer disabled:opacity-40"
+                                className={`rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] font-semibold cursor-pointer disabled:opacity-40 ${
+                                  btn.delta < 0
+                                    ? "text-rose-300 hover:border-rose-400/50 hover:bg-rose-500/10"
+                                    : "text-zinc-200 hover:border-[#b4f416]/60 hover:text-[#b4f416]"
+                                }`}
                               >
-                                +{delta}
+                                {btn.label}
                               </button>
                             ))}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              title="Disable question generation (Set 0)"
+                              onClick={() =>
+                                void handleAdjustQuotas(
+                                  acc.token,
+                                  { setPrompts: 0 },
+                                  `Disabled question prompts (0) for ${acc.label}.`
+                                )
+                              }
+                              className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] text-amber-300 hover:border-amber-400/50 cursor-pointer disabled:opacity-40"
+                            >
+                              Set 0
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setQuotaModalAccount(acc);
+                                setCustomMinutesDelta("60");
+                                setCustomPromptsDelta("25");
+                                setCustomCapturesDelta("20");
+                              }}
+                              className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white cursor-pointer"
+                            >
+                              Custom
+                            </button>
+                          </div>
+                        </td>
+
+                        {/* Column C: Screenshot Credits (Alt+S) */}
+                        <td className="px-4 py-3.5 space-y-1.5">
+                          <div className="font-mono text-sm font-bold tabular-nums text-white">
+                            {acc.captureLimit === 0 ? (
+                              <span className="inline-flex items-center rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 border border-amber-500/30">
+                                Disabled (0)
+                              </span>
+                            ) : (
+                              <>
+                                {acc.capturesUsed}{" "}
+                                <span className="text-zinc-500">/</span>{" "}
+                                <span className="text-[#b4f416]">
+                                  {acc.captureLimit}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {[
+                              { label: "+10", delta: 10 },
+                              { label: "+50", delta: 50 },
+                              { label: "-10", delta: -10 },
+                            ].map((btn) => (
+                              <button
+                                key={btn.label}
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void handleAdjustQuotas(
+                                    acc.token,
+                                    { deltaCaptures: btn.delta },
+                                    `Adjusted screenshot credits by ${btn.label} for ${acc.label}.`
+                                  )
+                                }
+                                className={`rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] font-semibold cursor-pointer disabled:opacity-40 ${
+                                  btn.delta < 0
+                                    ? "text-rose-300 hover:border-rose-400/50 hover:bg-rose-500/10"
+                                    : "text-zinc-200 hover:border-[#b4f416]/60 hover:text-[#b4f416]"
+                                }`}
+                              >
+                                {btn.label}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              title="Disable screen capture (Set 0)"
+                              onClick={() =>
+                                void handleAdjustQuotas(
+                                  acc.token,
+                                  { setCaptures: 0 },
+                                  `Disabled screenshot credits (0) for ${acc.label}.`
+                                )
+                              }
+                              className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 font-mono text-[10px] text-amber-300 hover:border-amber-400/50 cursor-pointer disabled:opacity-40"
+                            >
+                              Set 0
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => {
+                                setQuotaModalAccount(acc);
+                                setCustomMinutesDelta("60");
+                                setCustomPromptsDelta("25");
+                                setCustomCapturesDelta("20");
+                              }}
+                              className="rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white cursor-pointer"
+                            >
+                              Custom
+                            </button>
                             <button
                               type="button"
                               disabled={isBusy}
@@ -1981,7 +2269,7 @@ export function AdminPanel({
                                 void handleAdjustQuotas(
                                   acc.token,
                                   { resetUsed: true },
-                                  `Reset used captures to 0 for ${acc.label}.`
+                                  `Reset used captures & prompts to 0 for ${acc.label}.`
                                 )
                               }
                               className="inline-flex items-center gap-0.5 rounded border border-white/10 bg-[#0a0a0a] px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white cursor-pointer disabled:opacity-40"
@@ -1992,8 +2280,8 @@ export function AdminPanel({
                           </div>
                         </td>
 
-                        {/* Payment Status + 1-Click Mark Payment Done */}
-                        <td className="px-4 py-3.5 space-y-2">
+                        {/* Payment Status + Payer Source + Mark Payment Done */}
+                        <td className="px-4 py-3.5 space-y-1.5">
                           <span
                             className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold uppercase ${
                               isPaid
@@ -2003,16 +2291,39 @@ export function AdminPanel({
                           >
                             {isPaid ? "PAID / PRO" : "PENDING"}
                           </span>
+                          <p
+                            className={`font-mono text-[11px] ${
+                              isPaid ? "text-emerald-400" : "text-amber-300"
+                            }`}
+                          >
+                            {isPaid
+                              ? payerDisplay
+                                ? `📞 ${payerDisplay} • Paid`
+                                : "Verified • Paid"
+                              : "No payment received"}
+                          </p>
+                          {(isPaid && (acc.paymentMethod || typeof acc.paidAmount === "number")) && (
+                            <p className="font-mono text-[10px] text-zinc-500">
+                              {acc.paymentMethod || "Confirmed"}
+                              {typeof acc.paidAmount === "number" ? ` • ₹${acc.paidAmount}` : ""}
+                            </p>
+                          )}
                           <div>
                             <button
                               type="button"
                               disabled={isBusy}
-                              onClick={() =>
-                                void handleTogglePayment(
-                                  acc,
-                                  isPaid ? "Pending" : "Paid"
-                                )
-                              }
+                              onClick={() => {
+                                if (isPaid) {
+                                  void handleTogglePayment(acc, "Pending");
+                                } else {
+                                  setPaymentModalAccount(acc);
+                                  setPaymentModalPhone(acc.payerPhone || acc.phone || "");
+                                  setPaymentModalMethod(acc.paymentMethod || "UPI / Razorpay");
+                                  setPaymentModalAmount(
+                                    typeof acc.paidAmount === "number" ? String(acc.paidAmount) : ""
+                                  );
+                                }
+                              }}
                               className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-40 ${
                                 isPaid
                                   ? "border border-white/10 bg-[#0a0a0a] text-zinc-300 hover:text-white"
@@ -2159,6 +2470,19 @@ export function AdminPanel({
 
                 <label className="space-y-1">
                   <span className="text-xs font-medium text-zinc-300">
+                    Phone Number (Optional)
+                  </span>
+                  <input
+                    type="tel"
+                    value={newUserPhone}
+                    onChange={(e) => setNewUserPhone(e.target.value)}
+                    placeholder="+91 9876543210"
+                    className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-zinc-300">
                     Password (auto if blank)
                   </span>
                   <input
@@ -2166,6 +2490,19 @@ export function AdminPanel({
                     value={newUserPassword}
                     onChange={(e) => setNewUserPassword(e.target.value)}
                     placeholder="Leave blank to auto-generate"
+                    className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-zinc-300">
+                    Payer Phone / UPI (Optional)
+                  </span>
+                  <input
+                    type="text"
+                    value={newUserPayerPhone}
+                    onChange={(e) => setNewUserPayerPhone(e.target.value)}
+                    placeholder="UPI or payer phone"
                     className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
                   />
                 </label>
@@ -2181,16 +2518,20 @@ export function AdminPanel({
                       setNewUserPlan(plan);
                       if (plan === "Demo") {
                         setNewUserMinutes(30);
+                        setNewUserPrompts(15);
                         setNewUserCaptures(15);
                         setNewUserPayment("Pending");
                       } else if (plan === "Starter") {
                         setNewUserMinutes(60);
+                        setNewUserPrompts(30);
                         setNewUserCaptures(30);
                       } else if (plan === "Pro Plan") {
                         setNewUserMinutes(240);
+                        setNewUserPrompts(80);
                         setNewUserCaptures(80);
                       } else if (plan === "Unlimited") {
                         setNewUserMinutes(1440);
+                        setNewUserPrompts(500);
                         setNewUserCaptures(500);
                       }
                     }}
@@ -2219,33 +2560,49 @@ export function AdminPanel({
                   </select>
                 </label>
 
-                <label className="space-y-1">
-                  <span className="text-xs font-medium text-zinc-300">
-                    Initial Session Time (Minutes)
-                  </span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={43200}
-                    value={newUserMinutes}
-                    onChange={(e) => setNewUserMinutes(Number(e.target.value))}
-                    className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 font-mono text-sm text-white focus:border-[#b4f416] focus:outline-none"
-                  />
-                </label>
+                <div className="grid grid-cols-3 gap-2 sm:col-span-2">
+                  <label className="space-y-1">
+                    <span className="text-xs font-medium text-zinc-300">
+                      Minutes (0+)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={43200}
+                      value={newUserMinutes}
+                      onChange={(e) => setNewUserMinutes(Number(e.target.value))}
+                      className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 font-mono text-sm text-white focus:border-[#b4f416] focus:outline-none"
+                    />
+                  </label>
 
-                <label className="space-y-1">
-                  <span className="text-xs font-medium text-zinc-300">
-                    Screenshot &amp; Prompt Quota
-                  </span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={50000}
-                    value={newUserCaptures}
-                    onChange={(e) => setNewUserCaptures(Number(e.target.value))}
-                    className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 font-mono text-sm text-white focus:border-[#b4f416] focus:outline-none"
-                  />
-                </label>
+                  <label className="space-y-1">
+                    <span className="text-xs font-medium text-zinc-300">
+                      Questions (0=Off)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50000}
+                      value={newUserPrompts}
+                      onChange={(e) => setNewUserPrompts(Number(e.target.value))}
+                      className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 font-mono text-sm text-white focus:border-[#b4f416] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="text-xs font-medium text-zinc-300">
+                      Screenshots (0=Off)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50000}
+                      value={newUserCaptures}
+                      onChange={(e) => setNewUserCaptures(Number(e.target.value))}
+                      className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 font-mono text-sm text-white focus:border-[#b4f416] focus:outline-none"
+                    />
+                  </label>
+                </div>
               </div>
 
               <div className="flex items-center justify-end gap-2.5 border-t border-white/[0.08] pt-4">
@@ -2313,7 +2670,7 @@ export function AdminPanel({
                     type="number"
                     value={customMinutesDelta}
                     onChange={(e) => setCustomMinutesDelta(e.target.value)}
-                    placeholder="e.g. 90 or -30"
+                    placeholder="e.g. 60 or -15"
                     className="flex-1 rounded-lg border border-white/10 bg-[#111111] px-3 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
                   />
                   <button
@@ -2324,12 +2681,75 @@ export function AdminPanel({
                       void handleAdjustQuotas(
                         quotaModalAccount.token,
                         { deltaMinutes: num },
-                        `${num > 0 ? "Added" : "Adjusted"} ${num} mins for ${quotaModalAccount.label}.`
+                        `${num > 0 ? "Added" : "Subtracted"} ${num} mins for ${quotaModalAccount.label}.`
                       );
                     }}
-                    className="rounded-lg bg-[#b4f416] px-3.5 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] cursor-pointer"
+                    className="rounded-lg bg-[#b4f416] px-3 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] cursor-pointer"
                   >
                     Apply Time
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleAdjustQuotas(
+                        quotaModalAccount.token,
+                        { setMinutes: 0 },
+                        `Set session time to 0 mins for ${quotaModalAccount.label}.`
+                      )
+                    }
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    Set 0
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-[#0a0a0a] p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                    <MessageSquare className="h-3.5 w-3.5 text-[#b4f416]" />
+                    <span>Adjust Question Prompts</span>
+                  </span>
+                  <span className="font-mono text-xs font-bold text-white">
+                    {quotaModalAccount.promptsUsed} /{" "}
+                    {quotaModalAccount.promptLimit}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    value={customPromptsDelta}
+                    onChange={(e) => setCustomPromptsDelta(e.target.value)}
+                    placeholder="e.g. 25 or -10"
+                    className="flex-1 rounded-lg border border-white/10 bg-[#111111] px-3 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const num = Number(customPromptsDelta);
+                      if (!Number.isFinite(num) || num === 0) return;
+                      void handleAdjustQuotas(
+                        quotaModalAccount.token,
+                        { deltaPrompts: num },
+                        `${num > 0 ? "Added" : "Subtracted"} ${num} question prompts for ${quotaModalAccount.label}.`
+                      );
+                    }}
+                    className="rounded-lg bg-[#b4f416] px-3 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] cursor-pointer"
+                  >
+                    Apply
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleAdjustQuotas(
+                        quotaModalAccount.token,
+                        { setPrompts: 0 },
+                        `Disabled question prompts (0) for ${quotaModalAccount.label}.`
+                      )
+                    }
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    Set 0
                   </button>
                 </div>
               </div>
@@ -2361,12 +2781,25 @@ export function AdminPanel({
                       void handleAdjustQuotas(
                         quotaModalAccount.token,
                         { deltaCaptures: num },
-                        `${num > 0 ? "Added" : "Adjusted"} ${num} screenshot credits for ${quotaModalAccount.label}.`
+                        `${num > 0 ? "Added" : "Subtracted"} ${num} screenshot credits for ${quotaModalAccount.label}.`
                       );
                     }}
-                    className="rounded-lg bg-[#b4f416] px-3.5 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] cursor-pointer"
+                    className="rounded-lg bg-[#b4f416] px-3 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] cursor-pointer"
                   >
-                    Apply Credits
+                    Apply
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleAdjustQuotas(
+                        quotaModalAccount.token,
+                        { setCaptures: 0 },
+                        `Disabled screenshot credits (0) for ${quotaModalAccount.label}.`
+                      )
+                    }
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    Set 0
                   </button>
                 </div>
               </div>
@@ -2379,6 +2812,109 @@ export function AdminPanel({
                 className="rounded-lg border border-white/10 bg-[#0a0a0a] px-4 py-2 text-xs font-semibold text-zinc-300 hover:text-white cursor-pointer"
               >
                 Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MARK PAYMENT DONE CONFIRMATION MODAL (Payer Phone / UPI / Reference) */}
+      {paymentModalAccount && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#111111] p-6 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <CreditCard className="h-5 w-5 text-[#b4f416]" />
+                <div>
+                  <h2 className="text-sm font-bold text-white">
+                    Confirm Payment — {paymentModalAccount.label}
+                  </h2>
+                  <p className="font-mono text-[11px] text-zinc-400">
+                    {paymentModalAccount.email || paymentModalAccount.token}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPaymentModalAccount(null)}
+                className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5">
+              <label className="block space-y-1">
+                <span className="text-xs font-medium text-zinc-300">
+                  Payer Phone Number / UPI / Reference (optional)
+                </span>
+                <input
+                  type="text"
+                  value={paymentModalPhone}
+                  onChange={(e) => setPaymentModalPhone(e.target.value)}
+                  placeholder="e.g. +91 9876543210 or user@upi"
+                  className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-3">
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-zinc-300">
+                    Payment Method
+                  </span>
+                  <input
+                    type="text"
+                    value={paymentModalMethod}
+                    onChange={(e) => setPaymentModalMethod(e.target.value)}
+                    placeholder="UPI / Razorpay"
+                    className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 text-xs text-white focus:border-[#b4f416] focus:outline-none"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="text-xs font-medium text-zinc-300">
+                    Paid Amount (optional)
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={paymentModalAmount}
+                    onChange={(e) => setPaymentModalAmount(e.target.value)}
+                    placeholder="e.g. 799"
+                    className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3 py-2 font-mono text-xs text-white focus:border-[#b4f416] focus:outline-none"
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-white/[0.08] pt-4">
+              <button
+                type="button"
+                onClick={() => setPaymentModalAccount(null)}
+                className="rounded-lg border border-white/10 bg-[#0a0a0a] px-4 py-2 text-xs font-semibold text-zinc-300 hover:text-white cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyToken === paymentModalAccount.token}
+                onClick={() => {
+                  const parsedAmount = paymentModalAmount.trim()
+                    ? Number(paymentModalAmount)
+                    : undefined;
+                  void handleTogglePayment(paymentModalAccount, "Paid", {
+                    payerPhone: paymentModalPhone,
+                    paymentMethod: paymentModalMethod,
+                    paidAmount:
+                      typeof parsedAmount === "number" && Number.isFinite(parsedAmount)
+                        ? parsedAmount
+                        : undefined,
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#b4f416] px-4 py-2 text-xs font-bold text-[#0a0a0a] hover:bg-[#a3e012] cursor-pointer disabled:opacity-60"
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>Confirm Payment Done</span>
               </button>
             </div>
           </div>

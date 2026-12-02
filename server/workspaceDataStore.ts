@@ -512,3 +512,49 @@ export function verifyServerRazorpayPayment(params: {
 
   return { ok: true, order, invoice };
 }
+
+/**
+ * Fetches authentic Razorpay payment details (`contact` phone, `vpa` UPI, `method`, `email`, `amount`)
+ * when live `RAZORPAY_KEY_ID` + `RAZORPAY_KEY_SECRET` are configured. Never throws on failure.
+ */
+export async function fetchRazorpayPaymentDetails(paymentId: string): Promise<{
+  contact?: string;
+  vpa?: string;
+  method?: string;
+  email?: string;
+  paidAmount?: number;
+} | null> {
+  const cleanId = (paymentId || "").trim();
+  if (!cleanId || cleanId.startsWith("pay_test_")) return null;
+  const keyId = readCleanEnv("RAZORPAY_KEY_ID");
+  const keySecret = readCleanEnv("RAZORPAY_KEY_SECRET");
+  if (!keyId || !keySecret) return null;
+
+  try {
+    const auth = Buffer.from(`${keyId}:${keySecret}`).toString("base64");
+    const resp = await fetch(
+      `https://api.razorpay.com/v1/payments/${encodeURIComponent(cleanId)}`,
+      {
+        headers: { Authorization: `Basic ${auth}` },
+        signal: AbortSignal.timeout(2500),
+      }
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      contact?: string;
+      vpa?: string;
+      method?: string;
+      email?: string;
+      amount?: number;
+    };
+    return {
+      contact: typeof data.contact === "string" ? data.contact.trim() : undefined,
+      vpa: typeof data.vpa === "string" ? data.vpa.trim() : undefined,
+      method: typeof data.method === "string" ? data.method.trim() : undefined,
+      email: typeof data.email === "string" ? data.email.trim().toLowerCase() : undefined,
+      paidAmount: typeof data.amount === "number" ? Math.round(data.amount / 100) : undefined,
+    };
+  } catch {
+    return null;
+  }
+}

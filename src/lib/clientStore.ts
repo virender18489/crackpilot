@@ -566,6 +566,7 @@ export async function syncTokenToCloud(
   const payload = {
     token: cleanToken,
     email: storedUser?.email || tokenState.quota?.email || "",
+    phone: storedUser?.phone || tokenState.quota?.phone || "",
     userName: storedUser?.name || tokenState.quota?.label || "Candidate Session",
     plan: tokenState.quota?.planType || (isPro ? "Pro Plan" : "Free Trial"),
     planTier,
@@ -727,6 +728,7 @@ export async function hydrateWorkspaceState(
 export async function loginAccount(params: {
   email: string;
   name?: string;
+  phone?: string;
   password?: string;
   mode?: "signin" | "signup";
 }): Promise<UserAccount> {
@@ -739,6 +741,7 @@ export async function loginAccount(params: {
     body: JSON.stringify({
       email: cleanEmail,
       name: params.name?.trim(),
+      phone: params.phone?.trim(),
       password: params.password,
       mode: params.mode || "signin",
     }),
@@ -951,10 +954,12 @@ export async function verifySessionToken(submittedToken: string): Promise<{
     if (
       res.data.token.quota &&
       typeof res.data.token.quota.remainingSeconds === "number" &&
-      res.data.token.quota.remainingSeconds <= 0
+      res.data.token.quota.remainingSeconds <= 0 &&
+      res.data.token.quota.promptsUsed >= res.data.token.quota.promptLimit &&
+      res.data.token.quota.capturesUsed >= res.data.token.quota.captureLimit
     ) {
       throw new Error(
-        "This session token has expired or has no remaining session time."
+        "This session token has expired or has no remaining session time or credits."
       );
     }
     const readyToken: SessionTokenState = {
@@ -983,10 +988,12 @@ export async function verifySessionToken(submittedToken: string): Promise<{
     if (
       stored.quota &&
       typeof stored.quota.remainingSeconds === "number" &&
-      stored.quota.remainingSeconds <= 0
+      stored.quota.remainingSeconds <= 0 &&
+      stored.quota.promptsUsed >= stored.quota.promptLimit &&
+      stored.quota.capturesUsed >= stored.quota.captureLimit
     ) {
       throw new Error(
-        "This session token has expired or has no remaining session time."
+        "This session token has expired or has no remaining session time or credits."
       );
     }
     const createdAtMs = Date.parse(stored.createdAt);
@@ -1930,6 +1937,7 @@ export async function verifyRazorpayPayment(params: {
   razorpay_signature: string;
   token?: string;
   email?: string;
+  contactPhone?: string;
 }): Promise<VerifyRazorpayPaymentResponse> {
   const res = await tryApiJson<VerifyRazorpayPaymentResponse>(
     "/api/razorpay/verify-payment",

@@ -5,6 +5,7 @@ import path from "path";
 export interface StoredWorkspaceCredential {
   email: string;
   name: string;
+  phone?: string;
   passwordHash: string;
   resetTokenHash?: string;
   resetTokenExpiresAt?: number;
@@ -265,6 +266,7 @@ export function listUserAuthActivity(email?: string): AuthActivityLog[] {
 export function registerOrVerifyUserLogin(params: {
   email: string;
   name?: string;
+  phone?: string;
   password?: string;
   mode?: "signin" | "signup";
 }):
@@ -293,10 +295,16 @@ export function registerOrVerifyUserLogin(params: {
     if (!verifyPassword(rawPassword, existing.passwordHash)) {
       return { ok: false, status: 401, error: "Invalid email or password." };
     }
+    let dirty = false;
     if (params.name && params.name.trim()) {
       existing.name = params.name.trim();
-      saveDb(db);
+      dirty = true;
     }
+    if (params.phone && params.phone.trim() && !existing.phone) {
+      existing.phone = params.phone.trim().slice(0, 40);
+      dirty = true;
+    }
+    if (dirty) saveDb(db);
     return { ok: true, user: existing };
   }
 
@@ -323,6 +331,7 @@ export function registerOrVerifyUserLogin(params: {
       (params.name && params.name.trim()) ||
       key.split("@")[0] ||
       "Candidate",
+    phone: params.phone ? params.phone.trim().slice(0, 40) : "",
     passwordHash: hashPassword(rawPassword),
     createdAt: now,
     updatedAt: now,

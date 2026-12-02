@@ -162,6 +162,8 @@ export interface AccountQuotaSnapshot {
   token: string;
   label: string;
   email: string;
+  phone?: string;
+  payerPhone?: string;
   accountType: AccountType;
   planTier?: PlanTier;
   planType: PlanType;
@@ -189,6 +191,12 @@ export interface AdminAccountRecord {
   token: string;
   label: string;
   email: string;
+  phone?: string;
+  payerPhone?: string;
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  paidAmount?: number;
+  paidAt?: string | null;
   accountType: AccountType;
   planTier?: PlanTier;
   planType: PlanType;
@@ -200,6 +208,7 @@ export interface AdminAccountRecord {
   captureLimit: number;
   promptsUsed: number;
   promptLimit: number;
+  customQuotaSet?: boolean;
   createdAt: string;
   expiresAt: string | null;
   nextRefillAt?: number | null;

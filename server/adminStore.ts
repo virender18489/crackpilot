@@ -28,6 +28,12 @@ export interface AdminAccountRecord {
   token: string;
   label: string;
   email: string;
+  phone?: string;
+  payerPhone?: string;
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  paidAmount?: number;
+  paidAt?: string | null;
   accountType: AccountType;
   planTier: PlanTier;
   planType: PlanType;
@@ -39,6 +45,7 @@ export interface AdminAccountRecord {
   captureLimit: number;
   promptsUsed: number;
   promptLimit: number;
+  customQuotaSet?: boolean;
   createdAt: string;
   expiresAt: string | null;
   nextRefillAt: number | null;
@@ -55,6 +62,8 @@ export interface AccountQuotaSnapshot {
   token: string;
   label: string;
   email: string;
+  phone?: string;
+  payerPhone?: string;
   accountType: AccountType;
   planTier: PlanTier;
   planType: PlanType;
@@ -122,6 +131,14 @@ function resolveAccountPlanTier(acc: Partial<StoredAccountInternal>): PlanTier {
   return "free_trial";
 }
 
+function normalizePhoneClean(raw?: string): string {
+  return (raw || "").trim().slice(0, 40);
+}
+
+function stripPhoneDigits(raw?: string): string {
+  return (raw || "").replace(/[^0-9]/g, "");
+}
+
 function sanitizePublicAccount(acc: StoredAccountInternal): AdminAccountRecord {
   const planTier = resolveAccountPlanTier(acc);
   return {
@@ -129,6 +146,12 @@ function sanitizePublicAccount(acc: StoredAccountInternal): AdminAccountRecord {
     token: acc.token,
     label: acc.label,
     email: acc.email,
+    phone: acc.phone || "",
+    payerPhone: acc.payerPhone || "",
+    paymentMethod: acc.paymentMethod || "",
+    razorpayPaymentId: acc.razorpayPaymentId || "",
+    paidAmount: typeof acc.paidAmount === "number" ? acc.paidAmount : undefined,
+    paidAt: acc.paidAt ?? null,
     accountType: acc.accountType,
     planTier,
     planType:
@@ -146,6 +169,7 @@ function sanitizePublicAccount(acc: StoredAccountInternal): AdminAccountRecord {
     captureLimit: acc.captureLimit,
     promptsUsed: acc.promptsUsed,
     promptLimit: acc.promptLimit,
+    customQuotaSet: Boolean(acc.customQuotaSet),
     createdAt: acc.createdAt,
     expiresAt: acc.expiresAt,
     nextRefillAt: planTier === "pro" ? null : (acc.nextRefillAt ?? null),
@@ -627,7 +651,7 @@ function syncAccountExpiry(account: StoredAccountInternal, nowMs = Date.now()): 
     changed = true;
   }
 
-  if (planTier === "free_trial" && account.status !== "Suspended") {
+  if (planTier === "free_trial" && !account.customQuotaSet && account.status !== "Suspended") {
     const trialView: UserTrialCreditRecord = {
       email: account.email,
       planTier: "free_trial",
@@ -671,23 +695,24 @@ function syncAccountExpiry(account: StoredAccountInternal, nowMs = Date.now()): 
     }
   }
 
+  if (
+    !account.customQuotaSet &&
+    account.status === "Active" &&
+    (account.promptLimit < FREE_TRIAL_MAX_QUESTIONS ||
+      account.captureLimit < FREE_TRIAL_MAX_CAPTURES)
+  ) {
+    account.promptLimit = Math.max(account.promptLimit, FREE_TRIAL_MAX_QUESTIONS);
+    account.captureLimit = Math.max(account.captureLimit, FREE_TRIAL_MAX_CAPTURES);
     if (
-      account.status === "Active" &&
-      (account.promptLimit < FREE_TRIAL_MAX_QUESTIONS ||
-        account.captureLimit < FREE_TRIAL_MAX_CAPTURES)
+      typeof account.nextRefillAt === "number" &&
+      account.remainingSeconds > 0 &&
+      account.promptsUsed < account.promptLimit &&
+      account.capturesUsed < account.captureLimit
     ) {
-      account.promptLimit = Math.max(account.promptLimit, FREE_TRIAL_MAX_QUESTIONS);
-      account.captureLimit = Math.max(account.captureLimit, FREE_TRIAL_MAX_CAPTURES);
-      if (
-        typeof account.nextRefillAt === "number" &&
-        account.remainingSeconds > 0 &&
-        account.promptsUsed < account.promptLimit &&
-        account.capturesUsed < account.captureLimit
-      ) {
-        account.nextRefillAt = null;
-      }
-      changed = true;
+      account.nextRefillAt = null;
     }
+    changed = true;
+  }
 
   if (
     account.status === "Active" &&
@@ -717,6 +742,10 @@ export function buildQuotaSnapshot(
       ? Math.max(0, Math.ceil((nextRefillAt - nowMs) / 1000))
       : 0;
 
+  const hasPromptHeadroom = src.promptLimit > 0 && src.promptsUsed < src.promptLimit;
+  const hasCaptureHeadroom = src.captureLimit > 0 && src.capturesUsed < src.captureLimit;
+  const hasCustomQuotaOverride = Boolean(src.customQuotaSet);
+
   let blockedReason: string | null = null;
   if (src.status === "Suspended") {
     blockedReason =
@@ -726,13 +755,14 @@ export function buildQuotaSnapshot(
       src.accountType === "DEMO"
         ? "This Demo ID has expired. Request an extension or new Demo ID from the admin."
         : "Your session license has expired. Request extra time from the admin.";
-  } else if (planTier === "free_trial" && src.remainingSeconds <= 0) {
+  } else if (planTier === "free_trial" && !hasCustomQuotaOverride && src.remainingSeconds <= 0) {
     blockedReason =
       typeof nextRefillAt === "number"
         ? buildTrialCooldownMessage(nextRefillAt, nowMs)
         : "Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in 15:00 (or Upgrade in Billing & Credits for continuous hours).";
   } else if (
     planTier === "free_trial" &&
+    !hasCustomQuotaOverride &&
     src.promptsUsed >= src.promptLimit &&
     src.capturesUsed >= src.captureLimit
   ) {
@@ -740,15 +770,17 @@ export function buildQuotaSnapshot(
       typeof nextRefillAt === "number"
         ? buildTrialCooldownMessage(nextRefillAt, nowMs)
         : "Free 5-Min Demo Complete — Next 5 free minutes unlock automatically in 15:00 (or Upgrade in Billing & Credits for continuous hours).";
-  } else if (src.remainingSeconds <= 0) {
+  } else if (src.remainingSeconds <= 0 && !hasPromptHeadroom && !hasCaptureHeadroom) {
     blockedReason =
-      "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect.";
+      "All allocated minutes, question prompts, and screenshot credits are exhausted. Contact Admin to add credits.";
   }
 
   return {
     token: src.token,
     label: src.label,
     email: src.email,
+    phone: src.phone || "",
+    payerPhone: src.payerPhone || "",
     accountType: src.accountType,
     planTier,
     planType:
@@ -777,6 +809,12 @@ export function registerRegularToken(params: {
   token: string;
   label?: string;
   email?: string;
+  phone?: string;
+  payerPhone?: string;
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  paidAmount?: number;
+  paidAt?: string | null;
   minutes?: number;
   remainingSeconds?: number;
   captureLimit?: number;
@@ -793,11 +831,15 @@ export function registerRegularToken(params: {
   if (existing) {
     if (params.label) existing.label = params.label;
     if (params.email) existing.email = params.email;
-    if (existing.promptLimit < FREE_TRIAL_MAX_QUESTIONS) {
-      existing.promptLimit = FREE_TRIAL_MAX_QUESTIONS;
-    }
-    if (existing.captureLimit < FREE_TRIAL_MAX_CAPTURES) {
-      existing.captureLimit = FREE_TRIAL_MAX_CAPTURES;
+    if (params.phone && !existing.phone) existing.phone = normalizePhoneClean(params.phone);
+    if (params.payerPhone) existing.payerPhone = normalizePhoneClean(params.payerPhone);
+    if (!existing.customQuotaSet) {
+      if (existing.promptLimit < FREE_TRIAL_MAX_QUESTIONS) {
+        existing.promptLimit = FREE_TRIAL_MAX_QUESTIONS;
+      }
+      if (existing.captureLimit < FREE_TRIAL_MAX_CAPTURES) {
+        existing.captureLimit = FREE_TRIAL_MAX_CAPTURES;
+      }
     }
     persistStore();
     return sanitizePublicAccount(existing);
@@ -822,14 +864,20 @@ export function registerRegularToken(params: {
       : resolvedTier === "free_trial" && params.minutes === undefined
         ? FREE_TRIAL_SECONDS
         : minutes * 60;
-  const captureLimit = Math.max(1, Math.min(50000, Math.round(params.captureLimit ?? defaultCap)));
-  const promptLimit = Math.max(1, Math.min(50000, Math.round(params.promptLimit ?? defaultPrompts)));
+  const captureLimit = Math.max(0, Math.min(50000, Math.round(params.captureLimit ?? defaultCap)));
+  const promptLimit = Math.max(0, Math.min(50000, Math.round(params.promptLimit ?? defaultPrompts)));
 
   const record: StoredAccountInternal = {
     id: `acc-${crypto.randomBytes(4).toString("hex")}`,
     token: params.token,
     label: (params.label || "Candidate Session").trim().slice(0, 80),
     email: (params.email || "").trim().slice(0, 120),
+    phone: normalizePhoneClean(params.phone),
+    payerPhone: normalizePhoneClean(params.payerPhone),
+    paymentMethod: params.paymentMethod || "",
+    razorpayPaymentId: params.razorpayPaymentId || "",
+    paidAmount: typeof params.paidAmount === "number" ? params.paidAmount : undefined,
+    paidAt: params.paidAt ?? (params.paymentStatus === "Paid" ? new Date().toISOString() : null),
     accountType: "REGULAR",
     planTier: resolvedTier,
     planType:
@@ -842,6 +890,10 @@ export function registerRegularToken(params: {
     captureLimit,
     promptsUsed: Math.max(0, Math.round(params.promptsUsed ?? 0)),
     promptLimit,
+    customQuotaSet:
+      captureLimit === 0 ||
+      promptLimit === 0 ||
+      remainingSeconds === 0,
     createdAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString(),
     nextRefillAt: resolvedTier === "pro" ? null : (params.nextRefillAt ?? null),
@@ -856,6 +908,8 @@ export function registerRegularToken(params: {
 export function createManagedAccount(params: {
   label: string;
   email?: string;
+  phone?: string;
+  payerPhone?: string;
   password?: string;
   accountType: AccountType;
   planType?: PlanType;
@@ -886,15 +940,20 @@ export function createManagedAccount(params: {
       ? `demo-${crypto.randomBytes(3).toString("hex")}@crackpilot.demo`
       : `user-${crypto.randomBytes(3).toString("hex")}@crackpilot.app`);
 
-  const cleanMinutes = Math.max(1, Math.min(43200, Math.round(params.minutes || (isDemo ? 30 : 240))));
-  const cleanCaptureLimit = Math.max(
-    1,
-    Math.min(50000, Math.round(params.captureLimit || 100))
-  );
-  const cleanPromptLimit = Math.max(
-    cleanCaptureLimit,
-    Math.min(50000, Math.round(params.promptLimit ?? cleanCaptureLimit))
-  );
+  const rawMins = Number(params.minutes);
+  const cleanMinutes = Number.isFinite(rawMins)
+    ? Math.max(0, Math.min(43200, Math.round(rawMins)))
+    : isDemo
+      ? 30
+      : 240;
+  const rawCaps = Number(params.captureLimit);
+  const cleanCaptureLimit = Number.isFinite(rawCaps)
+    ? Math.max(0, Math.min(50000, Math.round(rawCaps)))
+    : 100;
+  const rawPrompts = params.promptLimit === undefined ? cleanCaptureLimit : Number(params.promptLimit);
+  const cleanPromptLimit = Number.isFinite(rawPrompts)
+    ? Math.max(0, Math.min(50000, Math.round(rawPrompts)))
+    : cleanCaptureLimit;
 
   const token = generateCrackpilotToken();
   const rawPassword =
@@ -915,11 +974,18 @@ export function createManagedAccount(params: {
         ? "free_trial"
         : "pro";
 
+  const cleanPhone = normalizePhoneClean(params.phone);
+  const cleanPayerPhone = normalizePhoneClean(params.payerPhone) || (paymentStatus === "Paid" ? cleanPhone : "");
+
   const record: StoredAccountInternal = {
     id: `acc-${crypto.randomBytes(4).toString("hex")}`,
     token,
     label: cleanLabel,
     email: cleanEmail,
+    phone: cleanPhone,
+    payerPhone: cleanPayerPhone,
+    paymentMethod: paymentStatus === "Paid" ? "Admin Confirmed" : "",
+    paidAt: paymentStatus === "Paid" ? new Date().toISOString() : null,
     accountType,
     planTier: resolvedTier,
     planType,
@@ -931,6 +997,7 @@ export function createManagedAccount(params: {
     captureLimit: cleanCaptureLimit,
     promptsUsed: 0,
     promptLimit: cleanPromptLimit,
+    customQuotaSet: true,
     createdAt: new Date().toISOString(),
     expiresAt,
     nextRefillAt: null,
@@ -1003,9 +1070,13 @@ export function listAllAccounts(opts?: {
         return false;
       }
       if (q) {
+        const qDigits = stripPhoneDigits(q);
         const hay =
-          `${acc.token} ${acc.label} ${acc.email} ${acc.accountType} ${acc.planType} ${acc.paymentStatus} ${acc.status}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+          `${acc.token} ${acc.label} ${acc.email} ${acc.phone || ""} ${acc.payerPhone || ""} ${acc.paymentMethod || ""} ${acc.razorpayPaymentId || ""} ${acc.accountType} ${acc.planType} ${acc.paymentStatus} ${acc.status} ${acc.notes || ""}`.toLowerCase();
+        const hayDigits = `${stripPhoneDigits(acc.phone)} ${stripPhoneDigits(acc.payerPhone)}`;
+        if (!hay.includes(q) && (!qDigits || !hayDigits.includes(qDigits))) {
+          return false;
+        }
       }
       return true;
     })
@@ -1054,7 +1125,14 @@ export function updateAccountStatus(
 
 export function updateAccountPaymentStatus(
   token: string,
-  paymentStatus: PaymentStatus
+  paymentStatus: PaymentStatus,
+  meta?: {
+    payerPhone?: string;
+    phone?: string;
+    paymentMethod?: string;
+    razorpayPaymentId?: string;
+    paidAmount?: number;
+  }
 ): AdminAccountRecord | null {
   const db = ensureStoreLoaded();
   const cleanUpper = token.trim().toUpperCase();
@@ -1062,9 +1140,28 @@ export function updateAccountPaymentStatus(
   if (!acc) return null;
 
   acc.paymentStatus = paymentStatus;
+  if (meta?.phone !== undefined && meta.phone.trim()) {
+    acc.phone = normalizePhoneClean(meta.phone);
+  }
+  if (meta?.payerPhone !== undefined) {
+    acc.payerPhone = normalizePhoneClean(meta.payerPhone);
+  }
+  if (meta?.paymentMethod !== undefined) {
+    acc.paymentMethod = meta.paymentMethod.trim().slice(0, 60);
+  }
+  if (meta?.razorpayPaymentId !== undefined) {
+    acc.razorpayPaymentId = meta.razorpayPaymentId.trim().slice(0, 80);
+  }
+  if (typeof meta?.paidAmount === "number" && Number.isFinite(meta.paidAmount)) {
+    acc.paidAmount = meta.paidAmount;
+  }
+
   if (paymentStatus === "Paid") {
     acc.planTier = "pro";
     acc.nextRefillAt = null;
+    if (!acc.paidAt) acc.paidAt = new Date().toISOString();
+    if (!acc.paymentMethod) acc.paymentMethod = "Admin Confirmed";
+    if (!acc.payerPhone && acc.phone) acc.payerPhone = acc.phone;
     if (acc.planType === "Starter" || acc.planType === "Demo" || acc.planType === "Free Trial") {
       acc.planType = "Pro Plan";
     }
@@ -1077,16 +1174,18 @@ export function updateAccountPaymentStatus(
         acc.expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
       }
     }
-    // Unlock generous Pro minimums if currently depleted
-    if (acc.remainingSeconds < 60 * 60) {
-      acc.remainingSeconds = Math.max(acc.remainingSeconds, 240 * 60);
-      acc.totalMinutesGranted = Math.max(acc.totalMinutesGranted, 240);
-    }
-    if (acc.captureLimit < 80) {
-      acc.captureLimit = 80;
-    }
-    if (acc.promptLimit < 80) {
-      acc.promptLimit = 80;
+    // Unlock generous Pro minimums if currently depleted and not explicitly customized to 0
+    if (!acc.customQuotaSet) {
+      if (acc.remainingSeconds < 60 * 60) {
+        acc.remainingSeconds = Math.max(acc.remainingSeconds, 240 * 60);
+        acc.totalMinutesGranted = Math.max(acc.totalMinutesGranted, 240);
+      }
+      if (acc.captureLimit < 80) {
+        acc.captureLimit = 80;
+      }
+      if (acc.promptLimit < 80) {
+        acc.promptLimit = 80;
+      }
     }
     if (acc.email) {
       syncUserCreditsFromAccountSnapshot({
@@ -1100,6 +1199,8 @@ export function updateAccountPaymentStatus(
         nextRefillAt: null,
       });
     }
+  } else {
+    acc.paidAt = null;
   }
   persistStore();
   return sanitizePublicAccount(acc);
@@ -1109,8 +1210,11 @@ export function adjustAccountQuotas(
   token: string,
   patch: {
     deltaMinutes?: number;
+    setMinutes?: number;
     deltaCaptures?: number;
+    setCaptures?: number;
     deltaPrompts?: number;
+    setPrompts?: number;
     resetUsed?: boolean;
     extendExpiryHours?: number;
   }
@@ -1120,7 +1224,14 @@ export function adjustAccountQuotas(
   const acc = db.accounts.find((a) => a.token.trim().toUpperCase() === cleanUpper);
   if (!acc) return null;
 
-  if (typeof patch.deltaMinutes === "number" && Number.isFinite(patch.deltaMinutes)) {
+  acc.customQuotaSet = true;
+
+  if (typeof patch.setMinutes === "number" && Number.isFinite(patch.setMinutes)) {
+    const mins = Math.max(0, Math.min(43200, Math.round(patch.setMinutes)));
+    acc.remainingSeconds = mins * 60;
+    acc.totalMinutesGranted = Math.max(acc.totalMinutesGranted, mins);
+    if (mins > 0 && acc.status === "Expired") acc.status = "Active";
+  } else if (typeof patch.deltaMinutes === "number" && Number.isFinite(patch.deltaMinutes)) {
     const deltaMin = Math.max(-43200, Math.min(43200, Math.round(patch.deltaMinutes)));
     acc.remainingSeconds = Math.max(0, acc.remainingSeconds + deltaMin * 60);
     if (deltaMin > 0) {
@@ -1134,18 +1245,18 @@ export function adjustAccountQuotas(
     }
   }
 
-  if (typeof patch.deltaCaptures === "number" && Number.isFinite(patch.deltaCaptures)) {
-    const deltaCap = Math.max(-10000, Math.min(10000, Math.round(patch.deltaCaptures)));
-    acc.captureLimit = Math.max(0, acc.captureLimit + deltaCap);
-    // Keep prompt limit synced upward when adding screenshots/prompts
-    if (deltaCap > 0 && patch.deltaPrompts === undefined) {
-      acc.promptLimit = Math.max(acc.captureLimit, acc.promptLimit + deltaCap);
-    }
+  if (typeof patch.setCaptures === "number" && Number.isFinite(patch.setCaptures)) {
+    acc.captureLimit = Math.max(0, Math.min(50000, Math.round(patch.setCaptures)));
+  } else if (typeof patch.deltaCaptures === "number" && Number.isFinite(patch.deltaCaptures)) {
+    const deltaCap = Math.max(-50000, Math.min(50000, Math.round(patch.deltaCaptures)));
+    acc.captureLimit = Math.max(0, Math.min(50000, acc.captureLimit + deltaCap));
   }
 
-  if (typeof patch.deltaPrompts === "number" && Number.isFinite(patch.deltaPrompts)) {
-    const deltaPr = Math.max(-10000, Math.min(10000, Math.round(patch.deltaPrompts)));
-    acc.promptLimit = Math.max(0, acc.promptLimit + deltaPr);
+  if (typeof patch.setPrompts === "number" && Number.isFinite(patch.setPrompts)) {
+    acc.promptLimit = Math.max(0, Math.min(50000, Math.round(patch.setPrompts)));
+  } else if (typeof patch.deltaPrompts === "number" && Number.isFinite(patch.deltaPrompts)) {
+    const deltaPr = Math.max(-50000, Math.min(50000, Math.round(patch.deltaPrompts)));
+    acc.promptLimit = Math.max(0, Math.min(50000, acc.promptLimit + deltaPr));
   }
 
   if (patch.resetUsed) {
@@ -1180,6 +1291,11 @@ export function creditPurchasedPlan(params: {
   captures: number;
   label?: string;
   email?: string;
+  phone?: string;
+  payerPhone?: string;
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  paidAmount?: number;
 }): AdminAccountRecord {
   const db = ensureStoreLoaded();
   const cleanToken = params.token.trim();
@@ -1193,6 +1309,12 @@ export function creditPurchasedPlan(params: {
       token: cleanToken,
       label: params.label || "Candidate Session",
       email: params.email || "",
+      phone: params.phone,
+      payerPhone: params.payerPhone || params.phone,
+      paymentMethod: params.paymentMethod || "Razorpay",
+      razorpayPaymentId: params.razorpayPaymentId,
+      paidAmount: params.paidAmount,
+      paidAt: new Date().toISOString(),
       minutes: addMinutes,
       captureLimit: addCaptures,
       promptLimit: addCaptures,
@@ -1234,6 +1356,13 @@ export function creditPurchasedPlan(params: {
   existing.accountType = "REGULAR";
   existing.nextRefillAt = null;
   existing.status = "Active";
+  existing.paidAt = new Date().toISOString();
+  if (params.phone && !existing.phone) existing.phone = normalizePhoneClean(params.phone);
+  if (params.payerPhone) existing.payerPhone = normalizePhoneClean(params.payerPhone);
+  else if (params.phone && !existing.payerPhone) existing.payerPhone = normalizePhoneClean(params.phone);
+  if (params.paymentMethod) existing.paymentMethod = params.paymentMethod;
+  if (params.razorpayPaymentId) existing.razorpayPaymentId = params.razorpayPaymentId;
+  if (typeof params.paidAmount === "number") existing.paidAmount = params.paidAmount;
   if (existing.expiresAt && Date.parse(existing.expiresAt) <= Date.now()) {
     existing.expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
   }
@@ -1353,6 +1482,13 @@ export function checkQuotaForAction(
   if (snap.blockedReason) {
     return { allowed: false, reason: snap.blockedReason, quota: snap };
   }
+  if (action === "capture" && acc.captureLimit <= 0) {
+    return {
+      allowed: false,
+      reason: "Screen capture is disabled (0 capture quota) on your plan. Contact Admin to add captures.",
+      quota: snap,
+    };
+  }
   if (action === "capture" && acc.capturesUsed >= acc.captureLimit) {
     const reason =
       snap.planTier === "free_trial" && typeof snap.nextRefillAt === "number"
@@ -1361,6 +1497,13 @@ export function checkQuotaForAction(
     return {
       allowed: false,
       reason,
+      quota: snap,
+    };
+  }
+  if (action === "answer" && acc.promptLimit <= 0) {
+    return {
+      allowed: false,
+      reason: "Question generation is disabled (0 question quota) on your plan. Contact Admin to add questions.",
       quota: snap,
     };
   }

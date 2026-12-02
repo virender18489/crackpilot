@@ -74,6 +74,10 @@
       "destination": "/api/workspace?__path=razorpay/:path*"
     },
     {
+      "source": "/api/checkout/:path*",
+      "destination": "/api/workspace?__path=checkout/:path*"
+    },
+    {
       "source": "/api/user/:path*",
       "destination": "/api/workspace?__path=user/:path*"
     },

@@ -523,8 +523,14 @@ export function SoftwareOverlay({
   const normalizeTestingQuota = useCallback(
     (quota: AccountQuotaSnapshot): AccountQuotaSnapshot => {
       if (quota.isAgentDemo) return quota;
-      const promptLimit = Math.max(100, Number(quota.promptLimit || 0));
-      const captureLimit = Math.max(100, Number(quota.captureLimit || 0));
+      const promptLimit =
+        typeof quota.promptLimit === "number" && Number.isFinite(quota.promptLimit) && quota.promptLimit >= 0
+          ? Math.floor(quota.promptLimit)
+          : 100;
+      const captureLimit =
+        typeof quota.captureLimit === "number" && Number.isFinite(quota.captureLimit) && quota.captureLimit >= 0
+          ? Math.floor(quota.captureLimit)
+          : 100;
       const staleFiveBlock =
         Boolean(quota.blockedReason) &&
         quota.remainingSeconds > 0 &&
@@ -1098,6 +1104,26 @@ export function SoftwareOverlay({
 
   // Called only when isolated SessionTimerDisplay hits 00:00
   const handleTimeExhausted = useCallback(() => {
+    const curTok = tokenStateRef.current;
+    const hasPromptCredits = maxPrompts > 0 && promptsUsed < maxPrompts;
+    const hasCaptureCredits = captureLimit > 0 && capturesUsed < captureLimit;
+
+    if (curTok?.token) {
+      const elapsedToFlush = Math.max(1, unsyncedSecondsRef.current);
+      unsyncedSecondsRef.current = 0;
+      void syncTokenElapsedSeconds(curTok.token, elapsedToFlush).then((res) => {
+        if (res.ok) {
+          applyQuotaSnapshot(res.quota);
+        }
+      });
+    }
+
+    // If the user still has question prompts or screenshot credits (e.g. 0-minute credit-only plan),
+    // keep the engine running instead of blocking them at 00:00.
+    if (hasPromptCredits || hasCaptureCredits) {
+      return;
+    }
+
     isEngineRunningRef.current = false;
     setIsEngineRunning(false);
     persistActiveSessionRecord({
@@ -1105,7 +1131,6 @@ export function SoftwareOverlay({
       status: "completed",
       resetAfter: true,
     });
-    const curTok = tokenStateRef.current;
     const isFreeTrial =
       !curTok?.quota?.isAgentDemo &&
       (curTok?.quota?.planTier === "free_trial" ||
@@ -1121,17 +1146,7 @@ export function SoftwareOverlay({
         "Remaining time is 0 minutes. Ask the admin to add extra time, then click Reconnect."
       );
     }
-
-    if (curTok?.token) {
-      const elapsedToFlush = Math.max(1, unsyncedSecondsRef.current);
-      unsyncedSecondsRef.current = 0;
-      void syncTokenElapsedSeconds(curTok.token, elapsedToFlush).then((res) => {
-        if (res.ok) {
-          applyQuotaSnapshot(res.quota);
-        }
-      });
-    }
-  }, [applyQuotaSnapshot, persistActiveSessionRecord]);
+  }, [applyQuotaSnapshot, captureLimit, capturesUsed, maxPrompts, persistActiveSessionRecord, promptsUsed]);
 
   // Background 20s quota sync with AdminStore (ONLY deducts elapsed seconds when Start actually ran)
   useEffect(() => {
@@ -1669,6 +1684,22 @@ export function SoftwareOverlay({
         return;
       }
       if (glitchActiveRef.current) {
+        return;
+      }
+      if (maxPrompts <= 0) {
+        setQaList((prev) => [
+          {
+            id: existingCardId || `quota-p0-${Date.now()}`,
+            question: cleaned,
+            answer:
+              "Question generation is disabled (0 question quota) on your plan. Contact Admin to add questions.",
+            timestamp: formatNow(),
+            engine: "quota",
+            isStreaming: false,
+            isError: true,
+          },
+          ...prev,
+        ]);
         return;
       }
 
@@ -3648,11 +3679,40 @@ export function SoftwareOverlay({
   // Capture (Alt+S) or Mobile Companion Screen Tap
   const handleCaptureScreen = useCallback(
     async (captureSource: "alt_s" | "mobile_companion" = "alt_s") => {
+      if (captureLimit <= 0) {
+        setQaList((prev) => [
+          {
+            id: `quota-c0-${Date.now()}`,
+            question: "[Screen Capture (Alt+S)]",
+            answer:
+              "Screen capture is disabled (0 capture quota) on your plan. Contact Admin to add captures.",
+            timestamp: formatNow(),
+            engine: "quota",
+            isStreaming: false,
+            isError: true,
+          },
+          ...prev,
+        ]);
+        return;
+      }
       if (capturesUsed >= captureLimit) {
         if (tokenStateRef.current?.quota?.isAgentDemo) {
           setQuotaBlockedReason(
             "Demo capture limit (10/10) reached"
           );
+        } else {
+          setQaList((prev) => [
+            {
+              id: `quota-cmax-${Date.now()}`,
+              question: "[Screen Capture (Alt+S)]",
+              answer: `Screen capture limit (${capturesUsed}/${captureLimit}) reached. Ask Admin to add more captures.`,
+              timestamp: formatNow(),
+              engine: "quota",
+              isStreaming: false,
+              isError: true,
+            },
+            ...prev,
+          ]);
         }
         return;
       }
@@ -3856,22 +3916,6 @@ export function SoftwareOverlay({
     setIsReconnecting(true);
 
     try {
-      // Auto-upgrade any local 5-limit testing quota immediately & sync backend before reload
-      if (!activeSessionToken?.quota?.isAgentDemo) {
-        setMaxPrompts((p) => Math.max(100, p));
-        setCaptureLimit((c) => Math.max(100, c));
-        if (
-          quotaBlockedReasonRef.current &&
-          promptsUsed < 100 &&
-          /prompt limit|capture limit|Free 5-Min Demo Complete/i.test(
-            quotaBlockedReasonRef.current
-          )
-        ) {
-          quotaBlockedReasonRef.current = null;
-          setQuotaBlockedReason(null);
-          setFreeTrialRefillCountdownSec(0);
-        }
-      }
       if (tokenStateRef.current?.token) {
         const elapsed = unsyncedSecondsRef.current;
         unsyncedSecondsRef.current = 0;
@@ -3999,21 +4043,7 @@ export function SoftwareOverlay({
       return;
     }
 
-    // Automatically upgrade any existing 5-limit testing session to 100/100 on Start
     if (!tokenStateRef.current?.quota?.isAgentDemo) {
-      setMaxPrompts((p) => Math.max(100, p));
-      setCaptureLimit((c) => Math.max(100, c));
-      if (
-        quotaBlockedReasonRef.current &&
-        promptsUsed < 100 &&
-        /prompt limit|capture limit|Free 5-Min Demo Complete/i.test(
-          quotaBlockedReasonRef.current
-        )
-      ) {
-        quotaBlockedReasonRef.current = null;
-        setQuotaBlockedReason(null);
-        setFreeTrialRefillCountdownSec(0);
-      }
       if (tokenStateRef.current?.token) {
         void fetchTokenQuota(tokenStateRef.current.token).then((res) => {
           if (res.ok) applyQuotaSnapshot(res.quota);

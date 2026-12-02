@@ -20,6 +20,7 @@ import {
 import {
   createServerRazorpayOrder,
   deleteInterviewSession,
+  fetchRazorpayPaymentDetails,
   listBillingInvoices,
   listInterviewSessions,
   upsertInterviewSession,
@@ -261,10 +262,12 @@ export default async function handler(
     const body = await readJsonBody<{
       email?: string;
       name?: string;
+      phone?: string;
       password?: string;
       mode?: "signin" | "signup";
     }>(req);
     const cleanEmail = (body.email || "").trim().toLowerCase();
+    const cleanPhone = typeof body.phone === "string" ? body.phone.trim().slice(0, 40) : "";
     if (!cleanEmail || !cleanEmail.includes("@")) {
       res.statusCode = 400;
       res.end(JSON.stringify({ ok: false, error: "Valid email address is required." }));
@@ -314,11 +317,12 @@ export default async function handler(
       return;
     }
 
-    let verifiedUser: { id: string; name: string; email: string; role: "user" } | null = null;
+    let verifiedUser: { id: string; name: string; email: string; role: "user"; phone?: string } | null = null;
     if (isFirebaseConfigured()) {
       const fbRes = await authenticateOrRegisterFirestoreWorkspaceUser({
         email: cleanEmail,
         name: body.name,
+        phone: cleanPhone || undefined,
         password,
         mode: authMode,
       });
@@ -336,6 +340,7 @@ export default async function handler(
       const localRes = registerOrVerifyUserLogin({
         email: cleanEmail,
         name: body.name,
+        phone: cleanPhone || undefined,
         password,
         mode: authMode,
       });
@@ -349,6 +354,7 @@ export default async function handler(
         name: localRes.user.name,
         email: localRes.user.email,
         role: "user",
+        ...(localRes.user.phone || cleanPhone ? { phone: localRes.user.phone || cleanPhone } : {}),
       };
     }
 
@@ -937,8 +943,17 @@ export default async function handler(
         order.token ||
         `CP-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
 
+      const rzpDetails = await fetchRazorpayPaymentDetails(invoice.paymentId);
+      const bodyPhone =
+        (typeof body.payerPhone === "string" ? body.payerPhone.trim() : "") ||
+        (typeof body.contactPhone === "string" ? body.contactPhone.trim() : "") ||
+        (typeof body.phone === "string" ? body.phone.trim() : "");
+      const payerPhone =
+        rzpDetails?.contact || rzpDetails?.vpa || bodyPhone || "";
+
       const buyerEmail = (
         (typeof body.email === "string" ? body.email : "") ||
+        rzpDetails?.email ||
         order.email ||
         ""
       )
@@ -957,6 +972,11 @@ export default async function handler(
         minutes: order.durationMinutes,
         captures: order.captureQuota,
         email: buyerEmail,
+        phone: bodyPhone || rzpDetails?.contact || "",
+        payerPhone,
+        paymentMethod: rzpDetails?.method || "Razorpay",
+        razorpayPaymentId: invoice.paymentId,
+        paidAmount: rzpDetails?.paidAmount ?? order.amount,
       });
       if (isFirebaseConfigured()) {
         await upsertFirestoreUser(credited);

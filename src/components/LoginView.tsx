@@ -21,6 +21,7 @@ export function LoginView({
 }: LoginViewProps) {
   const [mode, setMode] = useState<AuthMode>("signin");
   const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -63,6 +64,7 @@ export function LoginView({
       const user = await loginAccount({
         email: email.trim(),
         name: mode === "signup" && name.trim() ? name.trim() : undefined,
+        phone: mode === "signup" && phone.trim() ? phone.trim() : undefined,
         password,
         mode: mode === "signup" ? "signup" : "signin",
       });
@@ -159,19 +161,34 @@ export function LoginView({
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
               {mode === "signup" && (
-                <label className="block space-y-1.5">
-                  <span className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-zinc-300">
-                    Full Name
-                  </span>
-                  <input
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="Aarav Mehta"
-                    className="w-full rounded-xl border border-white/10 bg-[#070a0e] px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-[#c6f527] focus:outline-none transition-colors"
-                  />
-                </label>
+                <>
+                  <label className="block space-y-1.5">
+                    <span className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-zinc-300">
+                      Full Name
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Aarav Mehta"
+                      className="w-full rounded-xl border border-white/10 bg-[#070a0e] px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-[#c6f527] focus:outline-none transition-colors"
+                    />
+                  </label>
+
+                  <label className="block space-y-1.5">
+                    <span className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-zinc-300">
+                      Phone / WhatsApp Number (Optional)
+                    </span>
+                    <input
+                      type="tel"
+                      value={phone}
+                      onChange={(e) => setPhone(e.target.value)}
+                      placeholder="+91 9876543210"
+                      className="w-full rounded-xl border border-white/10 bg-[#070a0e] px-4 py-3 text-sm text-white placeholder-zinc-500 focus:border-[#c6f527] focus:outline-none transition-colors"
+                    />
+                  </label>
+                </>
               )}
 
               <label className="block space-y-1.5">
