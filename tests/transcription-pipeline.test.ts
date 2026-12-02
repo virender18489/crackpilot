@@ -11,7 +11,10 @@ import {
   DEEPGRAM_ENDPOINTING_MS,
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   DEEPGRAM_UTTERANCE_END_MS,
+  INSTANT_FINAL_DISPATCH_MS,
   MAX_QUESTION_DURATION_MS,
+  MAX_UTTERANCE_DISPATCH_MS,
+  MIN_DEEPGRAM_CONFIDENCE,
   TranscriptAccumulator,
   deduplicateSegmentAgainstCommitted,
   downmixToMonoFloat32,
@@ -22,14 +25,18 @@ import { sanitizePhoneticQuestion } from "../server/phoneticSanitizer.ts";
 
 function makeDgResult(
   transcript: string,
-  opts: { is_final: boolean; speech_final?: boolean }
+  opts: { is_final: boolean; speech_final?: boolean; confidence?: number }
 ) {
   return {
     type: "Results",
     is_final: opts.is_final,
     speech_final: Boolean(opts.speech_final),
     channel: {
-      alternatives: [{ transcript }],
+      alternatives: [
+        typeof opts.confidence === "number"
+          ? { transcript, confidence: opts.confidence }
+          : { transcript },
+      ],
     },
   };
 }
@@ -400,12 +407,135 @@ async function runTest3HumanToneAndVirtualDomAccuracy(): Promise<void> {
   console.log(`  PASS — Silent Phonetic Repair ("virtual dumb and real dumb") verified with 0 typo mentions.`);
 }
 
+async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
+  console.log("\n[TEST 4] Instant 450ms Dispatch, 2.2s Cap, Noise Rejection & Zero Question Merging...");
+
+  assert.equal(INSTANT_FINAL_DISPATCH_MS, 450);
+  assert.equal(MAX_UTTERANCE_DISPATCH_MS, 2200);
+  assert.equal(MIN_DEEPGRAM_CONFIDENCE, 0.72);
+  assert.equal(
+    sanitizePhoneticQuestion("What is S p a?", { role: "Frontend Developer" }),
+    "What is SPA?"
+  );
+
+  const acc = new TranscriptAccumulator();
+  const t0 = 1_760_000_000_000;
+
+  // 1) Noise phrases arriving BEFORE a question must never buffer or trigger
+  for (const noise of ["What happened?", "Hi, Nancy.", "What is Yes.", "I need to go.", "Thank you"]) {
+    const res = acc.ingestDeepgramEvent(
+      makeDgResult(noise, { is_final: true, confidence: 0.92 }),
+      t0,
+      { fastCompleteTrigger: true }
+    );
+    assert.equal(res.didUpdate, false, `Noise "${noise}" must not update display`);
+    assert.equal(res.silenceTimerActionMs, 0);
+    assert.equal(acc.hasContent(), false);
+  }
+
+  // 2) Question 1: "What is SPA?" (is_final: true, speech_final: false) MUST schedule 450ms dispatch
+  const q1Res = acc.ingestDeepgramEvent(
+    makeDgResult("What is SPA?", { is_final: true, speech_final: false, confidence: 0.96 }),
+    t0 + 100,
+    { fastCompleteTrigger: true }
+  );
+  assert.equal(q1Res.displayText, "What is SPA?");
+  assert.equal(
+    q1Res.silenceTimerActionMs,
+    450,
+    "Any >=2-word is_final chunk must schedule 450ms dispatch even without UtteranceEnd"
+  );
+
+  // 3) Low-confidence (< 0.72) or stray noise arriving during 450ms countdown MUST NOT append or reset timer
+  const lowConf = acc.ingestDeepgramEvent(
+    makeDgResult("maybe something else", { is_final: false, confidence: 0.55 }),
+    t0 + 200,
+    { fastCompleteTrigger: true }
+  );
+  assert.equal(lowConf.silenceTimerActionMs, 0);
+  assert.equal(acc.getDisplayText(), "What is SPA?");
+
+  const strayMidTimer = acc.ingestDeepgramEvent(
+    makeDgResult("Hi, Nancy.", { is_final: true, confidence: 0.9 }),
+    t0 + 300,
+    { fastCompleteTrigger: true }
+  );
+  assert.equal(strayMidTimer.silenceTimerActionMs, 0);
+  assert.equal(acc.getDisplayText(), "What is SPA?");
+
+  const flushedQ1 = acc.flushAndReset();
+  assert.equal(flushedQ1, "What is SPA?");
+  assert.equal(acc.getCurrentUtteranceBuffer(), "");
+  assert.equal(acc.getInterimText(), "");
+
+  // 4) Question 2: "What is cybersecurity?" immediately starts a fresh separate buffer
+  const q2Res = acc.ingestDeepgramEvent(
+    makeDgResult("What is cybersecurity?", { is_final: true, speech_final: false, confidence: 0.94 }),
+    t0 + 600,
+    { fastCompleteTrigger: true }
+  );
+  assert.equal(q2Res.displayText, "What is cybersecurity?");
+  assert.equal(q2Res.silenceTimerActionMs, 450);
+  assert.equal(acc.flushAndReset(), "What is cybersecurity?");
+
+  // 5) Sequential live endpoint check: SPA ("S p a") & Cybersecurity clean direct answers with 0 audio complaints
+  const baseUrl = process.env.TEST_API_BASE_URL || "http://localhost:3000";
+  const askStream = async (question: string) => {
+    const start = performance.now();
+    const resp = await fetch(`${baseUrl}/api/incoming-question`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question,
+        role: "Frontend Developer",
+        skills: "React, TypeScript, SPA, Cybersecurity",
+        fastMode: true,
+      }),
+    });
+    assert.equal(resp.ok, true);
+    const raw = await resp.text();
+    let answer = "";
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      try {
+        const parsed = JSON.parse(trimmed.slice(5).trim()) as { chunk?: string };
+        if (parsed.chunk) answer += parsed.chunk;
+      } catch {
+        // ignore partial
+      }
+    }
+    return { answer: answer.trim(), totalMs: Math.round(performance.now() - start) };
+  };
+
+  const spaAns = await askStream("What is S p a?");
+  const cyberAns = await askStream("What is cybersecurity?");
+  for (const [label, res] of [
+    ["SPA", spaAns],
+    ["Cybersecurity", cyberAns],
+  ] as const) {
+    assert.ok(res.answer.length > 25, `Expected substantive answer for ${label}`);
+    assert.equal(
+      /(jumbled|garbled|microphone|transcription.*error|unclear audio)/i.test(res.answer),
+      false,
+      `Answer for ${label} must NEVER complain about garbled audio: ${res.answer}`
+    );
+  }
+  assert.match(spaAns.answer, /single[\s-]*page|spa|browser|reload/i);
+  assert.match(cyberAns.answer, /security|protect|attack|data|hacker|system/i);
+
+  console.log(
+    `  PASS — Separate dispatch verified ("What is SPA?" -> ${spaAns.totalMs}ms, "What is cybersecurity?" -> ${cyberAns.totalMs}ms) with 0 noise leaks & 0 garbled-audio complaints.`
+  );
+}
+
 async function main(): Promise<void> {
   console.log("=== Crackpilot Transcription & Q&A Pipeline Automated Tests ===");
   await runTest1ZeroRepetitionAndAudioPcm();
   await runTest2FiveMinuteLongQuestion();
   await runTest3HumanToneAndVirtualDomAccuracy();
-  console.log("\nALL 3 AUTOMATED TEST SUITES PASSED (0 errors).");
+  await runTest4InstantDispatchAndNoiseIsolation();
+  console.log("\nALL 4 AUTOMATED TEST SUITES PASSED (0 errors).");
 }
 
 main().catch((err) => {

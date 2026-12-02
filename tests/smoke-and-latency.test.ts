@@ -122,7 +122,7 @@ async function main() {
     };
     assert.equal(syncData.quota.planTier, "free_trial");
     assert.ok(syncData.quota.remainingSeconds <= 300);
-    assert.ok(syncData.quota.promptLimit <= 5);
+    assert.ok(syncData.quota.promptLimit <= 100);
     console.log("  PASS 4: HTTP /api/token/sync anti-tamper clamp verified");
 
     // 4. Audio /api/transcribe tiny-buffer fast-skip (<50ms)

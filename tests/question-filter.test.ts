@@ -464,7 +464,13 @@ async function testCase7CybersecuritySpiReactShortQuestions(): Promise<void> {
     "Explicit embedded hardware SPI context must remain SPI"
   );
 
+  for (const noise of ["What happened?", "Hi, Nancy.", "What is Yes.", "I need to go."]) {
+    const dec = evaluateQuestionGate(noise, { isFinalAfterWait: true });
+    assert.equal(dec.action, "ignore", `Expected background noise "${noise}" to be ignored`);
+  }
+
   const allowedQueries = [
+    "What is SPA?",
     "What is cybersecurity?",
     "What is an API?",
     "Explain SPI",

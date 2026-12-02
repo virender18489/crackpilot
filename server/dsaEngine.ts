@@ -311,7 +311,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       : "Detailed Explanation (In-Depth Human Answer)";
 
   const contextNotes: string[] = [
-    "Speech-to-text note: Silently resolve voice transcription slips using the candidate profile (for example, 'left Wear and cost' means let, var, and const; 'virtual dumb' means Virtual DOM), ignore trailing audio noise, and never invent fake definitions for misheard words.",
+    "STRICT AUDIO AUTOCORRECT & DIRECT ANSWER RULE (MANDATORY): NEVER mention, complain about, or refer to voice transcription errors, garbled audio, jumbled words, microphone quality, or background noise (NEVER say 'voice transcription is getting jumbled', 'garbled by the microphone', 'audio is unclear', or ask to repeat). Silently autocorrect phonetic STT splits and slips using context (e.g., 'S p a' -> Single Page Application / SPA, 'SPI' -> API, 'left Wear and cost' -> let, var, and const, 'virtual dumb' -> Virtual DOM), ignore stray noise fragments, and answer directly in 2 to 3 natural, conversational first-person sentences.",
     langRule,
   ];
 

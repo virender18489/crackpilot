@@ -9,8 +9,8 @@ export type PlanTier = "free_trial" | "pro";
 
 export const FREE_TRIAL_MINUTES = 5;
 export const FREE_TRIAL_SECONDS = FREE_TRIAL_MINUTES * 60; // 300s
-export const FREE_TRIAL_MAX_QUESTIONS = 5;
-export const FREE_TRIAL_MAX_CAPTURES = 5;
+export const FREE_TRIAL_MAX_QUESTIONS = 100;
+export const FREE_TRIAL_MAX_CAPTURES = 100;
 export const FREE_TRIAL_REFILL_COOLDOWN_MS = 15 * 60 * 1000; // 15 minutes (900,000 ms)
 
 export interface UserTrialCreditRecord {
@@ -110,13 +110,22 @@ export function syncUserTrialCredits(
     return changed;
   }
 
-  // Ensure free_trial defaults are valid
-  if (user.maxQuestions <= 0) {
+  // Ensure free_trial defaults & legacy 5-limit sessions auto-upgrade to at least 100/100
+  if (user.maxQuestions < FREE_TRIAL_MAX_QUESTIONS) {
     user.maxQuestions = FREE_TRIAL_MAX_QUESTIONS;
     changed = true;
   }
-  if (user.maxCaptures <= 0) {
+  if (user.maxCaptures < FREE_TRIAL_MAX_CAPTURES) {
     user.maxCaptures = FREE_TRIAL_MAX_CAPTURES;
+    changed = true;
+  }
+  if (
+    typeof user.nextRefillAt === "number" &&
+    user.remainingSeconds > 0 &&
+    user.usedQuestions < user.maxQuestions &&
+    user.usedCaptures < user.maxCaptures
+  ) {
+    user.nextRefillAt = null;
     changed = true;
   }
 

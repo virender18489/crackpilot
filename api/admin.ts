@@ -326,9 +326,7 @@ export default async function handler(
       const captureLimit =
         Number(body.captureLimit) > 0
           ? Number(body.captureLimit)
-          : isDemo
-            ? 15
-            : 80;
+          : 100;
       const promptLimit =
         Number(body.promptLimit) > 0 ? Number(body.promptLimit) : captureLimit;
       const expiryHours =
@@ -425,7 +423,7 @@ export default async function handler(
           : "New User");
       const minutes = Number(body.minutes) > 0 ? Number(body.minutes) : 30;
       const captureLimit =
-        Number(body.captureLimit) > 0 ? Number(body.captureLimit) : 15;
+        Number(body.captureLimit) > 0 ? Number(body.captureLimit) : 100;
       const promptLimit =
         Number(body.promptLimit) > 0 ? Number(body.promptLimit) : captureLimit;
       const expiryHours =

@@ -74,6 +74,7 @@ import {
 } from "../lib/clientStore";
 import {
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
+  MAX_UTTERANCE_DISPATCH_MS,
   MicrophoneNoiseGate,
   SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
@@ -206,9 +207,9 @@ export function SoftwareOverlay({
   const [timerBaseSeconds, setTimerBaseSeconds] = useState(240 * 60);
   const [timerSyncVersion, setTimerSyncVersion] = useState(0);
   const [promptsUsed, setPromptsUsed] = useState(0);
-  const [maxPrompts, setMaxPrompts] = useState(80);
+  const [maxPrompts, setMaxPrompts] = useState(100);
   const [capturesUsed, setCapturesUsed] = useState(0);
-  const [captureLimit, setCaptureLimit] = useState(80);
+  const [captureLimit, setCaptureLimit] = useState(100);
   const [quotaBlockedReason, setQuotaBlockedReason] = useState<string | null>(
     null
   );
@@ -281,6 +282,7 @@ export function SoftwareOverlay({
   >(null);
   const chunkTimerRef = useRef<number | null>(null);
   const pauseTriggerTimerRef = useRef<number | null>(null);
+  const maxUtteranceTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -468,8 +470,38 @@ export function SoftwareOverlay({
     onTokenChangeRef.current(null);
   }, []);
 
+  const normalizeTestingQuota = useCallback(
+    (quota: AccountQuotaSnapshot): AccountQuotaSnapshot => {
+      if (quota.isAgentDemo) return quota;
+      const promptLimit = Math.max(100, Number(quota.promptLimit || 0));
+      const captureLimit = Math.max(100, Number(quota.captureLimit || 0));
+      const staleFiveBlock =
+        Boolean(quota.blockedReason) &&
+        quota.remainingSeconds > 0 &&
+        quota.promptsUsed < promptLimit &&
+        quota.capturesUsed < captureLimit &&
+        (/prompt limit/i.test(quota.blockedReason || "") ||
+          /capture limit/i.test(quota.blockedReason || "") ||
+          /Free 5-Min Demo Complete/i.test(quota.blockedReason || ""));
+      return {
+        ...quota,
+        promptLimit,
+        captureLimit,
+        ...(staleFiveBlock
+          ? {
+              blockedReason: null,
+              nextRefillAt: null,
+              nextRefillRemainingSeconds: 0,
+            }
+          : {}),
+      };
+    },
+    []
+  );
+
   const applyQuotaSnapshot = useCallback(
-    (quota: AccountQuotaSnapshot) => {
+    (rawQuota: AccountQuotaSnapshot) => {
+      const quota = normalizeTestingQuota(rawQuota);
       setTimerBaseSeconds(quota.remainingSeconds);
       setTimerSyncVersion((v) => v + 1);
       setPromptsUsed(quota.promptsUsed);
@@ -477,6 +509,7 @@ export function SoftwareOverlay({
       setCapturesUsed(quota.capturesUsed);
       setCaptureLimit(quota.captureLimit);
       setQuotaBlockedReason(quota.blockedReason);
+      quotaBlockedReasonRef.current = quota.blockedReason;
       if (quota.isAgentDemo) {
         setDemoRefillCountdownSec(
           Math.max(0, Number(quota.questionRefillRemainingSeconds || 0))
@@ -570,9 +603,9 @@ export function SoftwareOverlay({
                     remainingSeconds: 300,
                     remainingMinutes: 5,
                     capturesUsed: 0,
-                    captureLimit: 5,
+                    captureLimit: 100,
                     promptsUsed: 0,
-                    promptLimit: 5,
+                    promptLimit: 100,
                     nextRefillAt: null,
                     nextRefillRemainingSeconds: 0,
                     blockedReason: null,
@@ -597,7 +630,7 @@ export function SoftwareOverlay({
 
   useEffect(() => {
     if (isAuthenticated && activeSessionToken?.quota) {
-      const q = activeSessionToken.quota;
+      const q = normalizeTestingQuota(activeSessionToken.quota);
       setTimerBaseSeconds(q.remainingSeconds);
       setTimerSyncVersion((v) => v + 1);
       setPromptsUsed(q.promptsUsed);
@@ -605,6 +638,7 @@ export function SoftwareOverlay({
       setCapturesUsed(q.capturesUsed);
       setCaptureLimit(q.captureLimit);
       setQuotaBlockedReason(q.blockedReason);
+      quotaBlockedReasonRef.current = q.blockedReason;
       setDemoRefillCountdownSec(
         q.isAgentDemo
           ? Math.max(0, Number(q.questionRefillRemainingSeconds || 0))
@@ -709,14 +743,19 @@ export function SoftwareOverlay({
       setMonitorAudio(false);
       setIsListening(false);
       setIsConnected(true);
-      setQuotaBlockedReason(verifiedToken.quota?.blockedReason ?? null);
       if (verifiedToken.quota) {
-        setTimerBaseSeconds(verifiedToken.quota.remainingSeconds);
+        const normalizedQuota = normalizeTestingQuota(verifiedToken.quota);
+        verifiedToken.quota = normalizedQuota;
+        setQuotaBlockedReason(normalizedQuota.blockedReason ?? null);
+        quotaBlockedReasonRef.current = normalizedQuota.blockedReason ?? null;
+        setTimerBaseSeconds(normalizedQuota.remainingSeconds);
         setTimerSyncVersion((v) => v + 1);
-        setPromptsUsed(verifiedToken.quota.promptsUsed);
-        setMaxPrompts(verifiedToken.quota.promptLimit);
-        setCapturesUsed(verifiedToken.quota.capturesUsed);
-        setCaptureLimit(verifiedToken.quota.captureLimit);
+        setPromptsUsed(normalizedQuota.promptsUsed);
+        setMaxPrompts(normalizedQuota.promptLimit);
+        setCapturesUsed(normalizedQuota.capturesUsed);
+        setCaptureLimit(normalizedQuota.captureLimit);
+      } else {
+        setQuotaBlockedReason(null);
       }
 
       setActiveSessionToken(verifiedToken);
@@ -1913,6 +1952,10 @@ export function SoftwareOverlay({
       window.clearTimeout(pauseTriggerTimerRef.current);
       pauseTriggerTimerRef.current = null;
     }
+    if (maxUtteranceTimerRef.current !== null) {
+      window.clearTimeout(maxUtteranceTimerRef.current);
+      maxUtteranceTimerRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.onend = null;
@@ -2040,6 +2083,10 @@ export function SoftwareOverlay({
     if (pauseTriggerTimerRef.current !== null) {
       window.clearTimeout(pauseTriggerTimerRef.current);
       pauseTriggerTimerRef.current = null;
+    }
+    if (maxUtteranceTimerRef.current !== null) {
+      window.clearTimeout(maxUtteranceTimerRef.current);
+      maxUtteranceTimerRef.current = null;
     }
 
     // Peek at the accumulated utterance BEFORE flushing so trailing-incomplete fragments
@@ -2326,6 +2373,10 @@ export function SoftwareOverlay({
       if (pauseTriggerTimerRef.current !== null) {
         window.clearTimeout(pauseTriggerTimerRef.current);
         pauseTriggerTimerRef.current = null;
+      }
+      if (maxUtteranceTimerRef.current !== null) {
+        window.clearTimeout(maxUtteranceTimerRef.current);
+        maxUtteranceTimerRef.current = null;
       }
       if (flushPcmUtteranceRef.current && speechPcmRef.current.length > 0) {
         flushPcmUtteranceRef.current({ isFinalFlush: true, fastMode });
@@ -2752,7 +2803,10 @@ export function SoftwareOverlay({
                   is_final?: boolean;
                   speech_final?: boolean;
                   channel?: {
-                    alternatives?: Array<{ transcript?: string }>;
+                    alternatives?: Array<{
+                      transcript?: string;
+                      confidence?: number;
+                    }>;
                   };
                 };
 
@@ -2763,8 +2817,8 @@ export function SoftwareOverlay({
                 );
 
                 // Sync mirror refs cleanly from single-source-of-truth TranscriptAccumulator.
-                // `currentUtteranceBufferRef` accumulates all `is_final: true` chunks and
-                // is only flushed on Deepgram `UtteranceEnd` or manual Force Answer (Alt+X).
+                // `currentUtteranceBufferRef` accumulates `is_final: true` chunks and clears
+                // immediately upon dispatch (450ms post-final / 2.2s hard cap / UtteranceEnd / Alt+X).
                 committedTextRef.current = [
                   ...transcriptAccRef.current.getCommittedSegments(),
                 ];
@@ -2795,11 +2849,34 @@ export function SoftwareOverlay({
                   };
                 }
 
+                // Hard 2.2s max-buffer timer from first spoken word of an utterance so no
+                // single question ever waits indefinitely if background audio keeps streaming.
+                if (
+                  transcriptAccRef.current.hasContent() &&
+                  maxUtteranceTimerRef.current === null
+                ) {
+                  maxUtteranceTimerRef.current = window.setTimeout(() => {
+                    maxUtteranceTimerRef.current = null;
+                    if (transcriptAccRef.current.hasContent()) {
+                      dgUtteranceStartedAtRef.current = 0;
+                      pendingFinalizeRef.current = {
+                        fastMode: false,
+                        forceFinalize: true,
+                      };
+                      commitPendingAnswerIfReady();
+                    }
+                  }, MAX_UTTERANCE_DISPATCH_MS);
+                }
+
                 if (result.shouldFinalizeNow) {
                   dgUtteranceStartedAtRef.current = 0;
                   if (pauseTriggerTimerRef.current !== null) {
                     window.clearTimeout(pauseTriggerTimerRef.current);
                     pauseTriggerTimerRef.current = null;
+                  }
+                  if (maxUtteranceTimerRef.current !== null) {
+                    window.clearTimeout(maxUtteranceTimerRef.current);
+                    maxUtteranceTimerRef.current = null;
                   }
                   pendingFinalizeRef.current = {
                     fastMode: false,
@@ -2876,9 +2953,9 @@ export function SoftwareOverlay({
         void openDeepgramLiveSocket(0);
 
         // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
-        // Wait 1.15s of silence before finalizing so brief mid-question pauses never cut off.
-        const FALLBACK_PAUSE_MS = 1150;
-        const FALLBACK_MAX_UTTERANCE_MS = 2_800;
+        // Dispatch after 450ms silence or 2.2s hard utterance cap so questions never merge.
+        const FALLBACK_PAUSE_MS = 450;
+        const FALLBACK_MAX_UTTERANCE_MS = MAX_UTTERANCE_DISPATCH_MS;
 
         const maxPreRollFrames = Math.max(
           1,
@@ -3673,7 +3750,7 @@ export function SoftwareOverlay({
     startSelectedAudioSource,
   ]);
 
-  // Reconnect (Alt+R) — sync remaining quota & pull the latest live Vercel deployment cleanly
+  // Reconnect (Alt+R) / Sync Quota — upgrade any legacy 5-limit quota to 100 & pull latest live deployment cleanly
   const handleReconnect = useCallback(async () => {
     if (glitchTimerRef.current !== null) {
       window.clearInterval(glitchTimerRef.current);
@@ -3683,7 +3760,22 @@ export function SoftwareOverlay({
     setIsReconnecting(true);
 
     try {
-      // Flush any unsynced elapsed seconds before reloading so zero time is lost
+      // Auto-upgrade any local 5-limit testing quota immediately & sync backend before reload
+      if (!activeSessionToken?.quota?.isAgentDemo) {
+        setMaxPrompts((p) => Math.max(100, p));
+        setCaptureLimit((c) => Math.max(100, c));
+        if (
+          quotaBlockedReasonRef.current &&
+          promptsUsed < 100 &&
+          /prompt limit|capture limit|Free 5-Min Demo Complete/i.test(
+            quotaBlockedReasonRef.current
+          )
+        ) {
+          quotaBlockedReasonRef.current = null;
+          setQuotaBlockedReason(null);
+          setFreeTrialRefillCountdownSec(0);
+        }
+      }
       if (tokenStateRef.current?.token) {
         const elapsed = unsyncedSecondsRef.current;
         unsyncedSecondsRef.current = 0;
@@ -3691,6 +3783,12 @@ export function SoftwareOverlay({
           await syncTokenElapsedSeconds(tokenStateRef.current.token, elapsed).catch(
             () => {}
           );
+        }
+        const refreshed = await fetchTokenQuota(tokenStateRef.current.token).catch(
+          () => null
+        );
+        if (refreshed?.ok) {
+          applyQuotaSnapshot(refreshed.quota);
         }
       }
       resetBackendHealthCache();
@@ -3706,7 +3804,7 @@ export function SoftwareOverlay({
     } finally {
       setIsReconnecting(false);
     }
-  }, []);
+  }, [activeSessionToken?.quota?.isAgentDemo, applyQuotaSnapshot, promptsUsed]);
 
   // Glitch (4s / 6s / 8s / 10s)
   const handleGlitchTrigger = useCallback(() => {
@@ -3801,6 +3899,28 @@ export function SoftwareOverlay({
       return;
     }
 
+    // Automatically upgrade any existing 5-limit testing session to 100/100 on Start
+    if (!tokenStateRef.current?.quota?.isAgentDemo) {
+      setMaxPrompts((p) => Math.max(100, p));
+      setCaptureLimit((c) => Math.max(100, c));
+      if (
+        quotaBlockedReasonRef.current &&
+        promptsUsed < 100 &&
+        /prompt limit|capture limit|Free 5-Min Demo Complete/i.test(
+          quotaBlockedReasonRef.current
+        )
+      ) {
+        quotaBlockedReasonRef.current = null;
+        setQuotaBlockedReason(null);
+        setFreeTrialRefillCountdownSec(0);
+      }
+      if (tokenStateRef.current?.token) {
+        void fetchTokenQuota(tokenStateRef.current.token).then((res) => {
+          if (res.ok) applyQuotaSnapshot(res.quota);
+        });
+      }
+    }
+
     if (quotaBlockedReasonRef.current) {
       return;
     }
@@ -3837,9 +3957,11 @@ export function SoftwareOverlay({
       await startSelectedAudioSource(selectedAudioInputRef.current);
     }
   }, [
+    applyQuotaSnapshot,
     connectEventStream,
     ensureActiveSessionRecord,
     pauseEngineSession,
+    promptsUsed,
     startSelectedAudioSource,
   ]);
 

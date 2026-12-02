@@ -131,8 +131,8 @@ export function resetBackendHealthCache(): void {
 
 export const FREE_TRIAL_MINUTES_CLIENT = 5;
 export const FREE_TRIAL_SECONDS_CLIENT = 5 * 60;
-export const FREE_TRIAL_MAX_QUESTIONS_CLIENT = 5;
-export const FREE_TRIAL_MAX_CAPTURES_CLIENT = 5;
+export const FREE_TRIAL_MAX_QUESTIONS_CLIENT = 100;
+export const FREE_TRIAL_MAX_CAPTURES_CLIENT = 100;
 export const FREE_TRIAL_REFILL_COOLDOWN_MS_CLIENT = 15 * 60 * 1000;
 
 export function formatTrialCountdownMMSSClient(totalSeconds: number): string {
@@ -174,6 +174,20 @@ export function syncUserTrialCreditsClient(
   }
 
   let next = { ...credits };
+  if (next.maxQuestions < FREE_TRIAL_MAX_QUESTIONS_CLIENT) {
+    next.maxQuestions = FREE_TRIAL_MAX_QUESTIONS_CLIENT;
+  }
+  if (next.maxCaptures < FREE_TRIAL_MAX_CAPTURES_CLIENT) {
+    next.maxCaptures = FREE_TRIAL_MAX_CAPTURES_CLIENT;
+  }
+  if (
+    typeof next.nextRefillAt === "number" &&
+    next.remainingSeconds > 0 &&
+    next.usedQuestions < next.maxQuestions &&
+    next.usedCaptures < next.maxCaptures
+  ) {
+    next.nextRefillAt = null;
+  }
   if (typeof next.nextRefillAt === "number" && nowMs >= next.nextRefillAt) {
     next = {
       ...next,
@@ -1075,9 +1089,9 @@ function buildDefaultQuotaSnapshot(
     remainingSeconds: clamped,
     remainingMinutes: Math.ceil(clamped / 60),
     capturesUsed: storedCredits?.usedCaptures ?? 0,
-    captureLimit: isPro ? storedCredits?.maxCaptures ?? 80 : FREE_TRIAL_MAX_CAPTURES_CLIENT,
+    captureLimit: isPro ? storedCredits?.maxCaptures ?? 100 : FREE_TRIAL_MAX_CAPTURES_CLIENT,
     promptsUsed: storedCredits?.usedQuestions ?? 0,
-    promptLimit: isPro ? storedCredits?.maxQuestions ?? 80 : FREE_TRIAL_MAX_QUESTIONS_CLIENT,
+    promptLimit: isPro ? storedCredits?.maxQuestions ?? 100 : FREE_TRIAL_MAX_QUESTIONS_CLIENT,
     expiresAt: null,
     nextRefillAt: isPro ? null : storedCredits?.nextRefillAt ?? null,
     nextRefillRemainingSeconds: isPro ? 0 : storedCredits?.nextRefillRemainingSeconds ?? 0,

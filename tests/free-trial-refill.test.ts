@@ -54,7 +54,7 @@ function runTest(name: string, fn: () => void | Promise<void>): Promise<void> {
 async function main() {
   try {
     await runTest(
-      "1. New User Signup initializes FREE TRIAL (5 mins, 0/5 questions, 0/5 captures, nextRefillAt: null)",
+      "1. New User Signup initializes FREE TRIAL (5 mins, 0/100 questions, 0/100 captures, nextRefillAt: null)",
       () => {
         resetAdminStoreForTest();
         resetTrialCreditsStoreForTest();
@@ -83,21 +83,21 @@ async function main() {
         assert.equal(acc.planTier, "free_trial");
         assert.equal(acc.planType, "Free Trial");
         assert.equal(acc.remainingSeconds, 300);
-        assert.equal(acc.promptLimit, 5);
-        assert.equal(acc.captureLimit, 5);
+        assert.equal(acc.promptLimit, 100);
+        assert.equal(acc.captureLimit, 100);
         assert.equal(acc.nextRefillAt, null);
       }
     );
 
     await runTest(
-      "2. Demo Quota Enforcement blocks 6th question, 6th capture, and 5-min exhaustion & starts 15-min cooldown",
+      "2. Demo Quota Enforcement blocks 101st question, 101st capture, and 5-min exhaustion & starts 15-min cooldown",
       () => {
         resetAdminStoreForTest();
         resetTrialCreditsStoreForTest();
 
         const t0 = 1_750_000_000_000;
 
-        // 2A: Question quota (5 allowed, 6th blocked, nextRefillAt = t0 + 15m)
+        // 2A: Question quota (100 allowed, 101st blocked, nextRefillAt = t0 + 15m)
         const qTok = "CP-QUEST1-000002-BBBB";
         registerRegularToken({
           token: qTok,
@@ -105,7 +105,7 @@ async function main() {
           email: "q-tester@example.com",
         });
 
-        for (let i = 1; i <= 5; i++) {
+        for (let i = 1; i <= FREE_TRIAL_MAX_QUESTIONS; i++) {
           const check = checkQuotaForAction(qTok, "answer", t0);
           assert.equal(check.allowed, true, `Question #${i} should be allowed`);
           const snap = consumeAccountUsage(qTok, { addPrompts: 1 }, t0);
@@ -114,13 +114,13 @@ async function main() {
           assert.equal(snap.capturesUsed, 0);
         }
 
-        const sixthQ = checkQuotaForAction(qTok, "answer", t0);
-        assert.equal(sixthQ.allowed, false, "6th question must be blocked");
-        assert.ok(sixthQ.quota);
-        assert.equal(sixthQ.quota.nextRefillAt, t0 + FREE_TRIAL_REFILL_COOLDOWN_MS);
-        assert.match(sixthQ.reason, /Free 5-Min Demo Complete/i);
+        const blockedQ = checkQuotaForAction(qTok, "answer", t0);
+        assert.equal(blockedQ.allowed, false, "101st question must be blocked");
+        assert.ok(blockedQ.quota);
+        assert.equal(blockedQ.quota.nextRefillAt, t0 + FREE_TRIAL_REFILL_COOLDOWN_MS);
+        assert.match(blockedQ.reason, /Free 5-Min Demo Complete/i);
 
-        // 2B: Capture quota (5 allowed independently of prompts, 6th blocked, nextRefillAt = t0 + 15m)
+        // 2B: Capture quota (100 allowed independently of prompts, 101st blocked, nextRefillAt = t0 + 15m)
         const cTok = "CP-CAPTR1-000003-CCCC";
         registerRegularToken({
           token: cTok,
@@ -128,7 +128,7 @@ async function main() {
           email: "c-tester@example.com",
         });
 
-        for (let i = 1; i <= 5; i++) {
+        for (let i = 1; i <= FREE_TRIAL_MAX_CAPTURES; i++) {
           const check = checkQuotaForAction(cTok, "capture", t0);
           assert.equal(check.allowed, true, `Capture #${i} should be allowed`);
           const snap = consumeAccountUsage(cTok, { addCaptures: 1 }, t0);
@@ -137,10 +137,10 @@ async function main() {
           assert.equal(snap.promptsUsed, 0, "Captures must not increment prompts");
         }
 
-        const sixthC = checkQuotaForAction(cTok, "capture", t0);
-        assert.equal(sixthC.allowed, false, "6th capture must be blocked");
-        assert.ok(sixthC.quota);
-        assert.equal(sixthC.quota.nextRefillAt, t0 + FREE_TRIAL_REFILL_COOLDOWN_MS);
+        const blockedC = checkQuotaForAction(cTok, "capture", t0);
+        assert.equal(blockedC.allowed, false, "101st capture must be blocked");
+        assert.ok(blockedC.quota);
+        assert.equal(blockedC.quota.nextRefillAt, t0 + FREE_TRIAL_REFILL_COOLDOWN_MS);
 
         // 2C: 5-minute time exhaustion (300s elapsed -> 0 remaining, cooldown = +15m)
         const tTok = "CP-TIMER1-000004-DDDD";
@@ -175,7 +175,7 @@ async function main() {
           email: "refill@example.com",
         });
 
-        consumeAccountUsage(tok, { elapsedSeconds: 300, addPrompts: 5, addCaptures: 5 }, t0);
+        consumeAccountUsage(tok, { elapsedSeconds: 300, addPrompts: 100, addCaptures: 100 }, t0);
 
         // At +14 minutes: still in cooldown (~60s remaining)
         const t14 = t0 + 14 * 60 * 1000;
@@ -193,9 +193,9 @@ async function main() {
         assert.equal(refilledSnap.remainingSeconds, 300);
         assert.equal(refilledSnap.remainingMinutes, 5);
         assert.equal(refilledSnap.promptsUsed, 0);
-        assert.equal(refilledSnap.promptLimit, 5);
+        assert.equal(refilledSnap.promptLimit, 100);
         assert.equal(refilledSnap.capturesUsed, 0);
-        assert.equal(refilledSnap.captureLimit, 5);
+        assert.equal(refilledSnap.captureLimit, 100);
         assert.equal(refilledSnap.nextRefillAt, null);
         assert.equal(refilledSnap.blockedReason, null);
 

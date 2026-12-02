@@ -128,6 +128,7 @@ const IT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:eye\s+dock)\b/gi, "IDoc"],
   [/\b(?:rest\s+a\s+p\s+i)\b/gi, "REST API"],
   [/\b(?:a\s+p\s+i)\b/gi, "API"],
+  [/\b(?:s[\s.]+p[\s.]+a)\b/gi, "SPA"],
   [/\b(?:h\s+t\s+m\s+l)\b/gi, "HTML"],
   [/\b(?:c\s+s\s+s)\b/gi, "CSS"],
 ];

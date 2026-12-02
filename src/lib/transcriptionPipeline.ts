@@ -16,13 +16,17 @@
 import {
   INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
   hasTrailingIncompleteWord,
+  isBackgroundNoiseFiller,
 } from "./questionFilter.ts";
 
 export const DEEPGRAM_ENDPOINTING_MS = 350;
 export const DEEPGRAM_UTTERANCE_END_MS = 2000;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
 export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1600;
-export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 950; // 350ms endpointing + 950ms = ~1.3s silence tolerance so brief mid-question pauses never cut off
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 450; // 450ms instant dispatch after any >=2-word is_final chunk
+export const INSTANT_FINAL_DISPATCH_MS = FAST_COMPLETE_QUESTION_TRIGGER_MS;
+export const MAX_UTTERANCE_DISPATCH_MS = 2200; // Hard 2.2s max-buffer cap from first spoken word
+export const MIN_DEEPGRAM_CONFIDENCE = 0.72;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
 /** Default microphone distance noise-gate thresholds (dBFS). */
@@ -176,7 +180,7 @@ export interface DeepgramStreamMessage {
   is_final?: boolean;
   speech_final?: boolean;
   channel?: {
-    alternatives?: Array<{ transcript?: string }>;
+    alternatives?: Array<{ transcript?: string; confidence?: number }>;
   };
 }
 
@@ -493,13 +497,27 @@ export class TranscriptAccumulator {
     const prevDisplay = this.getDisplayText();
 
     if (msg.type === "Results") {
-      const transcript = (
-        msg.channel?.alternatives?.[0]?.transcript || ""
-      )
+      const alt = msg.channel?.alternatives?.[0];
+      const transcript = (alt?.transcript || "")
         .replace(/\s+/g, " ")
         .trim();
+      const confidence =
+        typeof alt?.confidence === "number" ? alt.confidence : 1;
       const isFinal = Boolean(msg.is_final);
       const speechFinal = Boolean(msg.speech_final);
+
+      // Ignore low-confidence (< 0.72) background fragments & conversational noise fillers
+      // cleanly so they neither pollute `currentUtteranceBuffer` nor reset pending timers.
+      if (opts?.fastCompleteTrigger && transcript) {
+        if (confidence < MIN_DEEPGRAM_CONFIDENCE || isBackgroundNoiseFiller(transcript)) {
+          return {
+            displayText: prevDisplay,
+            didUpdate: false,
+            shouldFinalizeNow: false,
+            silenceTimerActionMs: 0,
+          };
+        }
+      }
 
       if (transcript) {
         if (this.startedAtMs === null) {
@@ -532,17 +550,15 @@ export class TranscriptAccumulator {
         };
       }
 
-      // Buffer `is_final: true` chunks in `currentUtteranceBuffer` across mid-sentence pauses.
-      // When `speech_final: true` arrives on a trailing-incomplete fragment or comma, extend wait (+2.2s).
-      // For complete punctuated sentences, wait FAST_COMPLETE_QUESTION_TRIGGER_MS (950ms post-speech_final,
-      // ~1.3s real silence); for unpunctuated clauses wait SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS (1.6s)
-      // so natural mid-question thinking pauses NEVER cut off the speaker.
-      if (speechFinal && this.hasContent()) {
-        this.speechFinalAtMs = nowMs;
-        if (
-          hasTrailingIncompleteWord(nextDisplay) ||
-          /[,;:\u2014-]$/.test(nextDisplay.trim())
-        ) {
+      const wordCount = nextDisplay.split(/\s+/).filter(Boolean).length;
+      const isTrailingFragment =
+        hasTrailingIncompleteWord(nextDisplay) ||
+        /[,;:\u2014-]$/.test(nextDisplay.trim());
+
+      // Fast instant single-question dispatch: 450ms after ANY is_final:true chunk with >=2 words
+      // (without waiting on Deepgram UtteranceEnd if room/system noise keeps the stream open).
+      if (opts?.fastCompleteTrigger && isFinal && this.hasContent() && wordCount >= 2) {
+        if (isTrailingFragment) {
           return {
             displayText: nextDisplay,
             didUpdate,
@@ -551,35 +567,49 @@ export class TranscriptAccumulator {
               this.silenceTriggerMs + INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
           };
         }
-        if (opts?.fastCompleteTrigger) {
-          const wordCount = nextDisplay.split(/\s+/).filter(Boolean).length;
-          const endsWithTerminalPunct = /[?!.]$/.test(nextDisplay.trim());
-          if (endsWithTerminalPunct && wordCount >= 4) {
-            return {
-              displayText: nextDisplay,
-              didUpdate,
-              shouldFinalizeNow: false,
-              silenceTimerActionMs: FAST_COMPLETE_QUESTION_TRIGGER_MS,
-            };
-          }
-          if (wordCount >= 4) {
-            return {
-              displayText: nextDisplay,
-              didUpdate,
-              shouldFinalizeNow: false,
-              silenceTimerActionMs: this.silenceTriggerMs,
-            };
-          }
+        this.speechFinalAtMs = nowMs;
+        return {
+          displayText: nextDisplay,
+          didUpdate,
+          shouldFinalizeNow: false,
+          silenceTimerActionMs: INSTANT_FINAL_DISPATCH_MS,
+        };
+      }
+
+      if (speechFinal && this.hasContent()) {
+        this.speechFinalAtMs = nowMs;
+        if (isTrailingFragment) {
+          return {
+            displayText: nextDisplay,
+            didUpdate,
+            shouldFinalizeNow: false,
+            silenceTimerActionMs:
+              this.silenceTriggerMs + INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+          };
+        }
+        if (opts?.fastCompleteTrigger && wordCount >= 2) {
+          return {
+            displayText: nextDisplay,
+            didUpdate,
+            shouldFinalizeNow: false,
+            silenceTimerActionMs: FAST_COMPLETE_QUESTION_TRIGGER_MS,
+          };
         }
       } else if (transcript) {
         this.speechFinalAtMs = null;
+        return {
+          displayText: nextDisplay,
+          didUpdate,
+          shouldFinalizeNow: false,
+          silenceTimerActionMs: -1,
+        };
       }
 
       return {
         displayText: nextDisplay,
         didUpdate,
         shouldFinalizeNow: false,
-        silenceTimerActionMs: -1,
+        silenceTimerActionMs: transcript ? -1 : 0,
       };
     }
 

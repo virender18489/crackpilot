@@ -570,6 +570,24 @@ function syncAccountExpiry(account: StoredAccountInternal, nowMs = Date.now()): 
     }
   }
 
+    if (
+      account.status === "Active" &&
+      (account.promptLimit < FREE_TRIAL_MAX_QUESTIONS ||
+        account.captureLimit < FREE_TRIAL_MAX_CAPTURES)
+    ) {
+      account.promptLimit = Math.max(account.promptLimit, FREE_TRIAL_MAX_QUESTIONS);
+      account.captureLimit = Math.max(account.captureLimit, FREE_TRIAL_MAX_CAPTURES);
+      if (
+        typeof account.nextRefillAt === "number" &&
+        account.remainingSeconds > 0 &&
+        account.promptsUsed < account.promptLimit &&
+        account.capturesUsed < account.captureLimit
+      ) {
+        account.nextRefillAt = null;
+      }
+      changed = true;
+    }
+
   if (
     account.status === "Active" &&
     account.expiresAt &&
@@ -674,6 +692,12 @@ export function registerRegularToken(params: {
   if (existing) {
     if (params.label) existing.label = params.label;
     if (params.email) existing.email = params.email;
+    if (existing.promptLimit < FREE_TRIAL_MAX_QUESTIONS) {
+      existing.promptLimit = FREE_TRIAL_MAX_QUESTIONS;
+    }
+    if (existing.captureLimit < FREE_TRIAL_MAX_CAPTURES) {
+      existing.captureLimit = FREE_TRIAL_MAX_CAPTURES;
+    }
     persistStore();
     return sanitizePublicAccount(existing);
   }
@@ -687,8 +711,8 @@ export function registerRegularToken(params: {
       : "free_trial");
 
   const defaultMins = resolvedTier === "free_trial" ? FREE_TRIAL_MINUTES : 240;
-  const defaultCap = resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 80;
-  const defaultPrompts = resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 80;
+  const defaultCap = resolvedTier === "free_trial" ? FREE_TRIAL_MAX_CAPTURES : 100;
+  const defaultPrompts = resolvedTier === "free_trial" ? FREE_TRIAL_MAX_QUESTIONS : 100;
 
   const minutes = Math.max(0, Math.min(43200, Math.round(params.minutes ?? defaultMins)));
   const remainingSeconds =
@@ -764,7 +788,7 @@ export function createManagedAccount(params: {
   const cleanMinutes = Math.max(1, Math.min(43200, Math.round(params.minutes || (isDemo ? 30 : 240))));
   const cleanCaptureLimit = Math.max(
     1,
-    Math.min(50000, Math.round(params.captureLimit || (isDemo ? 15 : 80)))
+    Math.min(50000, Math.round(params.captureLimit || 100))
   );
   const cleanPromptLimit = Math.max(
     cleanCaptureLimit,

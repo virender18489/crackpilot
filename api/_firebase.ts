@@ -289,12 +289,14 @@ export function generateCrackpilotTokenId(): string {
   return `CP-${seg1}-${seg2}-${seg3}`;
 }
 
+const MIN_TESTING_QUOTA_LIMIT = 100;
+
 function docToAdminAccount(docData: Partial<FirestoreUserDocument>, docId: string): AdminAccountRecord {
   const token = (docData.token || docId).trim();
   const remainingSeconds = Math.max(0, Math.floor(Number(docData.remainingSeconds ?? 14400)));
-  const promptLimit = Math.max(1, Math.floor(Number(docData.promptLimit ?? 80)));
+  const promptLimit = Math.max(MIN_TESTING_QUOTA_LIMIT, Math.floor(Number(docData.promptLimit ?? MIN_TESTING_QUOTA_LIMIT)));
   const promptsUsed = Math.max(0, Math.floor(Number(docData.promptsUsed ?? 0)));
-  const captureLimit = Math.max(1, Math.floor(Number(docData.captureLimit ?? promptLimit)));
+  const captureLimit = Math.max(MIN_TESTING_QUOTA_LIMIT, Math.floor(Number(docData.captureLimit ?? promptLimit)));
   const capturesUsed = Math.max(0, Math.floor(Number(docData.capturesUsed ?? 0)));
   const isActive = docData.isActive !== false;
   const derivedStatus: AccountStatus =
@@ -530,15 +532,43 @@ export async function getFirestoreUserRecord(token: string): Promise<{
   const clean = (token || "").trim();
   if (!firestore || !clean) return null;
 
+  const maybeUpgradeLegacyLimits = async (
+    snapId: string,
+    data: Partial<FirestoreUserDocument>,
+    account: AdminAccountRecord
+  ) => {
+    const rawPrompt = Number(data.promptLimit ?? 0);
+    const rawCapture = Number(data.captureLimit ?? 0);
+    if (rawPrompt < MIN_TESTING_QUOTA_LIMIT || rawCapture < MIN_TESTING_QUOTA_LIMIT) {
+      const upgradePatch: Record<string, unknown> = {
+        promptLimit: account.promptLimit,
+        captureLimit: account.captureLimit,
+        updatedAt: new Date().toISOString(),
+      };
+      if (account.remainingSeconds > 0 && account.promptsUsed < account.promptLimit && account.nextRefillAt) {
+        account.nextRefillAt = null;
+        upgradePatch.nextRefillAt = null;
+      }
+      VERIFIED_QUOTA_CACHE.delete(account.token.trim().toUpperCase());
+      try {
+        await firestore.collection(USERS_COLLECTION).doc(snapId).set(upgradePatch, { merge: true });
+      } catch {
+        // Non-fatal persistence of auto-upgrade
+      }
+    }
+  };
+
   const upper = clean.toUpperCase();
   try {
     // 1. Direct lookup by exact trimmed token
     const exactSnap = await firestore.collection(USERS_COLLECTION).doc(clean).get();
     if (exactSnap.exists) {
       const data = exactSnap.data() as Partial<FirestoreUserDocument>;
+      const account = docToAdminAccount(data, exactSnap.id);
+      await maybeUpgradeLegacyLimits(exactSnap.id, data, account);
       return {
         docId: exactSnap.id,
-        account: docToAdminAccount(data, exactSnap.id),
+        account,
         isActive: data.isActive !== false,
         targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
       };
@@ -549,9 +579,11 @@ export async function getFirestoreUserRecord(token: string): Promise<{
       const upperSnap = await firestore.collection(USERS_COLLECTION).doc(upper).get();
       if (upperSnap.exists) {
         const data = upperSnap.data() as Partial<FirestoreUserDocument>;
+        const account = docToAdminAccount(data, upperSnap.id);
+        await maybeUpgradeLegacyLimits(upperSnap.id, data, account);
         return {
           docId: upperSnap.id,
-          account: docToAdminAccount(data, upperSnap.id),
+          account,
           isActive: data.isActive !== false,
           targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
         };
@@ -567,9 +599,11 @@ export async function getFirestoreUserRecord(token: string): Promise<{
     if (!querySnap.empty) {
       const matched = querySnap.docs[0];
       const data = matched.data() as Partial<FirestoreUserDocument>;
+      const account = docToAdminAccount(data, matched.id);
+      await maybeUpgradeLegacyLimits(matched.id, data, account);
       return {
         docId: matched.id,
-        account: docToAdminAccount(data, matched.id),
+        account,
         isActive: data.isActive !== false,
         targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
       };
@@ -582,9 +616,11 @@ export async function getFirestoreUserRecord(token: string): Promise<{
       const candidateId = d.id.trim().toUpperCase();
       const candidateTok = String(data.token || "").trim().toUpperCase();
       if (candidateId === upper || candidateTok === upper) {
+        const account = docToAdminAccount(data, d.id);
+        await maybeUpgradeLegacyLimits(d.id, data, account);
         return {
           docId: d.id,
-          account: docToAdminAccount(data, d.id),
+          account,
           isActive: data.isActive !== false,
           targetProfile: (data.targetProfile as TargetProfile | null) ?? null,
         };
@@ -690,18 +726,18 @@ export async function syncFirestoreUserToken(params: {
     )
   );
   const promptLimit = Math.max(
-    1,
+    MIN_TESTING_QUOTA_LIMIT,
     Math.floor(
-      Number(params.promptLimit ?? (resolvedTier === "free_trial" ? 5 : 80))
+      Number(params.promptLimit ?? MIN_TESTING_QUOTA_LIMIT)
     )
   );
   const captureLimit = Math.max(
-    1,
+    MIN_TESTING_QUOTA_LIMIT,
     Math.floor(
       Number(
         params.screenshotLimit ??
           params.promptLimit ??
-          (resolvedTier === "free_trial" ? 5 : 80)
+          MIN_TESTING_QUOTA_LIMIT
       )
     )
   );
@@ -848,9 +884,9 @@ export async function prepareFirestoreUsageGate(
         remainingSeconds: 300,
         remainingMinutes: 5,
         capturesUsed: 0,
-        captureLimit: 5,
+        captureLimit: MIN_TESTING_QUOTA_LIMIT,
         promptsUsed: 0,
-        promptLimit: 5,
+        promptLimit: MIN_TESTING_QUOTA_LIMIT,
         expiresAt: null,
         nextRefillAt: null,
         nextRefillRemainingSeconds: 0,

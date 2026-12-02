@@ -322,13 +322,23 @@ const CASUAL_EXACT_PHRASES = new Set([
   "check",
   "mic check",
   "audio check",
+  "what happened",
+  "hi nancy",
+  "what is yes",
+  "whats yes",
+  "i need to go",
+  "i have to go",
+  "gotta go",
+  "who is that",
 ]);
 
 const CASUAL_PATTERNS: RegExp[] = [
   // Pure numbers / time durations / casual time mentions ("Twenty minute.", "Five minutes", "10 seconds", "Half an hour")
   /^(?:about\s+|around\s+|like\s+|just\s+|only\s+|in\s+|for\s+)?(?:a|an|half\s+an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|twenty\s+five|thirty|forty|forty\s+five|fifty|sixty|\d+)\s+(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|rupee|rupees|dollar|dollars|bucks)\b[.!?]*$/i,
-  // Meeting housekeeping / audio-video checks
+  // Meeting housekeeping / audio-video checks & brief background conversational noise
   /^(?:hey|hi|hello|okay|ok|alright|sorry|please|excuse me)?\s*,?\s*(?:can you hear me|am i audible|are you able to hear me|can you see my screen|is my screen visible|you(?:'re| are) on mute|wait a (?:sec|second|minute|moment)|give me a (?:sec|second|minute|moment)|hold on(?: a (?:sec|second|minute))?|let me (?:check|see|share my screen|open that)|one (?:sec|second|minute|moment)|just a (?:sec|second|minute|moment)|are you ready|shall we (?:start|begin)|what time is it|how much time (?:is left|do we have))\b[^a-z0-9]*$/i,
+  /^(?:hi|hello|hey),?\s+[a-z]{2,18}\b[.!?]*$/i,
+  /^(?:what happened|what(?:'s| is) yes|i need to go|i have to go|i gotta go|gotta go)\b[.!?]*$/i,
   // Casual gratitude / sign-offs / pleasantries
   /^(?:ok|okay|alright|sure|yeah|yes)?\s*,?\s*(?:thank you(?: so much| very much)?|thanks(?: a lot)?|have a (?:good|great|nice) day|nice talking to you|nice meeting you|how are you(?: doing)?|i(?:'m| am) (?:good|fine|doing well))\b[^a-z0-9]*$/i,
   // Casual household / room chatter without technical terms
@@ -408,6 +418,8 @@ const CORE_TECHNICAL_TERMS = new Set([
   "babel",
   "ssr",
   "csr",
+  "spa",
+  "mpa",
   "hydration",
   "cors",
   "csrf",
@@ -743,6 +755,25 @@ function normalizeForCasualMatch(text: string): string {
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function isBackgroundNoiseFiller(rawText: string): boolean {
+  const normalized = normalizeSpaces(rawText);
+  if (!normalized) return true;
+  const casualNorm = normalizeForCasualMatch(normalized);
+  if (!casualNorm) return true;
+  if (CASUAL_EXACT_PHRASES.has(casualNorm)) return true;
+  if (CASUAL_PATTERNS.some((re) => re.test(normalized) || re.test(casualNorm))) {
+    return true;
+  }
+  const words = casualNorm.split(" ").filter(Boolean);
+  if (
+    words.length <= 2 &&
+    words.every((w) => VERBAL_FILLERS.has(w) || CASUAL_EXACT_PHRASES.has(w))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function extractMeaningfulWords(text: string): string[] {
