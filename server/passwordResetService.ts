@@ -78,31 +78,38 @@ export async function handleForgotPasswordRequest(params: {
     tokenLookup = createLocalPasswordResetToken(cleanEmail);
   }
 
-  if (tokenLookup.found) {
-    const appUrl = (process.env.APP_URL || "https://crackpilot.vercel.app")
-      .trim()
-      .replace(/\/+$/, "");
-    const resetLink = `${appUrl}/reset-password?token=${tokenLookup.rawToken}&email=${encodeURIComponent(cleanEmail)}`;
+  if (!tokenLookup.found) {
+    return {
+      status: 404,
+      payload: {
+        ok: false,
+        error: "No account found with this email address.",
+      },
+    };
+  }
 
-    const emailRes = await sendPasswordResetEmail({
-      to: cleanEmail,
-      resetLink,
-      userName: tokenLookup.name,
-    });
-    if (!emailRes.ok) {
-      return {
-        status: emailRes.status,
-        payload: { ok: false, error: emailRes.error },
-      };
-    }
+  const appUrl = (process.env.APP_URL || "https://crackpilot.vercel.app")
+    .trim()
+    .replace(/\/+$/, "");
+  const resetLink = `${appUrl}/reset-password?token=${tokenLookup.rawToken}&email=${encodeURIComponent(cleanEmail)}`;
+
+  const emailRes = await sendPasswordResetEmail({
+    to: cleanEmail,
+    resetLink,
+    userName: tokenLookup.name,
+  });
+  if (!emailRes.ok) {
+    return {
+      status: emailRes.status,
+      payload: { ok: false, error: emailRes.error },
+    };
   }
 
   return {
     status: 200,
     payload: {
       ok: true,
-      message:
-        "If an account exists for that email address, we have sent password reset instructions.",
+      message: "Password reset link sent to your email. Please check your inbox and spam folder.",
     },
   };
 }

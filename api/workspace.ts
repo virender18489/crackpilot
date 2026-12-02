@@ -145,6 +145,7 @@ export default async function handler(
   if (
     method === "POST" &&
     (route === "auth/login" ||
+      route === "auth/signup" ||
       route === "auth/forgot-password" ||
       route === "auth/reset-password" ||
       route === "session/start")
@@ -255,8 +256,8 @@ export default async function handler(
     return;
   }
 
-  // 2b. /api/auth/login (POST) — strict password verification + HttpOnly signed cookie
-  if (route === "auth/login" && method === "POST") {
+  // 2b. /api/auth/login & /api/auth/signup (POST) — strict password verification + HttpOnly signed cookie
+  if ((route === "auth/login" || route === "auth/signup") && method === "POST") {
     const body = await readJsonBody<{
       email?: string;
       name?: string;
@@ -269,7 +270,12 @@ export default async function handler(
       res.end(JSON.stringify({ ok: false, error: "Valid email address is required." }));
       return;
     }
-    const authMode = body.mode === "signup" ? "signup" : "signin";
+    const authMode =
+      route === "auth/signup"
+        ? "signup"
+        : body.mode === "signup"
+          ? "signup"
+          : "signin";
     const password = typeof body.password === "string" ? body.password : "";
     if (!password) {
       res.statusCode = 400;

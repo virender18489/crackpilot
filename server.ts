@@ -737,27 +737,29 @@ async function startServer() {
     });
   });
 
-  app.post("/api/auth/login", async (req, res) => {
-    const ip = getClientIp(req);
-    const rl = checkRateLimit({ key: `auth-login:${ip}`, limit: 25, windowMs: 5 * 60_000 });
-    if (!rl.allowed) {
-      appLog("warn", "security", "User login rate limit exceeded", { ip });
-      res.setHeader("Retry-After", String(rl.retryAfterSec));
-      res.status(429).json({ ok: false, error: "Too many login attempts. Please try again later." });
-      return;
-    }
-    const { email, name, password, mode } = req.body as {
-      email?: string;
-      name?: string;
-      password?: string;
-      mode?: "signin" | "signup";
-    };
-    const cleanEmail = (email || "").trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes("@")) {
-      res.status(400).json({ ok: false, error: "Valid email address is required." });
-      return;
-    }
-    const authMode = mode === "signup" ? "signup" : "signin";
+  const handleWorkspaceAuthRequest =
+    (forcedMode?: "signin" | "signup") =>
+    async (req: express.Request, res: express.Response) => {
+      const ip = getClientIp(req);
+      const rl = checkRateLimit({ key: `auth-login:${ip}`, limit: 25, windowMs: 5 * 60_000 });
+      if (!rl.allowed) {
+        appLog("warn", "security", "User login rate limit exceeded", { ip });
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        res.status(429).json({ ok: false, error: "Too many login attempts. Please try again later." });
+        return;
+      }
+      const { email, name, password, mode } = req.body as {
+        email?: string;
+        name?: string;
+        password?: string;
+        mode?: "signin" | "signup";
+      };
+      const cleanEmail = (email || "").trim().toLowerCase();
+      if (!cleanEmail || !cleanEmail.includes("@")) {
+        res.status(400).json({ ok: false, error: "Valid email address is required." });
+        return;
+      }
+      const authMode = forcedMode || (mode === "signup" ? "signup" : "signin");
     const isHttps =
       req.secure ||
       String(req.headers["x-forwarded-proto"] || "").toLowerCase().includes("https");
@@ -886,7 +888,10 @@ async function startServer() {
       credits,
       token: validExistingToken,
     });
-  });
+  };
+
+  app.post("/api/auth/login", handleWorkspaceAuthRequest());
+  app.post("/api/auth/signup", handleWorkspaceAuthRequest("signup"));
 
   app.post("/api/auth/logout", (req, res) => {
     const bearer = extractBearerToken(req);

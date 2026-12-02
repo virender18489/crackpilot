@@ -1541,7 +1541,7 @@ async function ensureFirebaseAuthInitializedAndEmailEnabled(
 
 async function createFirebaseAuthUserRecord(
   app: App,
-  params: { email: string; displayName?: string }
+  params: { email: string; password?: string; displayName?: string }
 ): Promise<{ ok: true; localId?: string } | { ok: false; error: string }> {
   const projectId = (
     readCleanEnv("FIREBASE_PROJECT_ID") ||
@@ -1551,6 +1551,11 @@ async function createFirebaseAuthUserRecord(
   if (!projectId || !accessToken) {
     return { ok: false, error: "Firebase project credentials unavailable." };
   }
+
+  const assignedPassword =
+    typeof params.password === "string" && params.password.length >= 6
+      ? params.password
+      : crypto.randomBytes(16).toString("hex");
 
   const doCreate = async () =>
     fetch(
@@ -1563,6 +1568,7 @@ async function createFirebaseAuthUserRecord(
         },
         body: JSON.stringify({
           email: params.email,
+          password: assignedPassword,
           displayName: params.displayName?.trim() || params.email.split("@")[0],
           emailVerified: false,
         }),
@@ -1573,6 +1579,9 @@ async function createFirebaseAuthUserRecord(
     let res = await doCreate();
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
+      if (errText.includes("EMAIL_EXISTS")) {
+        return { ok: true };
+      }
       if (errText.includes("CONFIGURATION_NOT_FOUND")) {
         const initRes = await ensureFirebaseAuthInitializedAndEmailEnabled(
           projectId,
@@ -1592,6 +1601,9 @@ async function createFirebaseAuthUserRecord(
     }
     if (!res.ok) {
       const retryErr = await res.text().catch(() => "");
+      if (retryErr.includes("EMAIL_EXISTS")) {
+        return { ok: true };
+      }
       return { ok: false, error: retryErr || `HTTP ${res.status}` };
     }
     const json = (await res.json()) as { localId?: string };
@@ -1909,6 +1921,29 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
       createdAt: now,
       updatedAt: now,
     });
+
+    // Auto-sync new signup user to Firebase Authentication so password reset works out of the box
+    if (firebaseApp) {
+      try {
+        const existingAuth = await lookupFirebaseAuthUserByEmail(firebaseApp, key);
+        if (!existingAuth) {
+          const authCreateRes = await createFirebaseAuthUserRecord(firebaseApp, {
+            email: key,
+            password: rawPassword,
+            displayName: formattedName,
+          });
+          if (!authCreateRes.ok) {
+            console.warn(
+              "[Crackpilot Firebase] Signup Firebase Auth sync warning:",
+              authCreateRes.error
+            );
+          }
+        }
+      } catch (authSyncErr) {
+        console.warn("[Crackpilot Firebase] Signup Firebase Auth sync failed:", authSyncErr);
+      }
+    }
+
     return {
       handled: true,
       ok: true,
@@ -2249,15 +2284,16 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
     if (!foundInFirestore && !authUserExists) {
       return {
         handled: true,
-        ok: true,
-        message:
-          "If an account exists for that email address, we have sent password reset instructions.",
+        ok: false,
+        status: 404,
+        error: "No account found with this email address.",
       };
     }
 
     if (!authUserExists && foundInFirestore) {
       const created = await createFirebaseAuthUserRecord(firebaseApp, {
         email: key,
+        password: crypto.randomBytes(16).toString("hex"),
         displayName,
       });
       if (!created.ok) {
