@@ -115,6 +115,9 @@ function getViewFromLocation(): RootView {
 
     if (isPortalPath(pathname) || mode === "portal") return "portal";
     if (pathname === "/admin" || mode === "admin") return "admin";
+    if (pathname === "/reset-password" && params.get("role") === "admin") {
+      return "admin";
+    }
     if (
       pathname === "/overlay" ||
       pathname === "/software" ||

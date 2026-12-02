@@ -140,12 +140,28 @@ export function AdminPanel({
   const [adminSubject, setAdminSubject] = useState<string | null>(null);
   const [redirectingNonAdmin, setRedirectingNonAdmin] = useState(false);
 
-  // Login / First-run setup form
-  const [identifierInput, setIdentifierInput] = useState(OWNER_ADMIN_EMAIL);
+  // Login / First-run setup / Admin Password Reset form
+  const [adminAuthMode, setAdminAuthMode] = useState<"login" | "forgot" | "reset">(() => {
+    if (typeof window === "undefined") return "login";
+    const sp = new URLSearchParams(window.location.search || "");
+    const tok = (sp.get("resetToken") || sp.get("token") || "").trim();
+    return tok ? "reset" : "login";
+  });
+  const [identifierInput, setIdentifierInput] = useState(() => {
+    if (typeof window === "undefined") return OWNER_ADMIN_EMAIL;
+    const sp = new URLSearchParams(window.location.search || "");
+    return (sp.get("email") || "").trim() || OWNER_ADMIN_EMAIL;
+  });
+  const [resetTokenInput, setResetTokenInput] = useState(() => {
+    if (typeof window === "undefined") return "";
+    const sp = new URLSearchParams(window.location.search || "");
+    return (sp.get("resetToken") || sp.get("token") || "").trim();
+  });
   const [passwordInput, setPasswordInput] = useState("");
   const [confirmPasswordInput, setConfirmPasswordInput] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   // Accounts & filters
   const [accounts, setAccounts] = useState<AdminAccountRecord[]>([]);
@@ -354,10 +370,110 @@ export function AdminPanel({
     return () => window.clearTimeout(timer);
   }, [authenticated, searchQuery, activeFilter, fetchAccounts]);
 
-  // Admin sign-in or first-run setup claim
+  // Admin sign-in, first-run setup claim, forgot-password, or reset-password
   const handleAdminAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
+
+    if (adminAuthMode === "forgot") {
+      const cleanEmail = identifierInput.trim();
+      if (!cleanEmail || !cleanEmail.includes("@")) {
+        setAuthError("Enter a valid Super Admin email address.");
+        return;
+      }
+      setAuthSubmitting(true);
+      try {
+        const resp = await fetch(apiUrl("/api/admin/forgot-password"), {
+          method: "POST",
+          credentials: "include",
+          headers: adminHeaders,
+          body: JSON.stringify({ email: cleanEmail }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          message?: string;
+          error?: string;
+        };
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || "Could not send Super Admin reset email.");
+        }
+        setAuthNotice(
+          data.message || "Super Admin password reset link sent to your email."
+        );
+      } catch (err) {
+        setAuthError(
+          err instanceof Error ? err.message : "Could not send Super Admin reset email."
+        );
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
+
+    if (adminAuthMode === "reset") {
+      const cleanEmail = identifierInput.trim();
+      if (!cleanEmail || !cleanEmail.includes("@")) {
+        setAuthError("Enter the authorized Super Admin email address.");
+        return;
+      }
+      if (!resetTokenInput.trim()) {
+        setAuthError("Admin reset token is missing. Open the exact reset link from your email.");
+        return;
+      }
+      if (passwordInput.length < 8) {
+        setAuthError("New Super Admin password must be at least 8 characters.");
+        return;
+      }
+      if (passwordInput !== confirmPasswordInput) {
+        setAuthError("New password and confirm password do not match.");
+        return;
+      }
+      setAuthSubmitting(true);
+      try {
+        const resp = await fetch(apiUrl("/api/admin/reset-password"), {
+          method: "POST",
+          credentials: "include",
+          headers: adminHeaders,
+          body: JSON.stringify({
+            email: cleanEmail,
+            token: resetTokenInput.trim(),
+            newPassword: passwordInput,
+            confirmPassword: confirmPasswordInput,
+          }),
+        });
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          subject?: string;
+          message?: string;
+          error?: string;
+        };
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || "Could not update Super Admin password.");
+        }
+        if (typeof window !== "undefined") {
+          window.history.replaceState({}, "", "/admin");
+        }
+        setAuthenticated(true);
+        setAdminSubject(data.subject || cleanEmail);
+        setPasswordInput("");
+        setConfirmPasswordInput("");
+        setResetTokenInput("");
+        setAdminAuthMode("login");
+        setAuthStatus((prev) =>
+          prev
+            ? { ...prev, authenticated: true, setupRequired: false }
+            : prev
+        );
+      } catch (err) {
+        setAuthError(
+          err instanceof Error ? err.message : "Could not update Super Admin password."
+        );
+      } finally {
+        setAuthSubmitting(false);
+      }
+      return;
+    }
 
     if (!backendAvailable) {
       if (!isOwnerUserEmail(identifierInput)) {
@@ -1000,7 +1116,25 @@ export function AdminPanel({
             <Lock className="h-4 w-4 text-zinc-500" />
           </div>
 
-          {isSetup ? (
+          {adminAuthMode === "forgot" ? (
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-[#a3e635]">
+                Admin Password Reset
+              </p>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Enter your authorized Super Admin email address to receive a secure password reset link.
+              </p>
+            </div>
+          ) : adminAuthMode === "reset" ? (
+            <div className="space-y-1">
+              <p className="text-xs font-semibold text-[#a3e635]">
+                Set New Admin Password
+              </p>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Choose a new password (at least 8 characters) to update Super Admin credentials and sign in immediately.
+              </p>
+            </div>
+          ) : isSetup ? (
             <div className="rounded-xl border border-[#b4f416]/30 bg-[#b4f416]/[0.07] p-3.5 text-xs text-zinc-200 space-y-1">
               <p className="font-semibold text-[#b4f416]">
                 One-Time Super Admin Setup
@@ -1026,34 +1160,62 @@ export function AdminPanel({
           <form onSubmit={handleAdminAuthSubmit} className="space-y-4">
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-zinc-300">
-                Super Admin Email / Username
+                {adminAuthMode === "login"
+                  ? "Super Admin Email / Username"
+                  : "Super Admin Email"}
               </span>
               <input
-                type="text"
+                type={adminAuthMode === "login" ? "text" : "email"}
                 required
                 value={identifierInput}
                 onChange={(e) => setIdentifierInput(e.target.value)}
                 placeholder={OWNER_ADMIN_EMAIL}
-                className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
+                className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
               />
             </label>
 
-            <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-zinc-300">
-                {isSetup ? "Create Super Admin Password (min 8 chars)" : "Password"}
-              </span>
-              <input
-                type="password"
-                required
-                minLength={isSetup ? 8 : 1}
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-                placeholder="••••••••••••"
-                className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
-              />
-            </label>
+            {adminAuthMode !== "forgot" && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="admin-password-input"
+                    className="text-xs font-medium text-zinc-300"
+                  >
+                    {adminAuthMode === "reset"
+                      ? "New Admin Password (min 8 chars)"
+                      : isSetup
+                        ? "Create Super Admin Password (min 8 chars)"
+                        : "Password"}
+                  </label>
+                  {adminAuthMode === "login" && !isSetup && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminAuthMode("forgot");
+                        setAuthError(null);
+                        setAuthNotice(null);
+                        setPasswordInput("");
+                      }}
+                      className="text-xs font-medium text-[#a3e635] hover:text-[#bef264] transition-colors cursor-pointer"
+                    >
+                      Forgot Password?
+                    </button>
+                  )}
+                </div>
+                <input
+                  id="admin-password-input"
+                  type="password"
+                  required
+                  minLength={isSetup || adminAuthMode === "reset" ? 8 : 1}
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
+                />
+              </div>
+            )}
 
-            {isSetup && (
+            {(isSetup || adminAuthMode === "reset") && (
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-zinc-300">
                   Confirm Password
@@ -1065,9 +1227,15 @@ export function AdminPanel({
                   value={confirmPasswordInput}
                   onChange={(e) => setConfirmPasswordInput(e.target.value)}
                   placeholder="••••••••••••"
-                  className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#b4f416] focus:outline-none"
+                  className="w-full rounded-lg border border-white/10 bg-[#0a0a0a] px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-[#a3e635] focus:outline-none"
                 />
               </label>
+            )}
+
+            {authNotice && (
+              <p className="rounded-lg border border-[#a3e635]/40 bg-[#a3e635]/10 px-3.5 py-2.5 text-xs text-[#bef264]">
+                {authNotice}
+              </p>
             )}
 
             {authError && (
@@ -1079,27 +1247,54 @@ export function AdminPanel({
             <button
               type="submit"
               disabled={authSubmitting}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#b4f416] px-4 py-2.5 text-sm font-bold text-[#0a0a0a] hover:bg-[#a3e012] transition-colors cursor-pointer disabled:opacity-60"
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#a3e635] px-4 py-2.5 text-sm font-bold text-[#0a0a0a] hover:bg-[#bef264] transition-colors cursor-pointer disabled:opacity-60"
             >
               <Shield className="h-4 w-4" />
               <span>
                 {authSubmitting
-                  ? "Verifying..."
-                  : isSetup
-                    ? "Claim Super Admin & Enter"
-                    : "Sign In to Admin Control Center"}
+                  ? adminAuthMode === "forgot"
+                    ? "Sending Reset Link..."
+                    : adminAuthMode === "reset"
+                      ? "Saving Password..."
+                      : "Verifying..."
+                  : adminAuthMode === "forgot"
+                    ? "Send Admin Reset Link"
+                    : adminAuthMode === "reset"
+                      ? "Save New Password & Sign In"
+                      : isSetup
+                        ? "Claim Super Admin & Enter"
+                        : "Sign In to Admin Control Center"}
               </span>
             </button>
           </form>
 
           <div className="flex items-center justify-between border-t border-white/[0.08] pt-4 text-xs">
-            <button
-              type="button"
-              onClick={onGoHome}
-              className="text-zinc-400 hover:text-white cursor-pointer"
-            >
-              ← Back to Website
-            </button>
+            {adminAuthMode !== "login" ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminAuthMode("login");
+                  setAuthError(null);
+                  setAuthNotice(null);
+                  setPasswordInput("");
+                  setConfirmPasswordInput("");
+                  if (typeof window !== "undefined" && window.location.search) {
+                    window.history.replaceState({}, "", "/admin");
+                  }
+                }}
+                className="text-[#a3e635] hover:text-[#bef264] font-medium cursor-pointer"
+              >
+                ← Back to Admin Sign In
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onGoHome}
+                className="text-zinc-400 hover:text-white cursor-pointer"
+              >
+                ← Back to Website
+              </button>
+            )}
             <button
               type="button"
               onClick={onRedirectDashboard}

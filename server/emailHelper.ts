@@ -7,6 +7,8 @@ export interface SendPasswordResetEmailParams {
   to: string;
   resetLink: string;
   userName?: string;
+  subject?: string;
+  heading?: string;
 }
 
 export type SendEmailResult =
@@ -32,12 +34,13 @@ function escapeHtml(value: string): string {
 function buildResetEmailHtml(params: SendPasswordResetEmailParams): string {
   const safeName = escapeHtml(params.userName?.trim() || "there");
   const safeLink = escapeHtml(params.resetLink);
+  const safeHeading = escapeHtml(params.heading?.trim() || "Reset your password");
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Reset your Crackpilot password</title>
+  <title>${safeHeading}</title>
 </head>
 <body style="margin:0;padding:24px;background-color:#050709;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#e4e4e7;">
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;margin:0 auto;background-color:#09090b;border:1px solid #27272a;border-radius:16px;overflow:hidden;">
@@ -57,7 +60,7 @@ function buildResetEmailHtml(params: SendPasswordResetEmailParams): string {
     </tr>
     <tr>
       <td style="padding:28px;">
-        <h1 style="margin:0 0 12px 0;font-size:22px;font-weight:700;color:#ffffff;">Reset your password</h1>
+        <h1 style="margin:0 0 12px 0;font-size:22px;font-weight:700;color:#ffffff;">${safeHeading}</h1>
         <p style="margin:0 0 16px 0;font-size:14px;line-height:1.6;color:#a1a1aa;">
           Hi ${safeName}, we received a request to reset your Crackpilot account password. Click the button below to choose a new password.
         </p>
@@ -90,7 +93,8 @@ export async function sendPasswordResetEmail(
   const smtpUser = (process.env.SMTP_USER || "").trim();
   const smtpPass = (process.env.SMTP_PASS || "").trim();
   const html = buildResetEmailHtml(params);
-  const text = `Reset your Crackpilot password (valid for 30 minutes):\n${params.resetLink}`;
+  const subject = params.subject?.trim() || "Reset your Crackpilot password";
+  const text = `${subject} (valid for 30 minutes):\n${params.resetLink}`;
 
   if (resendApiKey) {
     const from =
@@ -105,7 +109,7 @@ export async function sendPasswordResetEmail(
         body: JSON.stringify({
           from,
           to: [params.to],
-          subject: "Reset your Crackpilot password",
+          subject,
           html,
           text,
         }),
@@ -153,7 +157,7 @@ export async function sendPasswordResetEmail(
       await transporter.sendMail({
         from,
         to: params.to,
-        subject: "Reset your Crackpilot password",
+        subject,
         html,
         text,
       });

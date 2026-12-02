@@ -72,6 +72,11 @@ import {
   handleForgotPasswordRequest,
   handleResetPasswordRequest,
 } from "./server/passwordResetService.ts";
+import {
+  handleAdminForgotPasswordRequest,
+  handleAdminResetPasswordRequest,
+  verifyAdminCredentialsWithFirestore,
+} from "./server/adminPasswordResetService.ts";
 import { shouldBackendIgnoreTranscript } from "./src/lib/questionFilter.ts";
 import type {
   ActiveProblemContext,
@@ -179,6 +184,7 @@ import {
   createFirestoreAdminUser,
   deleteFirestoreInterviewSession,
   deleteFirestoreUser,
+  getFirestoreSuperAdminConfig,
   getFirestoreUserRecord,
   isFirebaseConfigured,
   listFirestoreAdminUsers,
@@ -1419,14 +1425,25 @@ async function startServer() {
   // =========================================================================
   // Hidden Owner-Only Super-Admin API (/api/admin/*)
   // =========================================================================
-  app.get("/api/admin/auth/status", (req, res) => {
+  app.get("/api/admin/auth/status", async (req, res) => {
     const config = getAdminAuthConfigStatus();
     const admin = getAuthenticatedAdmin(req);
+    let setupRequired = config.setupRequired;
+    let claimedConfigured = config.claimedConfigured;
+    if (setupRequired && isFirebaseConfigured()) {
+      const fsCfg = await getFirestoreSuperAdminConfig();
+      if (fsCfg?.passwordHash) {
+        setupRequired = false;
+        claimedConfigured = true;
+      }
+    }
     res.setHeader("Cache-Control", "no-store");
     res.json({
       authenticated: Boolean(admin),
       subject: admin?.subject ?? null,
       ...config,
+      claimedConfigured,
+      setupRequired,
     });
   });
 
@@ -1459,7 +1476,7 @@ async function startServer() {
     res.json({ ok: true, authenticated: true, subject: claim.email });
   });
 
-  app.post("/api/admin/auth/login", (req, res) => {
+  app.post("/api/admin/auth/login", async (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
     const ip = getClientIp(req);
     const rl = checkRateLimit({ key: `admin-login:${ip}`, limit: 15, windowMs: 5 * 60_000 });
@@ -1473,7 +1490,7 @@ async function startServer() {
       identifier?: string;
       password?: string;
     };
-    const result = verifyAdminCredentials(
+    const result = await verifyAdminCredentialsWithFirestore(
       String(identifier || ""),
       String(password || "")
     );
@@ -1488,6 +1505,51 @@ async function startServer() {
     appLog("info", "auth", "Admin login succeeded", { ip });
     res.json({ ok: true, authenticated: true, subject: result.subject });
   });
+
+  const handleAdminForgotRoute = async (req: express.Request, res: express.Response) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `admin-forgot:${ip}`, limit: 10, windowMs: 10 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ error: "Too many reset requests. Please try again later." });
+      return;
+    }
+    const body = (req.body || {}) as { email?: string };
+    const result = await handleAdminForgotPasswordRequest({ email: body.email });
+    res.status(result.status).json(result.payload);
+  };
+
+  const handleAdminResetRoute = async (req: express.Request, res: express.Response) => {
+    const ip = getClientIp(req);
+    const rl = checkRateLimit({ key: `admin-reset:${ip}`, limit: 15, windowMs: 10 * 60_000 });
+    if (!rl.allowed) {
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.status(429).json({ error: "Too many reset attempts. Please try again later." });
+      return;
+    }
+    const body = (req.body || {}) as {
+      email?: string;
+      token?: string;
+      newPassword?: string;
+      confirmPassword?: string;
+    };
+    const result = await handleAdminResetPasswordRequest({
+      email: body.email,
+      token: body.token,
+      newPassword: body.newPassword,
+      confirmPassword: body.confirmPassword,
+    });
+    if (result.status === 200 && result.resetEmail) {
+      const sessionToken = signAdminSessionToken(result.resetEmail);
+      res.setHeader("Set-Cookie", buildAdminSetCookieHeader(sessionToken));
+    }
+    res.status(result.status).json(result.payload);
+  };
+
+  app.post("/api/admin/forgot-password", handleAdminForgotRoute);
+  app.post("/api/admin/auth/forgot-password", handleAdminForgotRoute);
+  app.post("/api/admin/reset-password", handleAdminResetRoute);
+  app.post("/api/admin/auth/reset-password", handleAdminResetRoute);
 
   app.post("/api/admin/auth/logout", (req, res) => {
     if (!verifyAdminCsrf(req, res)) return;
@@ -2298,7 +2360,7 @@ async function startServer() {
     res.status(401).json({ ok: false, error: "Administrator portal authentication required." });
   };
 
-  app.post("/api/portal/login", (req, res) => {
+  app.post("/api/portal/login", async (req, res) => {
     const ipAddress = getClientIp(req);
     const rl = checkRateLimit({ key: `portal-login:${ipAddress}`, limit: 20, windowMs: 5 * 60_000 });
     if (!rl.allowed) {
@@ -2312,7 +2374,10 @@ async function startServer() {
       password?: string;
     };
     if (role === "admin") {
-      const check = verifyAdminCredentials(String(email || ""), String(password || ""));
+      const check = await verifyAdminCredentialsWithFirestore(
+        String(email || ""),
+        String(password || "")
+      );
       if (!check.valid) {
         res.status(401).json({ ok: false, error: "Invalid Administrator Gmail or password." });
         return;

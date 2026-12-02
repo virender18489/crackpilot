@@ -34,11 +34,17 @@ import {
   buildFirestoreQuotaSnapshot,
   createFirestoreAdminUser,
   deleteFirestoreUser,
+  getFirestoreSuperAdminConfig,
   isFirebaseConfigured,
   listFirestoreAdminUsers,
   updateFirestoreUserPayment,
   updateFirestoreUserStatus,
 } from "./_firebase.ts";
+import {
+  handleAdminForgotPasswordRequest,
+  handleAdminResetPasswordRequest,
+  verifyAdminCredentialsWithFirestore,
+} from "../server/adminPasswordResetService.ts";
 
 function applyAdminCors(req: IncomingMessage, res: ServerResponse): boolean {
   return applyStrictAdminCors(req, res);
@@ -136,12 +142,23 @@ export default async function handler(
     if (action === "status" && method === "GET") {
       const config = getAdminAuthConfigStatus();
       const session = checkSession(req);
+      let setupRequired = config.setupRequired;
+      let claimedConfigured = config.claimedConfigured;
+      if (setupRequired && isFirebaseConfigured()) {
+        const fsCfg = await getFirestoreSuperAdminConfig();
+        if (fsCfg?.passwordHash) {
+          setupRequired = false;
+          claimedConfigured = true;
+        }
+      }
       res.statusCode = 200;
       res.end(
         JSON.stringify({
           authenticated: session.authenticated,
           subject: session.subject,
           ...config,
+          claimedConfigured,
+          setupRequired,
         })
       );
       return;
@@ -173,7 +190,7 @@ export default async function handler(
         res.end(JSON.stringify({ error: "Invalid JSON payload." }));
         return;
       }
-      const verified = verifyAdminCredentials(
+      const verified = await verifyAdminCredentialsWithFirestore(
         String(body.identifier || body.email || ""),
         String(body.password || "")
       );
@@ -236,8 +253,129 @@ export default async function handler(
       return;
     }
 
+    if (action === "forgot-password" && method === "POST") {
+      const ip = getClientIpFromReq(req);
+      const rl = checkRateLimit({ key: `admin-forgot:${ip}`, limit: 10, windowMs: 10 * 60_000 });
+      if (!rl.allowed) {
+        res.statusCode = 429;
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        res.end(JSON.stringify({ error: "Too many reset requests. Please try again later." }));
+        return;
+      }
+      let body: { email?: string } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "Invalid JSON payload." }));
+        return;
+      }
+      const result = await handleAdminForgotPasswordRequest({ email: body.email });
+      res.statusCode = result.status;
+      res.end(JSON.stringify(result.payload));
+      return;
+    }
+
+    if (action === "reset-password" && method === "POST") {
+      const ip = getClientIpFromReq(req);
+      const rl = checkRateLimit({ key: `admin-reset:${ip}`, limit: 15, windowMs: 10 * 60_000 });
+      if (!rl.allowed) {
+        res.statusCode = 429;
+        res.setHeader("Retry-After", String(rl.retryAfterSec));
+        res.end(JSON.stringify({ error: "Too many reset attempts. Please try again later." }));
+        return;
+      }
+      let body: {
+        email?: string;
+        token?: string;
+        newPassword?: string;
+        confirmPassword?: string;
+      } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "Invalid JSON payload." }));
+        return;
+      }
+      const result = await handleAdminResetPasswordRequest({
+        email: body.email,
+        token: body.token,
+        newPassword: body.newPassword,
+        confirmPassword: body.confirmPassword,
+      });
+      if (result.status === 200 && result.resetEmail) {
+        const sessionToken = signAdminSessionToken(result.resetEmail);
+        res.setHeader("Set-Cookie", buildAdminSetCookieHeader(sessionToken));
+      }
+      res.statusCode = result.status;
+      res.end(JSON.stringify(result.payload));
+      return;
+    }
+
     res.statusCode = 404;
     res.end(JSON.stringify({ error: "Unknown admin auth endpoint." }));
+    return;
+  }
+
+  // /api/admin/forgot-password & /api/admin/reset-password
+  if (segments[0] === "forgot-password" && method === "POST") {
+    const ip = getClientIpFromReq(req);
+    const rl = checkRateLimit({ key: `admin-forgot:${ip}`, limit: 10, windowMs: 10 * 60_000 });
+    if (!rl.allowed) {
+      res.statusCode = 429;
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.end(JSON.stringify({ error: "Too many reset requests. Please try again later." }));
+      return;
+    }
+    let body: { email?: string } = {};
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: "Invalid JSON payload." }));
+      return;
+    }
+    const result = await handleAdminForgotPasswordRequest({ email: body.email });
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.payload));
+    return;
+  }
+
+  if (segments[0] === "reset-password" && method === "POST") {
+    const ip = getClientIpFromReq(req);
+    const rl = checkRateLimit({ key: `admin-reset:${ip}`, limit: 15, windowMs: 10 * 60_000 });
+    if (!rl.allowed) {
+      res.statusCode = 429;
+      res.setHeader("Retry-After", String(rl.retryAfterSec));
+      res.end(JSON.stringify({ error: "Too many reset attempts. Please try again later." }));
+      return;
+    }
+    let body: {
+      email?: string;
+      token?: string;
+      newPassword?: string;
+      confirmPassword?: string;
+    } = {};
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: "Invalid JSON payload." }));
+      return;
+    }
+    const result = await handleAdminResetPasswordRequest({
+      email: body.email,
+      token: body.token,
+      newPassword: body.newPassword,
+      confirmPassword: body.confirmPassword,
+    });
+    if (result.status === 200 && result.resetEmail) {
+      const sessionToken = signAdminSessionToken(result.resetEmail);
+      res.setHeader("Set-Cookie", buildAdminSetCookieHeader(sessionToken));
+    }
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.payload));
     return;
   }
 

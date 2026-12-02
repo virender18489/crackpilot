@@ -79,8 +79,16 @@ interface StoredAdminCredential {
   claimedAt: string;
 }
 
+interface StoredAdminResetToken {
+  email: string;
+  resetTokenHash: string;
+  resetTokenExpiresAt: number;
+}
+
 interface PersistedAdminDb {
   adminCredential: StoredAdminCredential | null;
+  adminPasswordOverride?: StoredAdminCredential | null;
+  adminPasswordReset?: StoredAdminResetToken | null;
   accounts: StoredAccountInternal[];
 }
 
@@ -264,7 +272,10 @@ function getEnvAdminCredentials(): {
   password: string;
   configured: boolean;
 } {
-  const email = process.env.ADMIN_EMAIL?.trim() || "";
+  const email =
+    process.env.SUPER_ADMIN_EMAIL?.trim() ||
+    process.env.ADMIN_EMAIL?.trim() ||
+    "";
   const username = process.env.ADMIN_USERNAME?.trim() || "";
   const password = process.env.ADMIN_PASSWORD?.trim() || "";
   const identifier = email || username;
@@ -279,12 +290,15 @@ export function isAuthorizedAdminEmail(email?: string | null): boolean {
   const clean = (email || "").trim().toLowerCase();
   if (!clean) return false;
   if (clean === OWNER_ADMIN_EMAIL.toLowerCase()) return true;
+  const superEnvEmail = (process.env.SUPER_ADMIN_EMAIL || "").trim().toLowerCase();
   const envEmail = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
   const envUser = (process.env.ADMIN_USERNAME || "").trim().toLowerCase();
+  if (superEnvEmail && clean === superEnvEmail) return true;
   if (envEmail && clean === envEmail) return true;
   if (envUser && clean === envUser) return true;
   const db = ensureStoreLoaded();
   if (db.adminCredential && clean === db.adminCredential.email.toLowerCase()) return true;
+  if (db.adminPasswordOverride && clean === db.adminPasswordOverride.email.toLowerCase()) return true;
   return false;
 }
 
@@ -297,11 +311,11 @@ export function getAdminAuthConfigStatus(): {
 } {
   const db = ensureStoreLoaded();
   const env = getEnvAdminCredentials();
-  const claimedConfigured = Boolean(db.adminCredential);
+  const claimedConfigured = Boolean(db.adminCredential || db.adminPasswordOverride);
   const setupRequired = !env.configured && !claimedConfigured;
   const activeIdentifier = env.configured
     ? env.identifier
-    : db.adminCredential?.email || null;
+    : db.adminPasswordOverride?.email || db.adminCredential?.email || null;
 
   let hint: string | null = null;
   if (activeIdentifier) {
@@ -385,11 +399,32 @@ export function verifyAdminCredentials(
     return { valid: false, subject: "" };
   }
 
+  const db = ensureStoreLoaded();
+  if (db.adminPasswordOverride) {
+    const allowedOverrideIds = new Set<string>([
+      db.adminPasswordOverride.email.toLowerCase(),
+      OWNER_ADMIN_EMAIL.toLowerCase(),
+      (process.env.SUPER_ADMIN_EMAIL || "").trim().toLowerCase(),
+      (process.env.ADMIN_EMAIL || "").trim().toLowerCase(),
+      (process.env.ADMIN_USERNAME || "").trim().toLowerCase(),
+    ]);
+    allowedOverrideIds.delete("");
+    const idMatches = allowedOverrideIds.has(submittedId);
+    const computedHash = hashPasswordScrypt(submittedPass, db.adminPasswordOverride.salt);
+    const passMatches = timingSafeCompare(computedHash, db.adminPasswordOverride.passwordHash);
+    return {
+      valid: idMatches && passMatches,
+      subject: db.adminPasswordOverride.email,
+    };
+  }
+
   const env = getEnvAdminCredentials();
   if (env.configured) {
+    const superEnvEmail = (process.env.SUPER_ADMIN_EMAIL || "").trim().toLowerCase();
     const emailEnv = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
     const userEnv = (process.env.ADMIN_USERNAME || "").trim().toLowerCase();
     const idMatches =
+      (Boolean(superEnvEmail) && timingSafeCompare(submittedId, superEnvEmail)) ||
       (Boolean(emailEnv) && timingSafeCompare(submittedId, emailEnv)) ||
       (Boolean(userEnv) && timingSafeCompare(submittedId, userEnv));
     const passMatches = timingSafeCompare(submittedPass, env.password);
@@ -399,7 +434,6 @@ export function verifyAdminCredentials(
     };
   }
 
-  const db = ensureStoreLoaded();
   if (!db.adminCredential) {
     return { valid: false, subject: "" };
   }
@@ -411,6 +445,73 @@ export function verifyAdminCredentials(
     valid: idMatches && passMatches,
     subject: db.adminCredential.email,
   };
+}
+
+export function saveLocalSuperAdminResetToken(params: {
+  email: string;
+  resetTokenHash: string;
+  resetTokenExpiresAt: number;
+}): void {
+  const db = ensureStoreLoaded();
+  db.adminPasswordReset = {
+    email: params.email.trim().toLowerCase(),
+    resetTokenHash: params.resetTokenHash,
+    resetTokenExpiresAt: params.resetTokenExpiresAt,
+  };
+  persistStore();
+}
+
+export function verifyAndSaveLocalSuperAdminPassword(params: {
+  email: string;
+  token: string;
+  newPassword: string;
+}): { ok: true; email: string } | { ok: false; status: number; error: string } {
+  const db = ensureStoreLoaded();
+  const reset = db.adminPasswordReset;
+  const cleanEmail = params.email.trim().toLowerCase();
+  const rawToken = params.token.trim();
+
+  if (!reset || !reset.resetTokenHash || typeof reset.resetTokenExpiresAt !== "number") {
+    return {
+      ok: false,
+      status: 400,
+      error: "Invalid or expired admin password reset link.",
+    };
+  }
+  if (reset.email !== cleanEmail) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Unauthorized: This email does not match the Super Admin reset request.",
+    };
+  }
+  if (reset.resetTokenExpiresAt <= Date.now()) {
+    return {
+      ok: false,
+      status: 400,
+      error: "This admin password reset link has expired. Please request a new one.",
+    };
+  }
+  const candidateHash = crypto.createHash("sha256").update(rawToken).digest("hex");
+  if (!timingSafeCompare(candidateHash, reset.resetTokenHash)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Invalid or expired admin password reset link.",
+    };
+  }
+
+  const salt = crypto.randomBytes(16).toString("hex");
+  const passwordHash = hashPasswordScrypt(params.newPassword, salt);
+  db.adminPasswordOverride = {
+    email: cleanEmail,
+    salt,
+    passwordHash,
+    claimedAt: new Date().toISOString(),
+  };
+  db.adminPasswordReset = null;
+  persistStore();
+  return { ok: true, email: cleanEmail };
 }
 
 function base64UrlEncode(input: Buffer | string): string {

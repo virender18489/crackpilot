@@ -2290,7 +2290,46 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
       };
     }
 
-    if (!authUserExists && foundInFirestore) {
+    if (hasWorkspaceDoc) {
+      await workspaceRef.set(
+        { firebasePasswordResetPendingAt: Date.now() },
+        { merge: true }
+      );
+    }
+
+    return await dispatchFirebaseResetOobEmail(key, displayName, authUserExists);
+  } catch (err) {
+    console.error("[AUTH_RESET_EMAIL_ERROR]", err);
+    return {
+      handled: true,
+      ok: false,
+      status: 502,
+      error: "Failed to trigger password reset email via Firebase Authentication.",
+    };
+  }
+}
+
+export async function dispatchFirebaseResetOobEmail(
+  email: string,
+  displayName?: string,
+  knownAuthUserExists?: boolean
+): Promise<
+  | { handled: true; ok: true; message: string }
+  | { handled: true; ok: false; status: number; error: string }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore || !firebaseApp) return { handled: false };
+  const key = (email || "").trim().toLowerCase();
+
+  try {
+    let authUserExists = Boolean(knownAuthUserExists);
+    if (!authUserExists) {
+      const existing = await lookupFirebaseAuthUserByEmail(firebaseApp, key);
+      authUserExists = Boolean(existing);
+    }
+
+    if (!authUserExists) {
       const created = await createFirebaseAuthUserRecord(firebaseApp, {
         email: key,
         password: crypto.randomBytes(16).toString("hex"),
@@ -2307,13 +2346,6 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
             : "Could not initialize Firebase Authentication user for password reset.",
         };
       }
-    }
-
-    if (hasWorkspaceDoc) {
-      await workspaceRef.set(
-        { firebasePasswordResetPendingAt: Date.now() },
-        { merge: true }
-      );
     }
 
     const projectId = (
@@ -2379,7 +2411,8 @@ export async function triggerFirebasePasswordResetEmail(email: string): Promise<
         handled: true,
         ok: false,
         status: 502,
-        error: "Firebase Authentication could not send the password reset email. Ensure Email/Password sign-in is enabled in Firebase Authentication.",
+        error:
+          "Firebase Authentication could not send the password reset email. Ensure Email/Password sign-in is enabled in Firebase Authentication.",
       };
     }
 
@@ -2530,4 +2563,172 @@ export async function deleteFirestoreInterviewSession(id: string): Promise<boole
     console.warn("[Crackpilot Firebase] deleteFirestoreInterviewSession failed:", err);
     return false;
   }
+}
+
+const CONFIG_COLLECTION = "config";
+const SUPER_ADMIN_DOC_ID = "super_admin";
+
+export interface FirestoreSuperAdminConfig {
+  email?: string;
+  passwordHash?: string;
+  resetTokenHash?: string;
+  resetTokenExpiresAt?: number;
+  updatedAt?: string;
+}
+
+export async function getFirestoreSuperAdminConfig(): Promise<FirestoreSuperAdminConfig | null> {
+  const firestore = getDb();
+  if (!firestore) return null;
+  try {
+    const snap = await firestore
+      .collection(CONFIG_COLLECTION)
+      .doc(SUPER_ADMIN_DOC_ID)
+      .get();
+    if (!snap.exists) return null;
+    return (snap.data() as FirestoreSuperAdminConfig | undefined) || null;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] getFirestoreSuperAdminConfig failed:", err);
+    return null;
+  }
+}
+
+export async function saveFirestoreSuperAdminResetToken(params: {
+  email: string;
+  resetTokenHash: string;
+  resetTokenExpiresAt: number;
+}): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  const cleanEmail = (params.email || "").trim().toLowerCase();
+  try {
+    await firestore
+      .collection(CONFIG_COLLECTION)
+      .doc(SUPER_ADMIN_DOC_ID)
+      .set(
+        {
+          email: cleanEmail,
+          resetTokenHash: params.resetTokenHash,
+          resetTokenExpiresAt: params.resetTokenExpiresAt,
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] saveFirestoreSuperAdminResetToken failed:", err);
+    return false;
+  }
+}
+
+export async function verifyAndSaveFirestoreSuperAdminPassword(params: {
+  email: string;
+  token: string;
+  newPassword: string;
+}): Promise<
+  | { handled: true; ok: true; email: string }
+  | { handled: true; ok: false; status: number; error: string }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore) return { handled: false };
+
+  const cleanEmail = (params.email || "").trim().toLowerCase();
+  const rawToken = (params.token || "").trim();
+  const ref = firestore.collection(CONFIG_COLLECTION).doc(SUPER_ADMIN_DOC_ID);
+
+  try {
+    const snap = await ref.get();
+    if (!snap.exists) return { handled: false };
+    const doc = (snap.data() as FirestoreSuperAdminConfig | undefined) || null;
+    if (!doc || !doc.resetTokenHash || typeof doc.resetTokenExpiresAt !== "number") {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "Invalid or expired admin password reset link.",
+      };
+    }
+
+    if (doc.email && doc.email.trim().toLowerCase() !== cleanEmail) {
+      return {
+        handled: true,
+        ok: false,
+        status: 403,
+        error: "Unauthorized: This email does not match the Super Admin reset request.",
+      };
+    }
+
+    if (doc.resetTokenExpiresAt <= Date.now()) {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "This admin password reset link has expired. Please request a new one.",
+      };
+    }
+
+    const candidateHash = hashResetTokenHex(rawToken);
+    if (!timingSafeHexMatch(candidateHash, doc.resetTokenHash)) {
+      return {
+        handled: true,
+        ok: false,
+        status: 400,
+        error: "Invalid or expired admin password reset link.",
+      };
+    }
+
+    await ref.set(
+      {
+        email: cleanEmail,
+        passwordHash: hashWorkspacePass(params.newPassword),
+        resetTokenHash: FieldValue.delete(),
+        resetTokenExpiresAt: FieldValue.delete(),
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+
+    return {
+      handled: true,
+      ok: true,
+      email: cleanEmail,
+    };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] verifyAndSaveFirestoreSuperAdminPassword failed:", err);
+    return { handled: false };
+  }
+}
+
+export async function verifyFirestoreSuperAdminPassword(params: {
+  identifier: string;
+  password: string;
+  allowedIdentifiers: string[];
+}): Promise<{ hasCustomHash: boolean; valid: boolean; subject: string }> {
+  const doc = await getFirestoreSuperAdminConfig();
+  if (!doc?.passwordHash) {
+    return { hasCustomHash: false, valid: false, subject: "" };
+  }
+
+  const submittedId = (params.identifier || "").trim().toLowerCase();
+  const submittedPass = params.password || "";
+  if (!submittedId || !submittedPass) {
+    return { hasCustomHash: true, valid: false, subject: "" };
+  }
+
+  const allowedSet = new Set(
+    params.allowedIdentifiers.map((v) => v.trim().toLowerCase()).filter(Boolean)
+  );
+  if (doc.email) {
+    allowedSet.add(doc.email.trim().toLowerCase());
+  }
+
+  const idMatches = allowedSet.has(submittedId);
+  const passMatches = verifyWorkspacePass(submittedPass, doc.passwordHash);
+  const subject = (doc.email || submittedId).trim().toLowerCase();
+
+  return {
+    hasCustomHash: true,
+    valid: idMatches && passMatches,
+    subject,
+  };
 }
