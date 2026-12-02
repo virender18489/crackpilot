@@ -23,7 +23,7 @@ import {
   normalizeImagePayload,
   streamScreenVisionSSE,
 } from "../server/visionHelper.ts";
-import { HUMAN_STYLE_TEMPERATURE } from "../src/lib/humanStyle.ts";
+import { HUMAN_STYLE_MAX_TOKENS, HUMAN_STYLE_TEMPERATURE } from "../src/lib/humanStyle.ts";
 import { shouldBackendIgnoreTranscript } from "../src/lib/questionFilter.ts";
 import type { ActiveProblemContext } from "../src/types.ts";
 import {
@@ -544,11 +544,16 @@ export default async function handler(
     ? ` ${explicitLang.directive} Use \`\`\`${explicitLang.fenceTag} for the code block.`
     : "";
 
+  const isDetailedStyle =
+    !body.fastMode &&
+    body.answerStyle === "Detailed Explanation (In-Depth Human Answer)";
   const comparisonFormatInstruction = isThreeWayComparisonReq
-    ? `Compare all three directly in 80 to 100 words total, split into two short first-person spoken paragraphs (~40-45 words each) separated by a blank line. Use "I" and everyday contractions, never a third-person textbook definition, and zero banned AI buzzwords.`
-    : `Compare them directly in 80 to 100 words total, split into two short first-person spoken paragraphs (~40-45 words each) separated by a blank line (using "I", "Honestly", and contractions). Never start with a third-person textbook definition and avoid all AI buzzwords.`;
+    ? `Compare all three cleanly in 2 to 3 short plain-English sentences (25 to 45 words total). Give one direct contrast sentence and one short "I" sentence on practical use. Never start with "I think", "In my opinion", "Honestly", or "Basically", and avoid metaphors or banned AI buzzwords.`
+    : `Compare them cleanly in 2 to 3 short plain-English sentences (25 to 45 words total). Sentence 1 gives the direct plain difference; Sentence 2 gives one short "I" sentence on when you choose either. Never start with "I think", "In my opinion", "Honestly", or "Basically", and avoid metaphors or banned AI buzzwords.`;
 
-  const standardFormatInstruction = `Write 80 to 100 words total split cleanly into TWO short first-person spoken paragraphs (~40-45 words each) separated by a blank line: Paragraph 1 gives a direct everyday first-person answer ("Honestly...", "In my work..."), Paragraph 2 adds real project context ("Whenever I'm working on...", "For example..."). Use contractions, zero third-person textbook openers, and strictly zero banned AI buzzwords (no leveraged, versatile, utilize, crucial, robust, seamless, comprehensive, best practices, furthermore, moreover).${langConstraintHint}`;
+  const standardFormatInstruction = isDetailedStyle
+    ? `Answer in 3 to 4 crisp plain-English sentences (40 to 65 words total). Sentence 1 defines the concept directly and simply (never start with "I think", "Honestly", "So basically", or "Basically"); the next sentences give a clear real-world "I" example using everyday developer words and zero banned AI buzzwords.${langConstraintHint}`
+    : `Reply strictly in 2 to 3 short sentences (25 to 45 words total). Sentence 1: give a direct plain-English definition (NEVER start with "I think", "I think of X as", "In my opinion", "Honestly", "So basically", or "Basically"). Sentence 2: give one short practical "I" sentence showing real-world use. Use plain everyday developer words and strictly zero metaphors or banned AI buzzwords (no natural flow, ancestors, wiring up, hammering the server, expensive function, set duration, leveraged, utilize, versatile, robust, seamless, comprehensive, delve, crucial, best practices).${langConstraintHint}`;
 
   const userPrompt = isCodeReq
     ? recentContext
@@ -579,9 +584,14 @@ export default async function handler(
         ],
         temperature: HUMAN_STYLE_TEMPERATURE,
         topP: 0.9,
-        frequencyPenalty: 0.45,
-        presencePenalty: 0.3,
-        maxTokens: isCodeReq || useDsaFollowUp ? 1400 : 155,
+        frequencyPenalty: 0.2,
+        presencePenalty: 0.1,
+        maxTokens:
+          isCodeReq || useDsaFollowUp
+            ? 1400
+            : isDetailedStyle
+              ? 130
+              : HUMAN_STYLE_MAX_TOKENS,
         preferFastModel: Boolean(body.fastMode) || (!isCodeReq && !useDsaFollowUp),
         signal: llmAbortController.signal,
         onMeta: (model) => {
@@ -662,7 +672,8 @@ export default async function handler(
           systemInstruction: systemPrompt,
           temperature: HUMAN_STYLE_TEMPERATURE,
           topP: 0.9,
-          maxOutputTokens: isCodeReq || useDsaFollowUp ? 1400 : isComparisonReq ? 420 : 280,
+          maxOutputTokens:
+            isCodeReq || useDsaFollowUp ? 1400 : isDetailedStyle ? 180 : 120,
           thinkingConfig: { thinkingBudget: 0 },
         },
       });

@@ -324,19 +324,19 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     contextNotes.push(CODE_CREATION_TWO_PART_RULES);
   } else if (threeWayComparison) {
     contextNotes.push(
-      "Format note: Compare all three naturally in 80 to 100 words total, split into TWO short spoken first-person paragraphs (~40-45 words each) separated by a blank line. Use 'I' and everyday contractions, zero third-person definitions, and zero banned corporate buzzwords."
+      "Format note: Compare all three directly in 2 to 3 short plain-English sentences (25 to 45 words total). Give one crisp difference sentence and one short practical 'I' sentence on when you use them. Zero 'I think' openers, metaphors, or banned buzzwords."
     );
   } else if (comparisonMode) {
     contextNotes.push(
-      "Format note: Compare them directly in 80 to 100 words total, split into TWO short spoken first-person paragraphs (~40-45 words each) separated by a blank line (e.g., 'Honestly, in my work...'). Never start with a third-person dictionary definition or use banned buzzwords."
+      "Format note: Compare them directly in 2 to 3 short plain-English sentences (25 to 45 words total). Sentence 1 = direct plain contrast; Sentence 2 = one short 'I' sentence on when you choose either. Zero 'I think' openers, metaphors, or banned buzzwords."
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     contextNotes.push(
-      "Length & voice note: Write 80 to 100 words total split into TWO short first-person spoken paragraphs (~40-45 words / 2 sentences each) separated by a blank line. Paragraph 1 = direct everyday answer; Paragraph 2 = practical project example. NEVER stop at 30 words and NEVER use AI buzzwords."
+      "Length & style note: Reply strictly in 2 to 3 short sentences (25 to 45 words total). Sentence 1 = direct plain-English definition (NEVER start with 'I think', 'In my opinion', 'Honestly', or 'Basically'). Sentence 2 = one short practical 'I' usage sentence. Zero metaphors or banned AI buzzwords."
     );
   } else {
     contextNotes.push(
-      "Length & voice note: Write 80 to 100 words total split into TWO short first-person spoken paragraphs (~40-45 words / 2 sentences each) separated by a blank line. Paragraph 1 = direct everyday answer; Paragraph 2 = real-world project context. Zero textbook openers or banned buzzwords."
+      "Length & style note: Reply cleanly in 3 to 4 short sentences (40 to 65 words total). Sentence 1 = direct plain-English definition (NEVER start with 'I think', 'Honestly', or 'Basically'); remaining sentences = clear real-world 'I' example using everyday developer words and zero banned AI buzzwords."
     );
   }
 
