@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { cert, getApp, getApps, initializeApp, type App } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 import {
   FieldValue,
   getFirestore,
@@ -1421,6 +1422,143 @@ export async function deleteFirestoreUser(token: string): Promise<boolean> {
 
 const WORKSPACE_USERS_COLLECTION = "workspace_users";
 
+let cachedFirebaseWebApiKey: string | null = null;
+
+function readExplicitFirebaseWebApiKey(): string | null {
+  const candidates = [
+    process.env.FIREBASE_WEB_API_KEY,
+    process.env.FIREBASE_API_KEY,
+    process.env.VITE_FIREBASE_API_KEY,
+  ];
+  for (const val of candidates) {
+    const clean = (val || "").trim();
+    if (clean) return clean;
+  }
+  return null;
+}
+
+async function getFirebaseAdminAccessToken(app: App): Promise<string | null> {
+  try {
+    const cred = app.options.credential;
+    if (!cred) return null;
+    const tok = await cred.getAccessToken();
+    return tok?.access_token || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFirebaseWebApiKey(app: App): Promise<string | null> {
+  const explicit = readExplicitFirebaseWebApiKey();
+  if (explicit) return explicit;
+  if (cachedFirebaseWebApiKey) return cachedFirebaseWebApiKey;
+
+  const projectId = (
+    readCleanEnv("FIREBASE_PROJECT_ID") ||
+    (app.options.projectId || "")
+  ).trim();
+  const accessToken = await getFirebaseAdminAccessToken(app);
+  if (!projectId || !accessToken) return null;
+
+  const authHeaders = { Authorization: `Bearer ${accessToken}` };
+
+  // 1. Try Firebase Management API Web App Config
+  try {
+    const appsRes = await fetch(
+      `https://firebase.googleapis.com/v1beta1/projects/${encodeURIComponent(projectId)}/webApps`,
+      { headers: authHeaders }
+    );
+    if (appsRes.ok) {
+      const appsJson = (await appsRes.json()) as {
+        apps?: Array<{ name?: string }>;
+      };
+      const firstAppName = appsJson.apps?.[0]?.name;
+      if (firstAppName) {
+        const cfgRes = await fetch(
+          `https://firebase.googleapis.com/v1beta1/${firstAppName}/config`,
+          { headers: authHeaders }
+        );
+        if (cfgRes.ok) {
+          const cfg = (await cfgRes.json()) as { apiKey?: string };
+          if (cfg.apiKey && cfg.apiKey.trim()) {
+            cachedFirebaseWebApiKey = cfg.apiKey.trim();
+            return cachedFirebaseWebApiKey;
+          }
+        }
+      }
+    }
+  } catch {
+    // Continue to API Keys API fallback
+  }
+
+  // 2. Try Google Cloud API Keys v2 list + keyString
+  try {
+    const keysRes = await fetch(
+      `https://apikeys.googleapis.com/v2/projects/${encodeURIComponent(projectId)}/locations/global/keys`,
+      { headers: authHeaders }
+    );
+    if (keysRes.ok) {
+      const keysJson = (await keysRes.json()) as {
+        keys?: Array<{ name?: string; displayName?: string }>;
+      };
+      const ordered = [...(keysJson.keys || [])].sort((a, b) => {
+        const aScore = (a.displayName || "").toLowerCase().includes("firebase") || (a.displayName || "").toLowerCase().includes("browser") ? 0 : 1;
+        const bScore = (b.displayName || "").toLowerCase().includes("firebase") || (b.displayName || "").toLowerCase().includes("browser") ? 0 : 1;
+        return aScore - bScore;
+      });
+      for (const item of ordered) {
+        if (!item.name) continue;
+        const ksRes = await fetch(
+          `https://apikeys.googleapis.com/v2/${item.name}/keyString`,
+          { headers: authHeaders }
+        );
+        if (ksRes.ok) {
+          const ks = (await ksRes.json()) as { keyString?: string };
+          if (ks.keyString && ks.keyString.trim()) {
+            cachedFirebaseWebApiKey = ks.keyString.trim();
+            return cachedFirebaseWebApiKey;
+          }
+        }
+      }
+    }
+  } catch {
+    // Web API key auto-discovery unavailable
+  }
+
+  return null;
+}
+
+export async function verifyFirebaseAuthPassword(
+  email: string,
+  password: string
+): Promise<boolean> {
+  const cleanEmail = (email || "").trim().toLowerCase();
+  if (!cleanEmail || !password) return false;
+  getDb();
+  if (!firebaseApp) return false;
+
+  const webApiKey = await resolveFirebaseWebApiKey(firebaseApp);
+  if (!webApiKey) return false;
+
+  try {
+    const res = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(webApiKey)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: cleanEmail,
+          password,
+          returnSecureToken: true,
+        }),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 function hashWorkspacePass(password: string): string {
   const salt = crypto.randomBytes(16).toString("hex");
   const derived = crypto.scryptSync(password, salt, 64).toString("hex");
@@ -1473,6 +1611,7 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
         email?: string;
         name?: string;
         passwordHash?: string;
+        firebasePasswordResetPendingAt?: number;
       };
       if (params.mode === "signup") {
         return {
@@ -1482,7 +1621,52 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
           error: "An account with this email already exists. Please sign in.",
         };
       }
-      if (!rawPassword || !data.passwordHash || !verifyWorkspacePass(rawPassword, data.passwordHash)) {
+
+      let passwordVerified = Boolean(
+        rawPassword && data.passwordHash && verifyWorkspacePass(rawPassword, data.passwordHash)
+      );
+
+      // If user recently requested a Firebase password reset and completed it in Firebase Auth,
+      // prevent the stale local scrypt password from overriding Firebase Auth's new password.
+      if (
+        passwordVerified &&
+        typeof data.firebasePasswordResetPendingAt === "number" &&
+        firebaseApp
+      ) {
+        try {
+          const authUser = await getAuth(firebaseApp).getUserByEmail(key);
+          const validAfterMs = authUser.tokensValidAfterTime
+            ? Date.parse(authUser.tokensValidAfterTime)
+            : 0;
+          if (
+            Number.isFinite(validAfterMs) &&
+            validAfterMs > data.firebasePasswordResetPendingAt
+          ) {
+            passwordVerified = false;
+          }
+        } catch {
+          // Ignore Firebase Auth metadata lookup error
+        }
+      }
+
+      // Sync password from Firebase Auth if user reset via Firebase's password reset link
+      if (!passwordVerified && rawPassword) {
+        const fbVerified = await verifyFirebaseAuthPassword(key, rawPassword);
+        if (fbVerified) {
+          passwordVerified = true;
+          try {
+            await ref.update({
+              passwordHash: hashWorkspacePass(rawPassword),
+              firebasePasswordResetPendingAt: FieldValue.delete(),
+              updatedAt: new Date().toISOString(),
+            });
+          } catch {
+            // Still allow login even if Firestore sync write fails transiently
+          }
+        }
+      }
+
+      if (!passwordVerified) {
         return {
           handled: true,
           ok: false,
@@ -1508,6 +1692,43 @@ export async function authenticateOrRegisterFirestoreWorkspaceUser(params: {
     }
 
     if (params.mode === "signin") {
+      if (rawPassword) {
+        const fbVerified = await verifyFirebaseAuthPassword(key, rawPassword);
+        if (fbVerified) {
+          let fbName = key.split("@")[0] || "Candidate";
+          if (firebaseApp) {
+            try {
+              const authUser = await getAuth(firebaseApp).getUserByEmail(key);
+              if (authUser.displayName?.trim()) {
+                fbName = authUser.displayName.trim();
+              }
+            } catch {
+              // Use email prefix fallback
+            }
+          }
+          const now = new Date().toISOString();
+          const id = `usr-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
+          const formattedName = fbName.charAt(0).toUpperCase() + fbName.slice(1);
+          await ref.set({
+            id,
+            email: key,
+            name: formattedName,
+            passwordHash: hashWorkspacePass(rawPassword),
+            createdAt: now,
+            updatedAt: now,
+          });
+          return {
+            handled: true,
+            ok: true,
+            user: {
+              id,
+              email: key,
+              name: formattedName,
+              role: "user",
+            },
+          };
+        }
+      }
       return {
         handled: true,
         ok: false,
@@ -1818,6 +2039,186 @@ export async function verifyAndResetFirestorePassword(params: {
   } catch (err) {
     console.warn("[Crackpilot Firebase] Password reset verification failed:", err);
     return { handled: false };
+  }
+}
+
+/**
+ * Triggers Firebase Auth's built-in password reset email delivery without custom SMTP/Resend keys.
+ */
+export async function triggerFirebasePasswordResetEmail(email: string): Promise<
+  | { handled: true; ok: true; message: string }
+  | { handled: true; ok: false; status: number; error: string }
+  | { handled: false }
+> {
+  const firestore = getDb();
+  if (!firestore || !firebaseApp) return { handled: false };
+
+  const key = (email || "").trim().toLowerCase();
+  if (!key || !key.includes("@")) {
+    return { handled: true, ok: false, status: 400, error: "Valid email address is required." };
+  }
+
+  try {
+    let foundInFirestore = false;
+    let hasWorkspaceDoc = false;
+    let displayName: string | undefined;
+
+    const workspaceRef = firestore.collection(WORKSPACE_USERS_COLLECTION).doc(key);
+    const workspaceSnap = await workspaceRef.get();
+    if (workspaceSnap.exists) {
+      foundInFirestore = true;
+      hasWorkspaceDoc = true;
+      displayName = (workspaceSnap.data() as { name?: string })?.name;
+    } else {
+      const legacyExact = await firestore
+        .collection(USERS_COLLECTION)
+        .where("email", "==", key)
+        .limit(1)
+        .get();
+      if (!legacyExact.empty) {
+        foundInFirestore = true;
+        const d = legacyExact.docs[0].data() as { userName?: string; name?: string };
+        displayName = d.userName || d.name;
+      } else {
+        const allUsers = await firestore.collection(USERS_COLLECTION).get();
+        for (const doc of allUsers.docs) {
+          const d = doc.data() as { email?: string; userName?: string; name?: string };
+          if (String(d.email || "").trim().toLowerCase() === key) {
+            foundInFirestore = true;
+            displayName = d.userName || d.name;
+            break;
+          }
+        }
+      }
+    }
+
+    const auth = getAuth(firebaseApp);
+    let authUserExists = false;
+    try {
+      await auth.getUserByEmail(key);
+      authUserExists = true;
+    } catch (authErr: unknown) {
+      const code = (authErr as { code?: string })?.code || "";
+      if (code !== "auth/user-not-found") {
+        console.error("[AUTH_RESET_EMAIL_ERROR]", authErr);
+      }
+    }
+
+    if (!foundInFirestore && !authUserExists) {
+      return {
+        handled: true,
+        ok: true,
+        message:
+          "If an account exists for that email address, we have sent password reset instructions.",
+      };
+    }
+
+    if (!authUserExists && foundInFirestore) {
+      try {
+        await auth.createUser({
+          email: key,
+          displayName: displayName?.trim() || key.split("@")[0],
+          emailVerified: false,
+        });
+      } catch (createErr) {
+        console.error("[AUTH_RESET_EMAIL_ERROR]", createErr);
+        return {
+          handled: true,
+          ok: false,
+          status: 502,
+          error: "Could not initialize Firebase Authentication user for password reset.",
+        };
+      }
+    }
+
+    if (hasWorkspaceDoc) {
+      await workspaceRef.set(
+        { firebasePasswordResetPendingAt: Date.now() },
+        { merge: true }
+      );
+    }
+
+    const projectId = (
+      readCleanEnv("FIREBASE_PROJECT_ID") ||
+      (firebaseApp.options.projectId || "")
+    ).trim();
+    const webApiKey = await resolveFirebaseWebApiKey(firebaseApp);
+
+    let sendRes: Response | null = null;
+    if (webApiKey) {
+      sendRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(webApiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            requestType: "PASSWORD_RESET",
+            email: key,
+          }),
+        }
+      );
+    } else if (projectId) {
+      const accessToken = await getFirebaseAdminAccessToken(firebaseApp);
+      if (accessToken) {
+        sendRes = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:sendOobCode`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              requestType: "PASSWORD_RESET",
+              email: key,
+            }),
+          }
+        );
+      }
+    }
+
+    if (!sendRes) {
+      const noEndpointErr = new Error(
+        "Firebase Web API key unavailable and Identity Toolkit endpoint failed to resolve."
+      );
+      console.error("[AUTH_RESET_EMAIL_ERROR]", noEndpointErr);
+      return {
+        handled: true,
+        ok: false,
+        status: 503,
+        error:
+          "Firebase reset service could not resolve an email dispatch endpoint. Set FIREBASE_WEB_API_KEY, RESEND_API_KEY, or SMTP_USER/SMTP_PASS in Vercel.",
+      };
+    }
+
+    if (!sendRes.ok) {
+      const errText = await sendRes.text().catch(() => "");
+      console.error(
+        "[AUTH_RESET_EMAIL_ERROR]",
+        new Error(`Firebase sendOobCode failed (${sendRes.status}): ${errText.slice(0, 300)}`)
+      );
+      return {
+        handled: true,
+        ok: false,
+        status: 502,
+        error: "Firebase Authentication could not send the password reset email. Ensure Email/Password sign-in is enabled in Firebase Authentication.",
+      };
+    }
+
+    return {
+      handled: true,
+      ok: true,
+      message:
+        "Password reset link sent to your email. Please check your inbox and spam folder.",
+    };
+  } catch (err) {
+    console.error("[AUTH_RESET_EMAIL_ERROR]", err);
+    return {
+      handled: true,
+      ok: false,
+      status: 502,
+      error: "Failed to trigger password reset email via Firebase Authentication.",
+    };
   }
 }
 

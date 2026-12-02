@@ -1,6 +1,7 @@
 import {
   createFirestorePasswordResetToken,
   isFirebaseConfigured,
+  triggerFirebasePasswordResetEmail,
   verifyAndResetFirestorePassword,
 } from "../api/_firebase.ts";
 import {
@@ -33,6 +34,18 @@ export async function handleForgotPasswordRequest(params: {
   }
 
   if (!isResetEmailServiceConfigured()) {
+    if (isFirebaseConfigured()) {
+      const fbReset = await triggerFirebasePasswordResetEmail(cleanEmail);
+      if (fbReset.handled) {
+        return {
+          status: fbReset.ok ? 200 : fbReset.status,
+          payload: fbReset.ok
+            ? { ok: true, provider: "firebase-auth", message: fbReset.message }
+            : { ok: false, error: fbReset.error },
+        };
+      }
+    }
+
     console.error("[AUTH_RESET_EMAIL_ERROR]", new Error(EMAIL_NOT_CONFIGURED_ERROR));
     return {
       status: 503,
