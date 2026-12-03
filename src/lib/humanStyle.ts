@@ -59,7 +59,7 @@ A: Next.js is a React framework used to build fast, full-stack web applications.
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =
-  /^\s*(?:["“]+)?(?:(?:as an ai(?:\s+language\s+model)?[^.!?\n]*[.!?]?\s*)|(?:(?:sure|certainly|absolutely|of course|definitely|great question|good question|that'?s a great question|i'?m here to help|happy to help|here(?:'s| is)(?:\s+(?:a|the))?(?:\s+(?:quick|brief|simple))?(?:\s+(?:explanation|answer|breakdown|overview))?(?:\s+(?:of|to)[^:\n]*)?)[!.,:\-—]*\s*))/i;
+  /^\s*(?:["“]+)?(?:(?:as an ai(?:\s+language\s+model)?[^.!?\n]*[.!?]?\s*)|(?:(?:sure|certainly|absolutely|of course|definitely|honestly|so basically|basically|in my opinion|great question|good question|that'?s a great question|i'?m here to help|happy to help|here(?:'s| is)(?:\s+(?:a|the))?(?:\s+(?:quick|brief|simple))?(?:\s+(?:explanation|answer|breakdown|overview))?(?:\s+(?:of|to)[^:\n]*)?)[!.,:\-—]*\s*))/i;
 
 // Potential prefix match used by the streaming cleaner to decide whether to hold the first few characters.
 // Strictly targets actual filler prefixes (2+ chars or "I'm") so normal answers starting with

@@ -222,8 +222,23 @@ export function getClientIpFromReq(req: IncomingMessage): string {
 }
 
 // =========================================================================
-// Security Headers & Strict Admin CORS
+// Security Headers, Strict API CORS, Input Sanitization & Safe Error Scrubbing
 // =========================================================================
+export const PRODUCTION_CSP_HEADER = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com https://accounts.google.com https://*.firebaseapp.com https://*.vercel-insights.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data: https://fonts.gstatic.com",
+  "img-src 'self' data: blob: https://*.googleusercontent.com https://*.gstatic.com https://checkout.razorpay.com https://crackpilot.vercel.app",
+  "media-src 'self' blob: mediastream:",
+  "connect-src 'self' https://crackpilot.vercel.app https://*.vercel.app https://*.firebaseio.com https://*.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.deepgram.com wss://api.deepgram.com https://api.groq.com https://api.openai.com https://api.razorpay.com https://lumberjack.razorpay.com https://checkout.razorpay.com",
+  "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://accounts.google.com https://*.firebaseapp.com",
+  "frame-ancestors 'none'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join("; ");
+
 export function applySecurityHeaders(
   req: IncomingMessage,
   res: ServerResponse
@@ -231,15 +246,160 @@ export function applySecurityHeaders(
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-  res.setHeader("Permissions-Policy", "geolocation=(), payment=(), usb=()");
+  res.setHeader("Permissions-Policy", "camera=(), geolocation=()");
   res.setHeader("X-XSS-Protection", "0");
+  res.setHeader(
+    "Strict-Transport-Security",
+    "max-age=63072000; includeSubDomains; preload"
+  );
+  // Keep CSP on non-API HTML or optional consumers without breaking JSON/SSE
   const proto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
-  if (proto === "https") {
+  if (proto === "https" && !res.getHeader("Strict-Transport-Security")) {
     res.setHeader(
       "Strict-Transport-Security",
-      "max-age=31536000; includeSubDomains"
+      "max-age=63072000; includeSubDomains; preload"
     );
   }
+}
+
+const DEFAULT_ALLOWED_API_ORIGINS = [
+  "https://crackpilot.vercel.app",
+  "https://www.crackpilot.vercel.app",
+];
+
+export function isAllowedApiOrigin(
+  req: IncomingMessage,
+  originHeader?: string
+): boolean {
+  if (!originHeader) return true;
+  const trimmed = originHeader.trim();
+  if (!trimmed) return true;
+
+  // Allow local Electron desktop renderer origins (file://, app://, electron://)
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === "null" ||
+    lower.startsWith("file://") ||
+    lower.startsWith("app://") ||
+    lower.startsWith("electron://") ||
+    lower.startsWith("capacitor://")
+  ) {
+    return true;
+  }
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  const normalizedOrigin = parsedOrigin.origin.toLowerCase();
+  if (DEFAULT_ALLOWED_API_ORIGINS.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  const hostHeader = String(
+    req.headers["x-forwarded-host"] || req.headers.host || ""
+  )
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  if (hostHeader && parsedOrigin.host.toLowerCase() === hostHeader) {
+    return true;
+  }
+
+  // Allow local dev / Electron loopback origins
+  const hostname = parsedOrigin.hostname.toLowerCase();
+  if (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "::1" ||
+    hostname === "[::1]"
+  ) {
+    return true;
+  }
+
+  // Allow explicit Vercel preview or configured origins via env
+  const envOrigins = [
+    process.env.ALLOWED_API_ORIGINS || "",
+    process.env.ALLOWED_ADMIN_ORIGINS || "",
+    process.env.APP_URL || "",
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "",
+  ]
+    .join(",")
+    .split(",")
+    .map((s) => s.trim().toLowerCase().replace(/\/+$/, ""))
+    .filter(Boolean);
+  if (envOrigins.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  return false;
+}
+
+export function applyStrictApiCors(
+  req: IncomingMessage,
+  res: ServerResponse,
+  opts?: {
+    methods?: string;
+    headers?: string;
+    contentType?: string;
+    cacheControl?: string;
+    allowCredentials?: boolean;
+  }
+): boolean {
+  applySecurityHeaders(req, res);
+  const origin =
+    typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (origin) {
+    if (!isAllowedApiOrigin(req, origin)) {
+      appLog("warn", "security", "Blocked cross-origin API request", {
+        origin,
+        ip: getClientIpFromReq(req),
+        url: req.url,
+      });
+      res.setHeader("Content-Type", "application/json");
+      res.statusCode = 403;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: "Cross-origin API access blocked by security policy.",
+        })
+      );
+      return true;
+    }
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    if (opts?.allowCredentials !== false) {
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+    }
+    res.setHeader("Vary", "Origin");
+  }
+
+  res.setHeader(
+    "Access-Control-Allow-Methods",
+    opts?.methods || "GET,POST,PUT,PATCH,DELETE,OPTIONS"
+  );
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    opts?.headers ||
+      "Content-Type,Authorization,X-Requested-With,X-Crackpilot-Version"
+  );
+  if (opts?.contentType) {
+    res.setHeader("Content-Type", opts.contentType);
+  }
+  if (opts?.cacheControl !== undefined) {
+    res.setHeader("Cache-Control", opts.cacheControl);
+  } else {
+    res.setHeader("Cache-Control", "no-store");
+  }
+
+  if ((req.method || "").toUpperCase() === "OPTIONS") {
+    res.statusCode = 204;
+    res.end();
+    return true;
+  }
+  return false;
 }
 
 export function isTrustedAdminOrigin(
@@ -254,6 +414,11 @@ export function isTrustedAdminOrigin(
     return false;
   }
 
+  const normalizedOrigin = parsedOrigin.origin.toLowerCase();
+  if (DEFAULT_ALLOWED_API_ORIGINS.includes(normalizedOrigin)) {
+    return true;
+  }
+
   const hostHeader = String(
     req.headers["x-forwarded-host"] || req.headers.host || ""
   )
@@ -266,11 +431,17 @@ export function isTrustedAdminOrigin(
   }
 
   // Allow explicit allowlist via env (comma-separated origins)
-  const allowlist = (process.env.ALLOWED_ADMIN_ORIGINS || "")
+  const allowlist = [
+    process.env.ALLOWED_ADMIN_ORIGINS || "",
+    process.env.ALLOWED_API_ORIGINS || "",
+    process.env.APP_URL || "",
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "",
+  ]
+    .join(",")
     .split(",")
-    .map((s) => s.trim().toLowerCase())
+    .map((s) => s.trim().toLowerCase().replace(/\/+$/, ""))
     .filter(Boolean);
-  if (allowlist.includes(parsedOrigin.origin.toLowerCase())) {
+  if (allowlist.includes(normalizedOrigin)) {
     return true;
   }
 
@@ -309,7 +480,7 @@ export function applyStrictAdminCors(
   );
   res.setHeader(
     "Access-Control-Allow-Headers",
-    "Content-Type,Authorization,X-Requested-With"
+    "Content-Type,Authorization,X-Requested-With,X-Crackpilot-Version"
   );
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Cache-Control", "no-store");
@@ -321,3 +492,136 @@ export function applyStrictAdminCors(
   }
   return false;
 }
+
+// =========================================================================
+// Input Sanitization, Payload Limits, Masking & Safe Error Scrubbing
+// =========================================================================
+export function sanitizePlainText(raw: unknown, maxLen = 1000): string {
+  if (typeof raw !== "string") return "";
+  return raw
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")
+    .replace(/<\/?[a-z][^>]*>/gi, "")
+    .replace(/javascript:/gi, "")
+    .replace(/on\w+\s*=/gi, "")
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function sanitizeEmail(raw: unknown): string {
+  const cleaned = sanitizePlainText(raw, 254).toLowerCase();
+  if (!cleaned) return "";
+  const ok = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleaned);
+  return ok ? cleaned : "";
+}
+
+export function sanitizePhone(raw: unknown): string {
+  const cleaned = sanitizePlainText(raw, 40).replace(/[^0-9+\-()\s]/g, "").trim();
+  return cleaned.slice(0, 24);
+}
+
+export function maskClientIp(ip: string): string {
+  const clean = String(ip || "").trim().replace(/^::ffff:/i, "");
+  if (!clean) return "Unknown IP";
+  if (clean.includes(".")) {
+    const parts = clean.split(".");
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.xxx.${parts[3]}`;
+    }
+  }
+  if (clean.includes(":")) {
+    const parts = clean.split(":").filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0]}:${parts[1]}:****:${parts[parts.length - 1]}`;
+    }
+  }
+  return "Unknown IP";
+}
+
+export function maskUserAgent(ua: string): string {
+  const clean = sanitizePlainText(ua, 240);
+  if (!clean) return "Unknown Device";
+  const browser = /Edg\//i.test(clean)
+    ? "Microsoft Edge"
+    : /Chrome\//i.test(clean)
+      ? "Chrome"
+      : /Firefox\//i.test(clean)
+        ? "Firefox"
+        : /Safari\//i.test(clean)
+          ? "Safari"
+          : /Electron\//i.test(clean)
+            ? "Crackpilot Desktop"
+            : "Browser";
+  const os = /Windows/i.test(clean)
+    ? "Windows"
+    : /Mac OS X|Macintosh/i.test(clean)
+      ? "macOS"
+      : /Android/i.test(clean)
+        ? "Android"
+        : /iPhone|iPad|iOS/i.test(clean)
+          ? "iOS"
+          : /Linux/i.test(clean)
+            ? "Linux"
+            : "Desktop";
+  return `${browser} on ${os}`;
+}
+
+export class PayloadTooLargeError extends Error {
+  readonly status = 413;
+  constructor(maxBytes: number) {
+    super(`Request payload exceeds maximum allowed size (${Math.round(maxBytes / 1024)}KB).`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+export async function readJsonBodySafe<T>(
+  req: IncomingMessage,
+  maxBytes = 128 * 1024
+): Promise<T> {
+  const existing = (req as IncomingMessage & { body?: unknown }).body;
+  if (existing && typeof existing === "object" && !Buffer.isBuffer(existing)) {
+    const approxSize = Buffer.byteLength(JSON.stringify(existing), "utf8");
+    if (approxSize > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
+    }
+    return existing as T;
+  }
+
+  const contentLengthHeader = Number(req.headers["content-length"] || 0);
+  if (Number.isFinite(contentLengthHeader) && contentLengthHeader > maxBytes) {
+    throw new PayloadTooLargeError(maxBytes);
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return raw ? (JSON.parse(raw) as T) : ({} as T);
+}
+
+const INTERNAL_LEAK_RE =
+  /projects\/|databases\/|documents\/|firestore|googleapis|gsk_|AIza|sk-|re_|BEGIN PRIVATE KEY|at\s+\S+\s+\(|node_modules|ECONNREFUSED|ENOTFOUND|stack:/i;
+
+export function sanitizeSafeErrorMessage(
+  err: unknown,
+  fallback = "Request could not be completed. Please try again."
+): string {
+  if (err instanceof PayloadTooLargeError) {
+    return err.message;
+  }
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const cleaned = sanitizePlainText(raw, 240);
+  if (!cleaned || INTERNAL_LEAK_RE.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+

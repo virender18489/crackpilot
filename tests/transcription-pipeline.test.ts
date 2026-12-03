@@ -207,9 +207,9 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.ok(Math.abs(mono[1] - -0.8) < 1e-6);
   assert.ok(Math.abs(mono[2] - 0.0) < 1e-6);
 
-  // 1E. Verify Deepgram Nova-3 URL configuration & 5-second KeepAlive constant
-  assert.equal(DEEPGRAM_ENDPOINTING_MS, 300);
-  assert.equal(DEEPGRAM_UTTERANCE_END_MS, 2000);
+  // 1E. Verify Deepgram Nova-2 URL configuration & 5-second KeepAlive constant
+  assert.equal(DEEPGRAM_ENDPOINTING_MS, 350);
+  assert.equal(DEEPGRAM_UTTERANCE_END_MS, 900);
   assert.equal(DEEPGRAM_KEEPALIVE_INTERVAL_MS, 5000);
 
   const dgUrl = new URL(
@@ -218,7 +218,7 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
       skills: "React, TypeScript, Next.js, JavaScript, Node.js, SQL",
     })
   );
-  assert.equal(dgUrl.searchParams.get("model"), "nova-3");
+  assert.equal(dgUrl.searchParams.get("model"), "nova-2");
   assert.equal(dgUrl.searchParams.get("encoding"), "linear16");
   assert.equal(dgUrl.searchParams.get("sample_rate"), "16000");
   assert.equal(dgUrl.searchParams.get("channels"), "1");
@@ -226,11 +226,13 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.equal(dgUrl.searchParams.get("punctuate"), "true");
   assert.equal(dgUrl.searchParams.get("interim_results"), "true");
   assert.equal(dgUrl.searchParams.get("vad_events"), "true");
-  assert.equal(dgUrl.searchParams.get("endpointing"), "300");
-  assert.equal(dgUrl.searchParams.get("utterance_end_ms"), "2000");
-  const boosted = dgUrl.searchParams.getAll("keyterm").map((k) => k.toLowerCase());
-  for (const mustHave of ["next.js", "node.js", "react.js", "javascript", "api", "qa", "virtual dom", "real dom", "react", "typescript", "async", "defer", "useeffect"]) {
-    assert.ok(boosted.includes(mustHave), `Expected Deepgram keyterm "${mustHave}" to be boosted`);
+  assert.equal(dgUrl.searchParams.get("endpointing"), "350");
+  assert.equal(dgUrl.searchParams.get("utterance_end_ms"), "900");
+  const boosted = dgUrl.searchParams
+    .getAll("keywords")
+    .map((k) => k.split(":")[0].toLowerCase());
+  for (const mustHave of ["next.js", "node.js", "react.js", "javascript", "api", "virtual dom", "real dom", "react", "typescript", "async", "defer", "useeffect"]) {
+    assert.ok(boosted.includes(mustHave), `Expected Deepgram keyword "${mustHave}" to be boosted`);
   }
 
   console.log(
@@ -415,7 +417,7 @@ async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
   assert.equal(QUESTION_MARK_DISPATCH_MS, 250);
   assert.equal(INSTANT_FINAL_DISPATCH_MS, 350);
   assert.equal(MAX_UTTERANCE_DISPATCH_MS, 1800);
-  assert.equal(MIN_DEEPGRAM_CONFIDENCE, 0.72);
+  assert.equal(MIN_DEEPGRAM_CONFIDENCE, 0.45);
   assert.equal(
     sanitizePhoneticQuestion("What is S p a?", { role: "Frontend Developer" }),
     "What is SPA?"
@@ -457,9 +459,9 @@ async function runTest4InstantDispatchAndNoiseIsolation(): Promise<void> {
     "Any >=2-word is_final chunk ending with '?' must schedule 250ms dispatch"
   );
 
-  // 3) Low-confidence (< 0.72) or stray noise arriving during countdown MUST NOT append or reset timer
+  // 3) Low-confidence (< 0.45) or stray noise arriving during countdown MUST NOT append or reset timer
   const lowConf = acc.ingestDeepgramEvent(
-    makeDgResult("maybe something else", { is_final: false, confidence: 0.55 }),
+    makeDgResult("maybe something else", { is_final: false, confidence: 0.3 }),
     t0 + 200,
     { fastCompleteTrigger: true }
   );

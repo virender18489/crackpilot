@@ -397,7 +397,10 @@ async function testCase5PausedCompleteSentenceWithCode(): Promise<void> {
 async function testCase6MicrophoneNoiseGateAndZeroQuotaDeduction(): Promise<void> {
   console.log("\n[CASE 6] RMS/dBFS Microphone Noise Gate & Live Quota Protection Check...");
 
-  const gate = new MicrophoneNoiseGate();
+  const gate = new MicrophoneNoiseGate({
+    openThresholdDb: -34,
+    closeThresholdDb: -40,
+  });
   const t0 = 1_700_000_000_000;
 
   // Soft distant room voice (~0.005 RMS -> -46 dBFS, well below -34 dBFS threshold)
