@@ -72,11 +72,15 @@ import { BillingPaymentsPanel } from "./BillingPaymentsPanel";
 import { KnowledgeEnginePanel } from "./KnowledgeEnginePanel";
 import { SearchableSelect } from "./SearchableSelect";
 import { SessionHistoryPanel } from "./SessionHistoryPanel";
+import { SoftwareUpdateBanner } from "./SoftwareUpdateBanner";
 import { SupportTicketPanel } from "./SupportTicketPanel";
 import { UpdatePasswordPanel } from "./UpdatePasswordPanel";
+import { getBundledAppVersion } from "../lib/appRelease";
+import { fetchLatestSoftwareRelease } from "../lib/clientStore";
 import type {
   AnswerLanguage,
   AnswerStyle,
+  AppReleaseInfo,
   CheckoutPlanPayload,
   DashboardTab,
   InterviewSessionRecord,
@@ -111,6 +115,12 @@ interface DashboardProps {
   onClearPendingCheckoutPlan?: () => void;
   onTokenChange: (token: SessionTokenState | null) => void;
   onProfileChange: (profile: TargetProfile) => void;
+  latestRelease?: AppReleaseInfo | null;
+  onUserVersionUpdated?: (patch: {
+    installedAppVersion?: string | null;
+    acknowledgedVersion?: string | null;
+    pendingUpdateVersion?: string | null;
+  }) => void;
   onOpenSoftware: () => void;
   onLogout: () => void;
   onGoHome: () => void;
@@ -171,10 +181,24 @@ export function Dashboard({
   onClearPendingCheckoutPlan,
   onTokenChange,
   onProfileChange,
+  latestRelease: externalRelease = null,
+  onUserVersionUpdated,
   onOpenSoftware,
   onLogout,
   onGoHome,
 }: DashboardProps) {
+  const [localRelease, setLocalRelease] = useState<AppReleaseInfo | null>(externalRelease);
+  const activeRelease = externalRelease ?? localRelease;
+
+  useEffect(() => {
+    if (externalRelease) {
+      setLocalRelease(externalRelease);
+    } else if (activeTab === "overview" || activeTab === "agent") {
+      void fetchLatestSoftwareRelease(false).then((rel) => {
+        if (rel) setLocalRelease(rel);
+      });
+    }
+  }, [externalRelease, activeTab]);
   // Overview token & session states
   const [generatingToken, setGeneratingToken] = useState(false);
   const [confirmRegenerateToken, setConfirmRegenerateToken] = useState(false);
@@ -733,7 +757,12 @@ export function Dashboard({
 
           {/* AGENT PARTNER CONSOLE TAB */}
           {activeTab === "agent" && isAgentRole && (
-            <AgentPartnerConsole user={user} onLogout={onLogout} />
+            <AgentPartnerConsole
+              user={user}
+              latestRelease={activeRelease}
+              onAgentVersionUpdated={onUserVersionUpdated}
+              onLogout={onLogout}
+            />
           )}
 
           {/* OVERVIEW TAB */}
@@ -748,6 +777,16 @@ export function Dashboard({
                   session launcher.
                 </p>
               </div>
+
+              <SoftwareUpdateBanner
+                release={activeRelease}
+                installedAppVersion={user?.installedAppVersion ?? null}
+                acknowledgedVersion={user?.acknowledgedVersion ?? null}
+                pendingUpdateVersion={user?.pendingUpdateVersion ?? null}
+                email={user?.email}
+                token={tokenState?.token}
+                onVersionStateUpdated={onUserVersionUpdated}
+              />
 
               {/* Top 2 Cards: Active Profile + Session Credits */}
               <div className="grid gap-5 md:grid-cols-2">
@@ -1099,12 +1138,17 @@ export function Dashboard({
 
                 {/* Download Apps & Helpers row (exact match to final-2) */}
                 <div className="space-y-2.5 pt-2 border-t border-white/[0.06]">
-                  <p className="text-[11px] font-medium text-zinc-400">
-                    Download Apps &amp; Helpers
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-[11px] font-medium text-zinc-400">
+                      Download Apps &amp; Helpers
+                    </p>
+                    <span className="inline-flex items-center rounded-full border border-[#a3e635]/35 bg-[#a3e635]/10 px-2.5 py-0.5 font-mono text-[10px] font-bold text-[#a3e635]">
+                      Latest: v{activeRelease?.latestVersion || getBundledAppVersion()}
+                    </span>
+                  </div>
                   <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                     <a
-                      href={WINDOWS_EXE_URL}
+                      href={activeRelease?.windowsUrl || WINDOWS_EXE_URL}
                       download={WINDOWS_EXE_FILENAME}
                       rel="noopener noreferrer"
                       className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-[#080b0f] py-2.5 text-xs font-medium text-zinc-200 hover:border-[#c6f527]/50 hover:text-white transition-colors cursor-pointer"
@@ -1113,7 +1157,7 @@ export function Dashboard({
                       <span>Download for Windows (.exe)</span>
                     </a>
                     <a
-                      href={WINDOWS_EXE_URL}
+                      href={activeRelease?.macUrl || WINDOWS_EXE_URL}
                       download={WINDOWS_EXE_FILENAME}
                       rel="noopener noreferrer"
                       className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-[#080b0f] py-2.5 text-xs font-medium text-zinc-200 hover:border-[#c6f527]/50 hover:text-white transition-colors cursor-pointer"
@@ -1130,13 +1174,15 @@ export function Dashboard({
                       <span>Web Overlay</span>
                     </button>
                     <a
-                      href={WINDOWS_EXE_URL}
+                      href={activeRelease?.windowsUrl || WINDOWS_EXE_URL}
                       download={WINDOWS_EXE_FILENAME}
                       rel="noopener noreferrer"
                       className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-[#080b0f] py-2.5 text-xs font-medium text-zinc-200 hover:border-[#c6f527]/50 hover:text-white transition-colors cursor-pointer"
                     >
                       <Download className="h-3.5 w-3.5 text-[#c6f527]" />
-                      <span>Crackpilot-Setup.exe</span>
+                      <span>
+                        Crackpilot-Setup.exe (v{activeRelease?.latestVersion || getBundledAppVersion()})
+                      </span>
                     </a>
                   </div>
                 </div>

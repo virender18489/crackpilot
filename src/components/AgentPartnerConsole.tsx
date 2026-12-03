@@ -19,12 +19,19 @@ import {
   type AgentCouponTier,
 } from "../constants/agentTiers";
 import { SOFTWARE_SHORTCUTS } from "../constants/shortcuts";
-import { apiUrl } from "../lib/api";
+import { apiUrl, getInstalledDesktopAppVersion } from "../lib/api";
 import { getAgentBearerToken } from "../lib/clientStore";
-import type { AgentConsolePayload, UserAccount } from "../types";
+import { SoftwareUpdateBanner } from "./SoftwareUpdateBanner";
+import type { AgentConsolePayload, AppReleaseInfo, UserAccount } from "../types";
 
 interface AgentPartnerConsoleProps {
   user: UserAccount | null;
+  latestRelease?: AppReleaseInfo | null;
+  onAgentVersionUpdated?: (patch: {
+    installedAppVersion?: string | null;
+    acknowledgedVersion?: string | null;
+    pendingUpdateVersion?: string | null;
+  }) => void;
   onLogout: () => void;
 }
 
@@ -49,6 +56,8 @@ function formatDateShort(iso: string | null): string {
 
 export function AgentPartnerConsole({
   user,
+  latestRelease = null,
+  onAgentVersionUpdated,
   onLogout,
 }: AgentPartnerConsoleProps) {
   const [data, setData] = useState<AgentConsolePayload | null>(null);
@@ -84,8 +93,12 @@ export function AgentPartnerConsole({
     else setLoading(true);
     setError(null);
     try {
+      const desktopVersion = getInstalledDesktopAppVersion();
       const resp = await fetch(apiUrl("/api/agent/console"), {
-        headers: { Authorization: `Bearer ${token}` },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(desktopVersion ? { "X-Crackpilot-Version": desktopVersion } : {}),
+        },
         cache: "no-store",
       });
       const json = (await resp.json()) as AgentConsolePayload & {
@@ -344,6 +357,35 @@ export function AgentPartnerConsole({
           {notice}
         </div>
       )}
+
+      {/* Automatic Version-Aware Software Update Banner */}
+      <SoftwareUpdateBanner
+        release={data?.release ?? latestRelease}
+        installedAppVersion={
+          data?.agent?.installedAppVersion ?? user?.installedAppVersion ?? null
+        }
+        acknowledgedVersion={
+          data?.agent?.acknowledgedVersion ?? user?.acknowledgedVersion ?? null
+        }
+        pendingUpdateVersion={
+          data?.agent?.pendingUpdateVersion ?? user?.pendingUpdateVersion ?? null
+        }
+        email={data?.agent?.email ?? user?.email}
+        onVersionStateUpdated={(patch) => {
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  agent: {
+                    ...prev.agent,
+                    ...patch,
+                  },
+                }
+              : prev
+          );
+          onAgentVersionUpdated?.(patch);
+        }}
+      />
 
       {/* 3 Live KPI Summary Cards */}
       <div className="grid gap-4 md:grid-cols-3">

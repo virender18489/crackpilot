@@ -1,6 +1,7 @@
 import type {
   AccountQuotaSnapshot,
   ActiveProblemContext,
+  AppReleaseInfo,
   BillingInvoiceRecord,
   CheckoutPlanPayload,
   DsaAssessmentType,
@@ -19,7 +20,7 @@ import {
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "../data/roleSkills";
-import { apiUrl, isDesktopApp } from "./api";
+import { apiUrl, getInstalledDesktopAppVersion, isDesktopApp } from "./api";
 
 function normalizeProfileRecord(
   raw: TargetProfile | null | undefined,
@@ -373,10 +374,16 @@ export async function tryApiJson<T>(
       : setTimeout(() => controller.abort(), timeoutMs);
 
   const { timeoutMs: _ignoredTimeout, ...fetchInit } = init || {};
+  const desktopVersion = getInstalledDesktopAppVersion();
+  const mergedHeaders = new Headers(fetchInit.headers || {});
+  if (desktopVersion && !mergedHeaders.has("X-Crackpilot-Version")) {
+    mergedHeaders.set("X-Crackpilot-Version", desktopVersion);
+  }
 
   try {
     const resp = await fetch(targetUrl, {
       ...fetchInit,
+      headers: mergedHeaders,
       credentials: fetchInit.credentials ?? "include",
       signal: fetchInit.signal ?? controller.signal,
     });
@@ -583,6 +590,7 @@ export async function syncTokenToCloud(
       localCredits?.maxCaptures ??
       FREE_TRIAL_MAX_CAPTURES_CLIENT,
     targetProfile: storedProfile || null,
+    appVersion: getInstalledDesktopAppVersion() || undefined,
   };
 
   const res = await tryApiJson<{
@@ -651,6 +659,7 @@ export async function hydrateWorkspaceState(
   token: SessionTokenState | null;
   profile: TargetProfile;
   credits: UserCreditSnapshot | null;
+  release: AppReleaseInfo | null;
 }> {
   const skipAuthToken = Boolean(options?.skipAuthToken);
   const rawSavedLocalToken = skipAuthToken
@@ -670,6 +679,7 @@ export async function hydrateWorkspaceState(
     token?: SessionTokenState | null;
     profile?: TargetProfile;
     credits?: UserCreditSnapshot | null;
+    release?: AppReleaseInfo | null;
     pendingCredits?: {
       minutes: number;
       captures: number;
@@ -711,7 +721,13 @@ export async function hydrateWorkspaceState(
     if (credits) {
       writeStorage(STORAGE_KEYS.credits, credits);
     }
-    return { user: serverUser, token, profile, credits };
+    return {
+      user: serverUser,
+      token,
+      profile,
+      credits,
+      release: res.data.release ?? null,
+    };
   }
 
   return {
@@ -722,7 +738,68 @@ export async function hydrateWorkspaceState(
       defaultProfile
     ),
     credits: null,
+    release: null,
   };
+}
+
+export async function fetchLatestSoftwareRelease(
+  forceRefresh = false
+): Promise<AppReleaseInfo | null> {
+  const qs = forceRefresh ? "?refresh=1" : "";
+  const res = await tryApiJson<{ ok?: boolean; release?: AppReleaseInfo }>(
+    `/api/release/latest${qs}`,
+    { cache: "no-store" }
+  );
+  if (res.reachable && res.ok && res.data.release) {
+    return res.data.release;
+  }
+  return null;
+}
+
+export async function acknowledgeSoftwareUpdate(params: {
+  acknowledgedVersion?: string;
+  pendingUpdateVersion?: string;
+  email?: string;
+  token?: string;
+}): Promise<{
+  installedAppVersion: string | null;
+  acknowledgedVersion: string | null;
+  pendingUpdateVersion: string | null;
+} | null> {
+  const agentToken = getAgentBearerToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (agentToken) {
+    headers.Authorization = `Bearer ${agentToken}`;
+  }
+  const desktopVersion = getInstalledDesktopAppVersion();
+  const res = await tryApiJson<{
+    ok?: boolean;
+    telemetry?: {
+      installedAppVersion: string | null;
+      acknowledgedVersion: string | null;
+      pendingUpdateVersion: string | null;
+    } | null;
+  }>("/api/app-version/ack", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      ...params,
+      ...(desktopVersion ? { appVersion: desktopVersion } : {}),
+    }),
+  });
+  if (res.reachable && res.ok) {
+    if (res.data.telemetry?.acknowledgedVersion) {
+      const storedUser = readStorage<UserAccount>(STORAGE_KEYS.user);
+      if (storedUser) {
+        writeStorage(STORAGE_KEYS.user, {
+          ...storedUser,
+          acknowledgedVersion: res.data.telemetry.acknowledgedVersion,
+        });
+      }
+    }
+    return res.data.telemetry ?? null;
+  }
+  return null;
 }
 
 export async function loginAccount(params: {
@@ -937,6 +1014,7 @@ export async function verifySessionToken(submittedToken: string): Promise<{
     body: JSON.stringify({
       token: submitted,
       deviceId: getOrCreateClientDeviceId(),
+      appVersion: getInstalledDesktopAppVersion() || undefined,
     }),
   });
 
@@ -1034,7 +1112,10 @@ export async function startLiveSession(): Promise<{
   }>("/api/session/start", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: storedToken?.token || undefined }),
+    body: JSON.stringify({
+      token: storedToken?.token || undefined,
+      appVersion: getInstalledDesktopAppVersion() || undefined,
+    }),
   });
 
   if (res.reachable) {
@@ -1748,7 +1829,10 @@ export async function saveSessionRecord(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     keepalive: enrichedSession.status === "completed",
-    body: JSON.stringify(enrichedSession),
+    body: JSON.stringify({
+      ...enrichedSession,
+      appVersion: getInstalledDesktopAppVersion() || undefined,
+    }),
   });
 
   if (res.reachable && res.ok && Array.isArray(res.data.sessions)) {

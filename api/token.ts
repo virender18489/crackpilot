@@ -20,6 +20,11 @@ import {
   checkRateLimit,
   getClientIpFromReq,
 } from "../server/securityOps.ts";
+import {
+  extractAppVersionFromRequest,
+  getLatestSoftwareRelease,
+  recordClientAppVersionState,
+} from "../server/releaseService.ts";
 import type { TargetProfile } from "../src/types.ts";
 import {
   buildFirestoreQuotaSnapshot,
@@ -62,7 +67,7 @@ export default async function handler(
   applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Crackpilot-Version");
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Cache-Control", "no-store");
 
@@ -102,6 +107,7 @@ export default async function handler(
       screenshotLimit?: number;
       captureLimit?: number;
       targetProfile?: TargetProfile | null;
+      appVersion?: string;
     } = {};
     try {
       body = await readJsonBody(req);
@@ -121,6 +127,15 @@ export default async function handler(
     const email = (body.email || "").trim().toLowerCase();
     const phone = (body.phone || "").trim().slice(0, 40);
     const userName = (body.userName || body.name || "Candidate Session").trim();
+    const appVersion = extractAppVersionFromRequest(req, body);
+    if (appVersion) {
+      await recordClientAppVersionState({
+        role: "user",
+        email: email || undefined,
+        token: cleanToken,
+        appVersion,
+      });
+    }
 
     if (isFirebaseConfigured()) {
       const existingFb = await getFirestoreUserRecord(cleanToken);
@@ -364,7 +379,7 @@ export default async function handler(
 
   // POST /api/token/verify
   if (action === "verify" && method === "POST") {
-    let body: { token?: string } = {};
+    let body: { token?: string; appVersion?: string } = {};
     try {
       body = await readJsonBody(req);
     } catch {
@@ -381,6 +396,7 @@ export default async function handler(
       );
       return;
     }
+    const appVersion = extractAppVersionFromRequest(req, body);
 
     if (isFirebaseConfigured()) {
       const verified = await verifyFirestoreToken(submitted);
@@ -394,6 +410,15 @@ export default async function handler(
         );
         return;
       }
+      if (appVersion) {
+        await recordClientAppVersionState({
+          role: "user",
+          email: verified.account.email,
+          token: verified.account.token,
+          appVersion,
+        });
+      }
+      const release = await getLatestSoftwareRelease(false);
       res.statusCode = 200;
       res.end(
         JSON.stringify({
@@ -408,6 +433,8 @@ export default async function handler(
           },
           quota: verified.quota,
           profile: verified.targetProfile || undefined,
+          release,
+          installedAppVersion: appVersion ?? undefined,
           source: "firebase",
         })
       );
@@ -426,6 +453,15 @@ export default async function handler(
       res.end(JSON.stringify({ error: quota.blockedReason, quota }));
       return;
     }
+    if (appVersion) {
+      await recordClientAppVersionState({
+        role: "user",
+        email: localAcc.email,
+        token: localAcc.token,
+        appVersion,
+      });
+    }
+    const release = await getLatestSoftwareRelease(false);
     res.statusCode = 200;
     res.end(
       JSON.stringify({
@@ -439,6 +475,8 @@ export default async function handler(
           quota,
         },
         quota,
+        release,
+        installedAppVersion: appVersion ?? undefined,
       })
     );
     return;
@@ -452,6 +490,7 @@ export default async function handler(
       res.end(JSON.stringify({ error: "No token provided." }));
       return;
     }
+    const appVersion = extractAppVersionFromRequest(req);
 
     if (isFirebaseConfigured()) {
       const found = await getFirestoreUserRecord(token);
@@ -464,6 +503,14 @@ export default async function handler(
           })
         );
         return;
+      }
+      if (appVersion) {
+        await recordClientAppVersionState({
+          role: "user",
+          email: found.account.email,
+          token: found.account.token,
+          appVersion,
+        });
       }
       const quota = buildFirestoreQuotaSnapshot(found.account, found.isActive);
       res.statusCode = 200;

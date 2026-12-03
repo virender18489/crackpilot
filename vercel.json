@@ -82,6 +82,22 @@
       "destination": "/api/workspace?__path=user/:path*"
     },
     {
+      "source": "/api/agent/:path*",
+      "destination": "/api/workspace?__path=agent/:path*"
+    },
+    {
+      "source": "/api/release/:path*",
+      "destination": "/api/workspace?__path=release/:path*"
+    },
+    {
+      "source": "/api/app-release",
+      "destination": "/api/workspace?__path=app-release"
+    },
+    {
+      "source": "/api/app-version/:path*",
+      "destination": "/api/workspace?__path=app-version/:path*"
+    },
+    {
       "source": "/api/diagnostics/:path*",
       "destination": "/api/diagnostics?__path=:path*"
     },

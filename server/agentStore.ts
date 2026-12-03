@@ -36,6 +36,10 @@ interface StoredAgentAccount {
   passwordSalt: string;
   passwordHash: string;
   status: "Active" | "Suspended";
+  installedAppVersion?: string | null;
+  lastUpdatedAt?: string | null;
+  acknowledgedVersion?: string | null;
+  pendingUpdateVersion?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1241,6 +1245,10 @@ export function getAgentConsolePayload(
       name: agent.name,
       email: agent.email,
       status: agent.status,
+      installedAppVersion: agent.installedAppVersion ?? null,
+      lastUpdatedAt: agent.lastUpdatedAt ?? null,
+      acknowledgedVersion: agent.acknowledgedVersion ?? null,
+      pendingUpdateVersion: agent.pendingUpdateVersion ?? null,
     },
     kpis: {
       demosCreated: summary.demosCreated,
@@ -1253,5 +1261,72 @@ export function getAgentConsolePayload(
     coupons,
     missingSaleReports,
     supportTickets,
+  };
+}
+
+export function recordLocalAgentAppVersion(params: {
+  agentId?: string;
+  email?: string;
+  appVersion?: string | null;
+  acknowledgedVersion?: string | null;
+  pendingUpdateVersion?: string | null;
+}): {
+  installedAppVersion: string | null;
+  lastUpdatedAt: string | null;
+  acknowledgedVersion: string | null;
+  pendingUpdateVersion: string | null;
+} | null {
+  const db = ensureStoreLoaded();
+  const cleanEmail = (params.email || "").trim().toLowerCase();
+  const agent = db.agents.find(
+    (a) =>
+      (params.agentId && a.id === params.agentId) ||
+      (cleanEmail && a.email === cleanEmail)
+  );
+  if (!agent) return null;
+
+  const nowIso = new Date().toISOString();
+  let changed = false;
+  if (params.appVersion) {
+    agent.installedAppVersion = params.appVersion;
+    agent.lastUpdatedAt = nowIso;
+    changed = true;
+  }
+  if (params.acknowledgedVersion !== undefined) {
+    agent.acknowledgedVersion = params.acknowledgedVersion;
+    changed = true;
+  }
+  if (params.pendingUpdateVersion !== undefined) {
+    agent.pendingUpdateVersion = params.pendingUpdateVersion;
+    changed = true;
+  }
+  if (changed) {
+    agent.updatedAt = nowIso;
+    persistStore();
+  }
+  return {
+    installedAppVersion: agent.installedAppVersion ?? null,
+    lastUpdatedAt: agent.lastUpdatedAt ?? null,
+    acknowledgedVersion: agent.acknowledgedVersion ?? null,
+    pendingUpdateVersion: agent.pendingUpdateVersion ?? null,
+  };
+}
+
+export function getLocalAgentAppVersionInfo(agentIdOrEmail: string): {
+  installedAppVersion: string | null;
+  lastUpdatedAt: string | null;
+  acknowledgedVersion: string | null;
+  pendingUpdateVersion: string | null;
+} | null {
+  const db = ensureStoreLoaded();
+  const key = (agentIdOrEmail || "").trim();
+  const lower = key.toLowerCase();
+  const agent = db.agents.find((a) => a.id === key || a.email === lower);
+  if (!agent) return null;
+  return {
+    installedAppVersion: agent.installedAppVersion ?? null,
+    lastUpdatedAt: agent.lastUpdatedAt ?? null,
+    acknowledgedVersion: agent.acknowledgedVersion ?? null,
+    pendingUpdateVersion: agent.pendingUpdateVersion ?? null,
   };
 }

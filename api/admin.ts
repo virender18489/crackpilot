@@ -30,6 +30,10 @@ import {
   getClientIpFromReq,
 } from "../server/securityOps.ts";
 import {
+  getLatestSoftwareRelease,
+  saveAdminSoftwareRelease,
+} from "../server/releaseService.ts";
+import {
   adjustFirestoreUserQuotas,
   buildFirestoreQuotaSnapshot,
   createFirestoreAdminUser,
@@ -1075,6 +1079,53 @@ export default async function handler(
       })
     );
     return;
+  }
+
+  // /api/admin/release (GET / POST / PUT) — Inspect or publish/override latest desktop software version
+  if (segments[0] === "release") {
+    if (method === "GET") {
+      if (!requireAdmin(req, res, false)) return;
+      const forceRefresh = url.searchParams.get("refresh") === "1";
+      const release = await getLatestSoftwareRelease(forceRefresh);
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, release }));
+      return;
+    }
+
+    if (method === "POST" || method === "PUT") {
+      if (!requireAdmin(req, res, true)) return;
+      let body: {
+        latestVersion?: string;
+        releaseNotes?: string;
+        windowsUrl?: string;
+        macUrl?: string;
+      } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      const admin = checkSession(req);
+      const saved = await saveAdminSoftwareRelease({
+        latestVersion: String(body.latestVersion || ""),
+        releaseNotes:
+          typeof body.releaseNotes === "string" ? body.releaseNotes : undefined,
+        windowsUrl:
+          typeof body.windowsUrl === "string" ? body.windowsUrl : undefined,
+        macUrl: typeof body.macUrl === "string" ? body.macUrl : undefined,
+        updatedBy: admin.subject || "Super Admin",
+      });
+      if (!saved.ok) {
+        res.statusCode = saved.status;
+        res.end(JSON.stringify({ ok: false, error: saved.error }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, release: saved.release }));
+      return;
+    }
   }
 
   res.statusCode = 404;

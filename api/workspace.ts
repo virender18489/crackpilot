@@ -40,12 +40,25 @@ import {
 import {
   authenticateAgentCredentials,
   authenticateDemoKey,
+  createMissingSaleReport,
+  createSupportTicket,
   findAgentByEmail,
   findAgentDemoKey,
+  generateAgentCoupon,
+  generateAgentDemoKey,
+  getAgentConsolePayload,
+  listSupportTicketsForUser,
   revokeAgentSessionToken,
   updateAgentPassword,
   verifyAgentSessionToken,
 } from "../server/agentStore.ts";
+import {
+  extractAppVersionFromRequest,
+  getClientAppVersionState,
+  getLatestSoftwareRelease,
+  recordClientAppVersionState,
+} from "../server/releaseService.ts";
+import { normalizeSemver } from "../src/lib/appRelease.ts";
 import {
   buildWorkspaceClearCookieHeader,
   buildWorkspaceSetCookieHeader,
@@ -129,7 +142,7 @@ export default async function handler(
     res.setHeader("Access-Control-Allow-Origin", "*");
   }
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Crackpilot-Version");
   res.setHeader("Content-Type", "application/json");
   res.setHeader("Cache-Control", "no-store");
 
@@ -211,8 +224,85 @@ export default async function handler(
     }
   }
 
+  // 1b. /api/release/latest & /api/app-release (GET) + /api/app-version/ack (POST)
+  if ((route === "release/latest" || route === "app-release") && method === "GET") {
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const release = await getLatestSoftwareRelease(forceRefresh);
+    res.statusCode = 200;
+    res.end(JSON.stringify({ ok: true, release }));
+    return;
+  }
+
+  if ((route === "app-version/ack" || route === "release/ack") && method === "POST") {
+    const body = await readJsonBody<{
+      appVersion?: string;
+      acknowledgedVersion?: string;
+      pendingUpdateVersion?: string;
+      token?: string;
+      email?: string;
+    }>(req);
+
+    const verifiedSession = getAuthenticatedWorkspaceUser(req);
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const agentFromBearer = bearer ? verifyAgentSessionToken(bearer) : null;
+    const headerAppVersion = extractAppVersionFromRequest(req, body);
+
+    const cleanAck =
+      typeof body.acknowledgedVersion === "string"
+        ? normalizeSemver(body.acknowledgedVersion)
+        : undefined;
+    const cleanPending =
+      typeof body.pendingUpdateVersion === "string"
+        ? normalizeSemver(body.pendingUpdateVersion)
+        : undefined;
+
+    let telemetry = null;
+    if (agentFromBearer || verifiedSession.user?.role === "agent") {
+      telemetry = await recordClientAppVersionState({
+        role: "agent",
+        userId: agentFromBearer?.id || verifiedSession.user?.id,
+        email: agentFromBearer?.email || verifiedSession.user?.email || body.email,
+        appVersion: headerAppVersion,
+        acknowledgedVersion: cleanAck,
+        pendingUpdateVersion: cleanPending,
+      });
+    } else if (verifiedSession.valid && verifiedSession.user) {
+      telemetry = await recordClientAppVersionState({
+        role: "user",
+        userId: verifiedSession.user.id,
+        email: verifiedSession.user.email,
+        token: typeof body.token === "string" ? body.token : undefined,
+        appVersion: headerAppVersion,
+        acknowledgedVersion: cleanAck,
+        pendingUpdateVersion: cleanPending,
+      });
+    } else if (body.token || body.email) {
+      telemetry = await recordClientAppVersionState({
+        role: "user",
+        email: typeof body.email === "string" ? body.email : undefined,
+        token: typeof body.token === "string" ? body.token : undefined,
+        appVersion: headerAppVersion,
+        acknowledgedVersion: cleanAck,
+        pendingUpdateVersion: cleanPending,
+      });
+    } else {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
+      return;
+    }
+
+    const release = await getLatestSoftwareRelease(false);
+    res.statusCode = 200;
+    res.end(JSON.stringify({ ok: true, telemetry, release }));
+    return;
+  }
+
   // 2. /api/auth/me, /api/auth/logout, /api/auth/login, /api/auth/update-password
   if (route === "auth/me" && method === "GET") {
+    const release = await getLatestSoftwareRelease(false);
     const verifiedSession = getAuthenticatedWorkspaceUser(req);
     if (!verifiedSession.valid || !verifiedSession.user) {
       res.statusCode = 200;
@@ -225,21 +315,42 @@ export default async function handler(
           credits: null,
           pendingCredits: null,
           profile: null,
+          release,
         })
       );
       return;
     }
+    const appVersion = extractAppVersionFromRequest(req);
+    const telemetry = appVersion
+      ? await recordClientAppVersionState({
+          role: verifiedSession.user.role,
+          userId: verifiedSession.user.id,
+          email: verifiedSession.user.email,
+          appVersion,
+        })
+      : await getClientAppVersionState({
+          role: verifiedSession.user.role,
+          userId: verifiedSession.user.id,
+          email: verifiedSession.user.email,
+        });
     const credits = getOrInitUserTrialCredits(verifiedSession.user.email);
     res.statusCode = 200;
     res.end(
       JSON.stringify({
         ok: true,
         authenticated: true,
-        user: verifiedSession.user,
+        user: {
+          ...verifiedSession.user,
+          installedAppVersion: telemetry.installedAppVersion,
+          lastUpdatedAt: telemetry.lastUpdatedAt,
+          acknowledgedVersion: telemetry.acknowledgedVersion,
+          pendingUpdateVersion: telemetry.pendingUpdateVersion,
+        },
         token: null,
         credits,
         pendingCredits: null,
         profile: null,
+        release,
       })
     );
     return;
@@ -294,12 +405,30 @@ export default async function handler(
         res.end(JSON.stringify({ ok: false, error: auth.error }));
         return;
       }
+      const appVersion = extractAppVersionFromRequest(req, body as Record<string, unknown>);
+      const telemetry = appVersion
+        ? await recordClientAppVersionState({
+            role: "agent",
+            userId: auth.agent.id,
+            email: auth.agent.email,
+            appVersion,
+          })
+        : await getClientAppVersionState({
+            role: "agent",
+            userId: auth.agent.id,
+            email: auth.agent.email,
+          });
       const agentUser = {
         id: auth.agent.id,
         name: auth.agent.name,
         email: auth.agent.email,
         role: "agent" as const,
+        installedAppVersion: telemetry.installedAppVersion,
+        lastUpdatedAt: telemetry.lastUpdatedAt,
+        acknowledgedVersion: telemetry.acknowledgedVersion,
+        pendingUpdateVersion: telemetry.pendingUpdateVersion,
       };
+      const release = await getLatestSoftwareRelease(false);
       res.setHeader(
         "Set-Cookie",
         buildWorkspaceSetCookieHeader(agentUser, isHttpsRequest(req))
@@ -312,6 +441,7 @@ export default async function handler(
           user: agentUser,
           agentToken: auth.agentToken,
           token: null,
+          release,
         })
       );
       return;
@@ -358,6 +488,21 @@ export default async function handler(
       };
     }
 
+    const appVersion = extractAppVersionFromRequest(req, body as Record<string, unknown>);
+    const telemetry = appVersion
+      ? await recordClientAppVersionState({
+          role: "user",
+          userId: verifiedUser.id,
+          email: verifiedUser.email,
+          appVersion,
+        })
+      : await getClientAppVersionState({
+          role: "user",
+          userId: verifiedUser.id,
+          email: verifiedUser.email,
+        });
+    const release = await getLatestSoftwareRelease(false);
+
     res.setHeader(
       "Set-Cookie",
       buildWorkspaceSetCookieHeader(verifiedUser, isHttpsRequest(req))
@@ -368,9 +513,16 @@ export default async function handler(
       JSON.stringify({
         ok: true,
         authenticated: true,
-        user: verifiedUser,
+        user: {
+          ...verifiedUser,
+          installedAppVersion: telemetry.installedAppVersion,
+          lastUpdatedAt: telemetry.lastUpdatedAt,
+          acknowledgedVersion: telemetry.acknowledgedVersion,
+          pendingUpdateVersion: telemetry.pendingUpdateVersion,
+        },
         credits,
         token: null,
+        release,
       })
     );
     return;
@@ -521,13 +673,14 @@ export default async function handler(
 
   // 3. /api/session/start & /api/session/stop
   if (route === "session/start" && method === "POST") {
-    let body: { token?: string } = {};
+    let body: { token?: string; appVersion?: string } = {};
     try {
       body = await readJsonBody(req);
     } catch {
       body = {};
     }
     const submitted = (body.token || "").trim();
+    const appVersion = extractAppVersionFromRequest(req, body as Record<string, unknown>);
     if (submitted && isFirebaseConfigured()) {
       const verified = await verifyFirestoreToken(submitted);
       if (!verified.ok) {
@@ -539,6 +692,14 @@ export default async function handler(
           })
         );
         return;
+      }
+      if (appVersion) {
+        await recordClientAppVersionState({
+          role: "user",
+          email: verified.account.email,
+          token: verified.account.token,
+          appVersion,
+        });
       }
       res.statusCode = 200;
       res.end(
@@ -597,6 +758,14 @@ export default async function handler(
         })
       );
       return;
+    }
+    if (appVersion) {
+      await recordClientAppVersionState({
+        role: "user",
+        email: localAcc.email,
+        token: localAcc.token,
+        appVersion,
+      });
     }
     const localQuota = buildQuotaSnapshot(localAcc);
     res.statusCode = 200;
@@ -674,6 +843,20 @@ export default async function handler(
         res.statusCode = 400;
         res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
         return;
+      }
+
+      const appVersion = extractAppVersionFromRequest(req, body);
+      if (appVersion) {
+        await recordClientAppVersionState({
+          role: cookieUser.user?.role === "agent" ? "agent" : "user",
+          userId: cookieUser.user?.id,
+          email:
+            typeof body.userEmail === "string" && body.userEmail.trim()
+              ? body.userEmail.trim().toLowerCase()
+              : cookieEmail || undefined,
+          token: typeof body.tokenKey === "string" ? body.tokenKey : undefined,
+          appVersion,
+        });
       }
 
       const saved = upsertInterviewSession({
@@ -1138,6 +1321,240 @@ export default async function handler(
       saveEntries(filtered);
       res.statusCode = 200;
       res.end(JSON.stringify({ ok: true, entries: filtered }));
+      return;
+    }
+  }
+
+  // 8. /api/agent/* — Agent Partner Console routes with version telemetry parity
+  if (route.startsWith("agent/")) {
+    const subRoute = route.slice("agent/".length);
+    if (subRoute === "login" && method === "POST") {
+      const body = await readJsonBody<{
+        email?: string;
+        password?: string;
+        appVersion?: string;
+      }>(req);
+      const auth = authenticateAgentCredentials(
+        String(body.email || ""),
+        String(body.password || "")
+      );
+      if (!auth.ok) {
+        res.statusCode = auth.status;
+        res.end(JSON.stringify({ ok: false, error: auth.error }));
+        return;
+      }
+      const appVersion = extractAppVersionFromRequest(req, body as Record<string, unknown>);
+      const telemetry = appVersion
+        ? await recordClientAppVersionState({
+            role: "agent",
+            userId: auth.agent.id,
+            email: auth.agent.email,
+            appVersion,
+          })
+        : await getClientAppVersionState({
+            role: "agent",
+            userId: auth.agent.id,
+            email: auth.agent.email,
+          });
+      const release = await getLatestSoftwareRelease(false);
+      const agentUser = {
+        id: auth.agent.id,
+        name: auth.agent.name,
+        email: auth.agent.email,
+        role: "agent" as const,
+        installedAppVersion: telemetry.installedAppVersion,
+        lastUpdatedAt: telemetry.lastUpdatedAt,
+        acknowledgedVersion: telemetry.acknowledgedVersion,
+        pendingUpdateVersion: telemetry.pendingUpdateVersion,
+      };
+      res.setHeader(
+        "Set-Cookie",
+        buildWorkspaceSetCookieHeader(agentUser, isHttpsRequest(req))
+      );
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          user: agentUser,
+          agentToken: auth.agentToken,
+          release,
+        })
+      );
+      return;
+    }
+
+    const authHeader = String(req.headers.authorization || "");
+    const bearer = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const agentFromBearer = bearer ? verifyAgentSessionToken(bearer) : null;
+    const cookieSession = getAuthenticatedWorkspaceUser(req);
+    const activeAgentId =
+      agentFromBearer?.id ||
+      (cookieSession.valid && cookieSession.user?.role === "agent"
+        ? cookieSession.user.id
+        : "");
+    const activeAgentEmail =
+      agentFromBearer?.email ||
+      (cookieSession.valid && cookieSession.user?.role === "agent"
+        ? cookieSession.user.email
+        : "");
+
+    if (!activeAgentId) {
+      res.statusCode = 401;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: "Agent partner authentication required. Please log in again.",
+        })
+      );
+      return;
+    }
+
+    if (subRoute === "console" && method === "GET") {
+      const appVersion = extractAppVersionFromRequest(req);
+      const telemetry = appVersion
+        ? await recordClientAppVersionState({
+            role: "agent",
+            userId: activeAgentId,
+            email: activeAgentEmail,
+            appVersion,
+          })
+        : await getClientAppVersionState({
+            role: "agent",
+            userId: activeAgentId,
+            email: activeAgentEmail,
+          });
+      const release = await getLatestSoftwareRelease(false);
+      const payload = getAgentConsolePayload(activeAgentId);
+      if (!payload) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, error: "Agent console data not found." }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          ...payload,
+          agent: {
+            ...payload.agent,
+            installedAppVersion:
+              telemetry.installedAppVersion ?? payload.agent.installedAppVersion ?? null,
+            lastUpdatedAt:
+              telemetry.lastUpdatedAt ?? payload.agent.lastUpdatedAt ?? null,
+            acknowledgedVersion:
+              telemetry.acknowledgedVersion ?? payload.agent.acknowledgedVersion ?? null,
+            pendingUpdateVersion:
+              telemetry.pendingUpdateVersion ?? payload.agent.pendingUpdateVersion ?? null,
+          },
+          release,
+        })
+      );
+      return;
+    }
+
+    if (subRoute === "demo-key" && method === "POST") {
+      const result = generateAgentDemoKey(activeAgentId);
+      if (!result.ok) {
+        res.statusCode = result.status;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: result.error,
+            activeDemoKey: result.activeDemoKey,
+          })
+        );
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, demoKey: result.demoKey }));
+      return;
+    }
+
+    if (subRoute === "coupons" && method === "POST") {
+      const body = await readJsonBody<{ discountPercent?: number }>(req);
+      const result = generateAgentCoupon({
+        agentId: activeAgentId,
+        discountPercent: Number(body.discountPercent),
+      });
+      if (!result.ok) {
+        res.statusCode = result.status;
+        res.end(JSON.stringify({ ok: false, error: result.error }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, coupon: result.coupon }));
+      return;
+    }
+
+    if (subRoute === "missing-sale" && method === "POST") {
+      const body = await readJsonBody<{
+        customerEmail?: string;
+        orderAmount?: number;
+        paymentRef?: string;
+        notes?: string;
+      }>(req);
+      const result = createMissingSaleReport({
+        agentId: activeAgentId,
+        agentEmail: activeAgentEmail,
+        customerEmail: String(body.customerEmail || ""),
+        orderAmount: Number(body.orderAmount || 0),
+        paymentRef: String(body.paymentRef || ""),
+        notes: String(body.notes || ""),
+      });
+      if (!result.ok) {
+        res.statusCode = result.status;
+        res.end(JSON.stringify({ ok: false, error: result.error }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, report: result.report }));
+      return;
+    }
+
+    if (subRoute === "password" && method === "POST") {
+      const body = await readJsonBody<{
+        currentPassword?: string;
+        newPassword?: string;
+      }>(req);
+      const result = updateAgentPassword({
+        agentId: activeAgentId,
+        currentPassword: String(body.currentPassword || ""),
+        newPassword: String(body.newPassword || ""),
+      });
+      if (!result.ok) {
+        res.statusCode = result.status;
+        res.end(JSON.stringify({ ok: false, error: result.error }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (subRoute === "support" && method === "GET") {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, tickets: listSupportTicketsForUser(activeAgentEmail) }));
+      return;
+    }
+
+    if (subRoute === "support" && method === "POST") {
+      const body = await readJsonBody<{ subject?: string; message?: string }>(req);
+      const result = createSupportTicket({
+        userId: activeAgentId,
+        userEmail: activeAgentEmail,
+        userRole: "agent",
+        subject: String(body.subject || ""),
+        message: String(body.message || ""),
+      });
+      if (!result.ok) {
+        res.statusCode = result.status;
+        res.end(JSON.stringify({ ok: false, error: result.error }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, ticket: result.ticket }));
       return;
     }
   }

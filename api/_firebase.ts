@@ -2991,3 +2991,294 @@ export async function updateFirestoreAdminAgentStatus(
     return false;
   }
 }
+
+// =========================================================================
+// App Release Tracking (`config/app_release`) & Client Version Telemetry
+// =========================================================================
+const APP_RELEASE_DOC_ID = "app_release";
+
+export interface FirestoreAppReleaseDoc {
+  latestVersion: string;
+  releaseNotes: string;
+  windowsUrl: string;
+  macUrl: string;
+  updatedAt: string;
+  updatedBy?: string;
+  adminOverride?: boolean;
+}
+
+export async function getFirestoreAppRelease(): Promise<FirestoreAppReleaseDoc | null> {
+  const firestore = getDb();
+  if (!firestore) return null;
+  try {
+    const snap = await firestore
+      .collection(CONFIG_COLLECTION)
+      .doc(APP_RELEASE_DOC_ID)
+      .get();
+    if (!snap.exists) return null;
+    const data = snap.data() as Record<string, unknown>;
+    if (typeof data.latestVersion !== "string" || !data.latestVersion.trim()) {
+      return null;
+    }
+    return {
+      latestVersion: data.latestVersion.trim(),
+      releaseNotes:
+        typeof data.releaseNotes === "string" ? data.releaseNotes : "",
+      windowsUrl: typeof data.windowsUrl === "string" ? data.windowsUrl : "",
+      macUrl: typeof data.macUrl === "string" ? data.macUrl : "",
+      updatedAt:
+        typeof data.updatedAt === "string"
+          ? data.updatedAt
+          : new Date().toISOString(),
+      updatedBy:
+        typeof data.updatedBy === "string" ? data.updatedBy : undefined,
+      adminOverride: Boolean(data.adminOverride),
+    };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] getFirestoreAppRelease failed:", err);
+    return null;
+  }
+}
+
+export async function saveFirestoreAppRelease(
+  release: FirestoreAppReleaseDoc
+): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  try {
+    await firestore
+      .collection(CONFIG_COLLECTION)
+      .doc(APP_RELEASE_DOC_ID)
+      .set(release, { merge: true });
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] saveFirestoreAppRelease failed:", err);
+    return false;
+  }
+}
+
+export async function recordFirestoreUserAppVersion(params: {
+  email?: string;
+  token?: string;
+  appVersion?: string | null;
+  acknowledgedVersion?: string | null;
+  pendingUpdateVersion?: string | null;
+}): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = { updatedAt: nowIso };
+  if (params.appVersion) {
+    patch.installedAppVersion = params.appVersion;
+    patch.lastUpdatedAt = nowIso;
+  }
+  if (params.acknowledgedVersion !== undefined) {
+    patch.acknowledgedVersion = params.acknowledgedVersion;
+  }
+  if (params.pendingUpdateVersion !== undefined) {
+    patch.pendingUpdateVersion = params.pendingUpdateVersion;
+  }
+  if (Object.keys(patch).length <= 1) return false;
+
+  try {
+    const cleanEmail = (params.email || "").trim().toLowerCase();
+    const cleanToken = (params.token || "").trim().toUpperCase();
+    let updated = false;
+
+    if (cleanEmail) {
+      await firestore
+        .collection(WORKSPACE_USERS_COLLECTION)
+        .doc(cleanEmail)
+        .set({ email: cleanEmail, ...patch }, { merge: true });
+      updated = true;
+
+      // Also sync any matching token documents owned by this user email
+      const byEmailSnap = await firestore
+        .collection(USERS_COLLECTION)
+        .where("email", "==", cleanEmail)
+        .get()
+        .catch(() => null);
+      if (byEmailSnap && !byEmailSnap.empty) {
+        await Promise.all(
+          byEmailSnap.docs.map((doc) => doc.ref.set(patch, { merge: true }))
+        );
+      }
+    }
+
+    if (cleanToken) {
+      const tokenRef = firestore.collection(USERS_COLLECTION).doc(cleanToken);
+      const tokenSnap = await tokenRef.get();
+      if (tokenSnap.exists) {
+        await tokenRef.set(patch, { merge: true });
+        updated = true;
+      }
+    }
+
+    return updated;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] recordFirestoreUserAppVersion failed:", err);
+    return false;
+  }
+}
+
+export async function getFirestoreUserAppVersionInfo(params: {
+  email?: string;
+  token?: string;
+}): Promise<{
+  installedAppVersion: string | null;
+  lastUpdatedAt: string | null;
+  acknowledgedVersion: string | null;
+  pendingUpdateVersion: string | null;
+} | null> {
+  const firestore = getDb();
+  if (!firestore) return null;
+  try {
+    const cleanEmail = (params.email || "").trim().toLowerCase();
+    const cleanToken = (params.token || "").trim().toUpperCase();
+    let data: Record<string, unknown> | null = null;
+
+    if (cleanEmail) {
+      const wsSnap = await firestore
+        .collection(WORKSPACE_USERS_COLLECTION)
+        .doc(cleanEmail)
+        .get();
+      if (wsSnap.exists) {
+        data = wsSnap.data() as Record<string, unknown>;
+      }
+    }
+    if ((!data || !data.installedAppVersion) && cleanToken) {
+      const tSnap = await firestore
+        .collection(USERS_COLLECTION)
+        .doc(cleanToken)
+        .get();
+      if (tSnap.exists) {
+        data = { ...(data || {}), ...(tSnap.data() as Record<string, unknown>) };
+      }
+    }
+    if (!data) return null;
+    return {
+      installedAppVersion:
+        typeof data.installedAppVersion === "string"
+          ? data.installedAppVersion
+          : null,
+      lastUpdatedAt:
+        typeof data.lastUpdatedAt === "string" ? data.lastUpdatedAt : null,
+      acknowledgedVersion:
+        typeof data.acknowledgedVersion === "string"
+          ? data.acknowledgedVersion
+          : null,
+      pendingUpdateVersion:
+        typeof data.pendingUpdateVersion === "string"
+          ? data.pendingUpdateVersion
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function recordFirestoreAgentAppVersion(params: {
+  agentId?: string;
+  email?: string;
+  appVersion?: string | null;
+  acknowledgedVersion?: string | null;
+  pendingUpdateVersion?: string | null;
+}): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  const nowIso = new Date().toISOString();
+  const patch: Record<string, unknown> = { updatedAt: nowIso };
+  if (params.appVersion) {
+    patch.installedAppVersion = params.appVersion;
+    patch.lastUpdatedAt = nowIso;
+  }
+  if (params.acknowledgedVersion !== undefined) {
+    patch.acknowledgedVersion = params.acknowledgedVersion;
+  }
+  if (params.pendingUpdateVersion !== undefined) {
+    patch.pendingUpdateVersion = params.pendingUpdateVersion;
+  }
+  if (Object.keys(patch).length <= 1) return false;
+
+  try {
+    if (params.agentId) {
+      await firestore
+        .collection(ADMIN_AGENTS_COLLECTION)
+        .doc(params.agentId)
+        .set(
+          {
+            id: params.agentId,
+            ...(params.email ? { email: params.email.toLowerCase() } : {}),
+            ...patch,
+          },
+          { merge: true }
+        );
+      return true;
+    }
+    if (params.email) {
+      const snap = await firestore
+        .collection(ADMIN_AGENTS_COLLECTION)
+        .where("email", "==", params.email.trim().toLowerCase())
+        .limit(1)
+        .get();
+      if (!snap.empty) {
+        await snap.docs[0].ref.set(patch, { merge: true });
+        return true;
+      }
+    }
+    return false;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] recordFirestoreAgentAppVersion failed:", err);
+    return false;
+  }
+}
+
+export async function getFirestoreAgentAppVersionInfo(params: {
+  agentId?: string;
+  email?: string;
+}): Promise<{
+  installedAppVersion: string | null;
+  lastUpdatedAt: string | null;
+  acknowledgedVersion: string | null;
+  pendingUpdateVersion: string | null;
+} | null> {
+  const firestore = getDb();
+  if (!firestore) return null;
+  try {
+    let data: Record<string, unknown> | null = null;
+    if (params.agentId) {
+      const snap = await firestore
+        .collection(ADMIN_AGENTS_COLLECTION)
+        .doc(params.agentId)
+        .get();
+      if (snap.exists) data = snap.data() as Record<string, unknown>;
+    }
+    if (!data && params.email) {
+      const snap = await firestore
+        .collection(ADMIN_AGENTS_COLLECTION)
+        .where("email", "==", params.email.trim().toLowerCase())
+        .limit(1)
+        .get();
+      if (!snap.empty) data = snap.docs[0].data() as Record<string, unknown>;
+    }
+    if (!data) return null;
+    return {
+      installedAppVersion:
+        typeof data.installedAppVersion === "string"
+          ? data.installedAppVersion
+          : null,
+      lastUpdatedAt:
+        typeof data.lastUpdatedAt === "string" ? data.lastUpdatedAt : null,
+      acknowledgedVersion:
+        typeof data.acknowledgedVersion === "string"
+          ? data.acknowledgedVersion
+          : null,
+      pendingUpdateVersion:
+        typeof data.pendingUpdateVersion === "string"
+          ? data.pendingUpdateVersion
+          : null,
+    };
+  } catch {
+    return null;
+  }
+}

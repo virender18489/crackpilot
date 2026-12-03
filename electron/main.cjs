@@ -679,6 +679,17 @@ app.whenReady().then(async () => {
     }
   };
 
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ["https://crackpilot.vercel.app/*", "http://localhost:*/*", "http://127.0.0.1:*/*"] },
+    (details, callback) => {
+      const headers = {
+        ...details.requestHeaders,
+        "X-Crackpilot-Version": APP_VERSION,
+      };
+      callback({ requestHeaders: headers });
+    }
+  );
+
   session.defaultSession.setPermissionRequestHandler(
     (webContents, permission, callback) => {
       const originUrl = webContents?.getURL?.() || "";

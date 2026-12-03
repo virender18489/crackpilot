@@ -27,11 +27,13 @@ import {
 } from "lucide-react";
 import { AdminAgentsSection } from "./AdminAgentsSection";
 import { apiUrl } from "../lib/api";
+import { getBundledAppVersion } from "../lib/appRelease";
 import { probeApiAvailable, syncTokenToCloud } from "../lib/clientStore";
 import type {
   AccountStatus,
   AdminAccountRecord,
   AdminDashboardStats,
+  AppReleaseInfo,
   PaymentStatus,
   PlanType,
   UserAccount,
@@ -225,6 +227,14 @@ export function AdminPanel({
     null
   );
 
+  // Software release version tracker & 1-click admin publish override
+  const [releaseInfo, setReleaseInfo] = useState<AppReleaseInfo | null>(null);
+  const [showReleaseEditor, setShowReleaseEditor] = useState(false);
+  const [releaseVersionInput, setReleaseVersionInput] = useState("");
+  const [releaseNotesInput, setReleaseNotesInput] = useState("");
+  const [publishingRelease, setPublishingRelease] = useState(false);
+  const [releaseNotice, setReleaseNotice] = useState<string | null>(null);
+
   const adminHeaders = useMemo(
     () => ({
       "Content-Type": "application/json",
@@ -378,14 +388,83 @@ export function AdminPanel({
     };
   }, [currentUser, onRedirectDashboard]);
 
+  const fetchRelease = useCallback(async (forceRefresh = false) => {
+    if (!backendAvailable) return;
+    try {
+      const resp = await fetch(
+        apiUrl(`/api/admin/release${forceRefresh ? "?refresh=1" : ""}`),
+        {
+          credentials: "include",
+          cache: "no-store",
+        }
+      );
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        release?: AppReleaseInfo;
+      };
+      if (resp.ok && data.ok && data.release) {
+        setReleaseInfo(data.release);
+        setReleaseVersionInput(data.release.latestVersion);
+        setReleaseNotesInput(data.release.releaseNotes || "");
+      }
+    } catch {
+      // Non-blocking release lookup
+    }
+  }, [backendAvailable]);
+
+  const handlePublishRelease = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorNotice(null);
+    setReleaseNotice(null);
+    const cleanVer = releaseVersionInput.trim();
+    if (!cleanVer) {
+      setErrorNotice("Enter a valid semantic version such as 1.0.12.");
+      return;
+    }
+    setPublishingRelease(true);
+    try {
+      const resp = await fetch(apiUrl("/api/admin/release"), {
+        method: "POST",
+        credentials: "include",
+        headers: adminHeaders,
+        body: JSON.stringify({
+          latestVersion: cleanVer,
+          releaseNotes: releaseNotesInput.trim(),
+        }),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        release?: AppReleaseInfo;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok || !data.release) {
+        throw new Error(data.error || "Failed to publish software update.");
+      }
+      setReleaseInfo(data.release);
+      setReleaseVersionInput(data.release.latestVersion);
+      setReleaseNotesInput(data.release.releaseNotes || "");
+      setShowReleaseEditor(false);
+      setReleaseNotice(
+        `Published v${data.release.latestVersion} — all outdated User & Agent Overviews now show the Update Banner.`
+      );
+    } catch (err) {
+      setErrorNotice(
+        err instanceof Error ? err.message : "Could not publish release."
+      );
+    } finally {
+      setPublishingRelease(false);
+    }
+  };
+
   // Fetch accounts whenever authenticated, searchQuery, or filter changes
   useEffect(() => {
     if (!authenticated) return;
     const timer = window.setTimeout(() => {
       void fetchAccounts();
+      void fetchRelease(false);
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [authenticated, searchQuery, activeFilter, fetchAccounts]);
+  }, [authenticated, searchQuery, activeFilter, fetchAccounts, fetchRelease]);
 
   // Admin sign-in, first-run setup claim, forgot-password, or reset-password
   const handleAdminAuthSubmit = async (e: React.FormEvent) => {
@@ -1433,6 +1512,9 @@ export function AdminPanel({
                 <span className="rounded bg-[#b4f416]/15 px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[#b4f416]">
                   SUPER ADMIN
                 </span>
+                <span className="rounded-full border border-[#a3e635]/40 bg-[#09090b] px-2.5 py-0.5 font-mono text-[10px] font-bold text-[#a3e635] whitespace-nowrap">
+                  Latest Software: v{releaseInfo?.latestVersion || getBundledAppVersion()}
+                </span>
               </div>
               <p className="font-mono text-[11px] text-zinc-400">
                 Signed in as {adminSubject || OWNER_ADMIN_EMAIL}
@@ -1581,6 +1663,84 @@ export function AdminPanel({
               Total remaining balance across users
             </p>
           </div>
+        </section>
+
+        {/* Software Release Tracker & 1-Click Publish Bar */}
+        <section className="rounded-2xl border border-[#a3e635]/35 bg-[#09090b] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#a3e635]/45 bg-[#a3e635]/15 px-3 py-1 font-mono text-[11px] font-bold text-[#a3e635]">
+                <Sparkles className="h-3 w-3" />
+                <span>
+                  Latest Software Version: v
+                  {releaseInfo?.latestVersion || getBundledAppVersion()}
+                </span>
+              </span>
+              {releaseInfo?.source && (
+                <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                  Source: {releaseInfo.source}
+                </span>
+              )}
+              {releaseInfo?.releaseNotes && !showReleaseEditor && (
+                <span className="text-xs text-zinc-400">
+                  {releaseInfo.releaseNotes}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void fetchRelease(true)}
+                className="rounded-lg border border-white/10 bg-[#111111] px-3 py-1.5 text-[11px] font-medium text-zinc-300 hover:text-white cursor-pointer"
+              >
+                Sync GitHub
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowReleaseEditor((prev) => !prev)}
+                className="rounded-lg bg-[#a3e635] px-3 py-1.5 text-[11px] font-bold text-[#09090b] hover:bg-[#bef264] cursor-pointer"
+              >
+                {showReleaseEditor ? "Close" : "Publish New Version"}
+              </button>
+            </div>
+          </div>
+
+          {releaseNotice && (
+            <p className="rounded-lg border border-[#a3e635]/35 bg-[#13190c] px-3 py-2 text-xs text-[#bef264]">
+              {releaseNotice}
+            </p>
+          )}
+
+          {showReleaseEditor && (
+            <form
+              onSubmit={(e) => void handlePublishRelease(e)}
+              className="grid gap-3 pt-2 border-t border-white/[0.08] sm:grid-cols-[180px_1fr_auto]"
+            >
+              <input
+                type="text"
+                value={releaseVersionInput}
+                onChange={(e) => setReleaseVersionInput(e.target.value)}
+                placeholder="e.g. 1.0.12"
+                className="rounded-lg border border-white/15 bg-[#111111] px-3 py-2 font-mono text-xs text-white focus:border-[#a3e635] focus:outline-none"
+              />
+              <input
+                type="text"
+                value={releaseNotesInput}
+                onChange={(e) => setReleaseNotesInput(e.target.value)}
+                placeholder="Optional release note shown in User & Agent banners"
+                className="rounded-lg border border-white/15 bg-[#111111] px-3 py-2 text-xs text-white focus:border-[#a3e635] focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={publishingRelease}
+                className="rounded-lg bg-[#a3e635] px-4 py-2 text-xs font-extrabold text-[#09090b] hover:bg-[#bef264] cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {publishingRelease
+                  ? "Publishing..."
+                  : `Publish v${releaseVersionInput.trim() || "..."}`}
+              </button>
+            </form>
+          )}
         </section>
 
         {/* Generated Credentials Copy Banner (shown right after Create User / Create Demo ID) */}

@@ -1,4 +1,5 @@
 import React from "react";
+import { getBundledAppVersion } from "../lib/appRelease";
 import { clearOverlayAuthStorage } from "../lib/clientStore";
 
 interface ErrorBoundaryProps {
@@ -73,7 +74,7 @@ export class ErrorBoundary extends React.Component<
               Crackpilot
             </span>
             <span className="inline-flex items-center gap-1 rounded bg-slate-800 border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#b4f416]">
-              <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
+              <span>v{getBundledAppVersion()}</span>
               <span className="text-slate-500">•</span>
               <span className="text-emerald-300 font-normal">live</span>
             </span>

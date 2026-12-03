@@ -1,3 +1,5 @@
+import { normalizeSemver } from "./appRelease";
+
 export interface CrackpilotDesktopBridge {
   isElectron: boolean;
   version?: string;
@@ -37,7 +39,8 @@ declare global {
 }
 
 const SERVER_STORAGE_KEY = "crackpilot_api_base_url";
-export const DEFAULT_BACKEND_URL = "https://crackpilot.vercel.app";
+
+const DEFAULT_BACKEND_URL = "https://crackpilot.vercel.app";
 export const DEFAULT_PRODUCTION_API_URL = DEFAULT_BACKEND_URL;
 
 function readEnvApiBase(): string {
@@ -80,6 +83,18 @@ export function isDesktopApp(): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Returns the real installed Electron desktop version (from preload/package.json)
+ * ONLY when running inside the Electron Desktop App. Web browsers return null so
+ * they never forge desktop update telemetry for outdated installers.
+ */
+export function getInstalledDesktopAppVersion(): string | null {
+  if (typeof window === "undefined") return null;
+  if (!isDesktopApp()) return null;
+  const raw = window.crackpilotDesktop?.version;
+  return normalizeSemver(typeof raw === "string" ? raw : null);
 }
 
 export function getApiBaseUrl(): string {

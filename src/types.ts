@@ -223,12 +223,27 @@ export interface AdminDashboardStats {
   totalMinutesAllocated: number;
 }
 
+export interface AppReleaseInfo {
+  latestVersion: string;
+  releaseNotes: string;
+  windowsUrl: string;
+  macUrl: string;
+  publishedAt: string | null;
+  updatedAt: string;
+  adminOverride?: boolean;
+  source: "github" | "firestore" | "merged" | "fallback";
+}
+
 export interface UserAccount {
   id: string;
   name: string;
   email: string;
   role?: UserRole;
   phone?: string;
+  installedAppVersion?: string | null;
+  lastUpdatedAt?: string | null;
+  acknowledgedVersion?: string | null;
+  pendingUpdateVersion?: string | null;
 }
 
 export interface SessionTokenState {
@@ -391,7 +406,12 @@ export interface AgentConsolePayload {
     name: string;
     email: string;
     status: "Active" | "Suspended";
+    installedAppVersion?: string | null;
+    lastUpdatedAt?: string | null;
+    acknowledgedVersion?: string | null;
+    pendingUpdateVersion?: string | null;
   };
+  release?: AppReleaseInfo | null;
   kpis: {
     demosCreated: number;
     convertedSales: number;

@@ -15,6 +15,7 @@ import { AGENT_SIDEBAR_TABS } from "./constants/agentTiers";
 import { apiUrl, isDesktopApp } from "./lib/api";
 import {
   clearOverlayAuthStorage,
+  fetchLatestSoftwareRelease,
   fetchUserCredits,
   getPendingCheckoutPlan,
   hydrateWorkspaceState,
@@ -27,6 +28,7 @@ import {
 } from "./lib/clientStore";
 import type {
   AccountQuotaSnapshot,
+  AppReleaseInfo,
   CheckoutPlanPayload,
   DashboardTab,
   RootView,
@@ -126,6 +128,7 @@ function getViewFromLocation(): RootView {
       return "software";
     if (
       pathname === "/dashboard" ||
+      pathname === "/agent" ||
       pathname === "/dashboard/agent" ||
       pathname === "/dashboard/knowledge" ||
       pathname === "/dashboard/profile" ||
@@ -155,7 +158,7 @@ function getInitialDashboardTab(): DashboardTab {
   const pathname = (window.location?.pathname || "/")
     .replace(/\/+$/, "")
     .toLowerCase();
-  if (pathname === "/dashboard/agent") return "agent";
+  if (pathname === "/agent" || pathname === "/dashboard/agent") return "agent";
   if (pathname === "/dashboard/knowledge") return "knowledge";
   if (pathname === "/dashboard/profile") return "profile";
   if (pathname === "/dashboard/sessions" || pathname === "/dashboard/history") {
@@ -212,6 +215,7 @@ export default function App() {
     paymentStatus: string;
   } | null>(null);
   const [profile, setProfile] = useState<TargetProfile>(DEFAULT_PROFILE);
+  const [latestRelease, setLatestRelease] = useState<AppReleaseInfo | null>(null);
   const [pendingCheckoutPlan, setPendingCheckoutPlan] =
     useState<CheckoutPlanPayload | null>(() => getPendingCheckoutPlan());
 
@@ -275,6 +279,13 @@ export default function App() {
     })
       .then((state) => {
         if (!active) return;
+        if (state.release) {
+          setLatestRelease(state.release);
+        } else {
+          void fetchLatestSoftwareRelease(false).then((rel) => {
+            if (active && rel) setLatestRelease(rel);
+          });
+        }
         if (state.user) {
           setUser(state.user);
           if (state.user.role === "agent") {
@@ -488,6 +499,10 @@ export default function App() {
           profile={profile}
           onTokenChange={setTokenState}
           onProfileChange={setProfile}
+          latestRelease={latestRelease}
+          onUserVersionUpdated={(patch) =>
+            setUser((prev) => (prev ? { ...prev, ...patch } : prev))
+          }
           onOpenSoftware={() => setView("software")}
           onLogout={() => void handleLogout()}
           onGoHome={() => navigateClean("landing", "/")}
@@ -642,6 +657,10 @@ export default function App() {
         }}
         onTokenChange={setTokenState}
         onProfileChange={setProfile}
+        latestRelease={latestRelease}
+        onUserVersionUpdated={(patch) =>
+          setUser((prev) => (prev ? { ...prev, ...patch } : prev))
+        }
         onOpenSoftware={() => setView("software")}
         onLogout={() => void handleLogout()}
         onGoHome={() => navigateClean("landing", "/")}

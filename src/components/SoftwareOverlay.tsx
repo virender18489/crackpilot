@@ -50,10 +50,12 @@ import {
   DEFAULT_PRODUCTION_API_URL,
   apiUrl,
   getApiBaseUrl,
+  getInstalledDesktopAppVersion,
   hasConfiguredBackend,
   isDesktopApp,
   setApiBaseUrl,
 } from "../lib/api";
+import { getBundledAppVersion } from "../lib/appRelease";
 import { cleanHumanResponse } from "../lib/humanStyle";
 import {
   extractCleanInterviewQuestion,
@@ -62,6 +64,7 @@ import {
 import {
   clearActiveProblemContextClient,
   clearOverlayAuthStorage,
+  fetchLatestSoftwareRelease,
   fetchTokenQuota,
   getLocalKnowledgeEntries,
   loadKnowledgeEntries,
@@ -219,6 +222,21 @@ export function SoftwareOverlay({
   const [quotaBlockedReason, setQuotaBlockedReason] = useState<string | null>(
     null
   );
+  const [liveReleaseVersion, setLiveReleaseVersion] = useState<string | null>(null);
+  const overlayDisplayVersion =
+    getInstalledDesktopAppVersion() || liveReleaseVersion || getBundledAppVersion();
+
+  useEffect(() => {
+    let active = true;
+    void fetchLatestSoftwareRelease(false).then((rel) => {
+      if (active && rel?.latestVersion) {
+        setLiveReleaseVersion(rel.latestVersion);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
   const [demoRefillCountdownSec, setDemoRefillCountdownSec] = useState<number>(0);
   const [freeTrialRefillCountdownSec, setFreeTrialRefillCountdownSec] =
     useState<number>(0);
@@ -4524,7 +4542,7 @@ export function SoftwareOverlay({
               Crackpilot
             </span>
             <span className="inline-flex items-center gap-1 rounded bg-slate-800/90 border border-slate-700/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#b4f416] whitespace-nowrap shrink-0">
-              <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
+              <span>v{overlayDisplayVersion}</span>
               <span className="hidden min-[560px]:inline text-slate-500">•</span>
               <span className="hidden min-[560px]:inline text-emerald-300 font-normal">live</span>
             </span>
@@ -4847,7 +4865,7 @@ export function SoftwareOverlay({
                       Authenticate Crackpilot
                     </h2>
                     <span className="inline-flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-[#b4f416] whitespace-nowrap shrink-0">
-                      <span>v{typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "1.0.11"}</span>
+                      <span>v{overlayDisplayVersion}</span>
                       <span className="text-slate-500">•</span>
                       <span className="text-emerald-300">live</span>
                     </span>
