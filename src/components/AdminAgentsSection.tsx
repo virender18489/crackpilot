@@ -5,11 +5,13 @@ import {
   CheckCircle2,
   Loader2,
   RefreshCw,
+  Shield,
   Tag,
   UserPlus,
   Users,
 } from "lucide-react";
 import { apiUrl } from "../lib/api";
+import { SuperAdminCommissionConsole } from "./SuperAdminCommissionConsole";
 import type {
   AgentAccountSummary,
   AgentCouponRecord,
@@ -17,6 +19,9 @@ import type {
 } from "../types";
 
 export function AdminAgentsSection() {
+  const [subTab, setSubTab] = useState<"commission_portal" | "partner_coupons">(
+    "commission_portal"
+  );
   const [agents, setAgents] = useState<AgentAccountSummary[]>([]);
   const [coupons, setCoupons] = useState<AgentCouponRecord[]>([]);
   const [missingReports, setMissingReports] = useState<MissingSaleReportRecord[]>([]);
@@ -172,6 +177,38 @@ export function AdminAgentsSection() {
 
   return (
     <div className="space-y-6">
+      {/* Sub-navigation: Referral Agents & Payouts (Primary) vs Partner Coupons & Demos */}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setSubTab("commission_portal")}
+          className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer ${
+            subTab === "commission_portal"
+              ? "border-[#a3e635]/45 bg-[#a3e635]/15 text-[#a3e635]"
+              : "border-white/10 bg-[#0f1318] text-zinc-400 hover:text-white"
+          }`}
+        >
+          <Shield className="h-3.5 w-3.5" />
+          <span>Referral Agents &amp; Payouts</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab("partner_coupons")}
+          className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-bold transition-colors cursor-pointer ${
+            subTab === "partner_coupons"
+              ? "border-[#a3e635]/45 bg-[#a3e635]/15 text-[#a3e635]"
+              : "border-white/10 bg-[#0f1318] text-zinc-400 hover:text-white"
+          }`}
+        >
+          <Tag className="h-3.5 w-3.5" />
+          <span>Partner Coupons &amp; Demos</span>
+        </button>
+      </div>
+
+      {subTab === "commission_portal" ? (
+        <SuperAdminCommissionConsole embedded />
+      ) : (
+        <div className="space-y-6">
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
           {error}
@@ -493,6 +530,8 @@ export function AdminAgentsSection() {
           )}
         </div>
       </section>
+        </div>
+      )}
     </div>
   );
 }

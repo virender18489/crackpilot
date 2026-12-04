@@ -19,22 +19,22 @@ import {
   isBackgroundNoiseFiller,
 } from "./questionFilter.ts";
 
-export const DEEPGRAM_ENDPOINTING_MS = 350;
-export const DEEPGRAM_UTTERANCE_END_MS = 900;
+export const DEEPGRAM_ENDPOINTING_MS = 250;
+export const DEEPGRAM_UTTERANCE_END_MS = 700;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
-export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1400;
-export const QUESTION_MARK_DISPATCH_MS = 250; // 250ms instant dispatch if finalized chunk ends with '?'
-export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 350; // 350ms instant dispatch after any >=2-word is_final chunk
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 700;
+export const QUESTION_MARK_DISPATCH_MS = 160; // Instant dispatch if finalized chunk ends with '?'
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 220; // Fast dispatch after any >=2-word is_final chunk
 export const INSTANT_FINAL_DISPATCH_MS = FAST_COMPLETE_QUESTION_TRIGGER_MS;
-export const MAX_UTTERANCE_DISPATCH_MS = 1800; // Hard 1.8s max-buffer cap from first spoken word
-export const MIN_DEEPGRAM_CONFIDENCE = 0.45;
+export const MAX_UTTERANCE_DISPATCH_MS = 1500; // Hard 1.5s max-buffer cap from first spoken word
+export const MIN_DEEPGRAM_CONFIDENCE = 0.22;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
-/** Default microphone noise-gate thresholds (permissive so initial syllables like "Py-" / "No-" are never chopped). */
-export const DEFAULT_MIC_GATE_OPEN_DB = -62;
-export const DEFAULT_MIC_GATE_CLOSE_DB = -67;
-export const DEFAULT_MIC_GATE_HOLD_MS = 500;
-export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 1200;
+/** Permissive microphone gate thresholds so normal conversational voice is captured on the very first attempt without clipping. */
+export const DEFAULT_MIC_GATE_OPEN_DB = -72;
+export const DEFAULT_MIC_GATE_CLOSE_DB = -76;
+export const DEFAULT_MIC_GATE_HOLD_MS = 400;
+export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 700;
 
 export interface NoiseGateDecision {
   /** Whether the gate is currently open for active close speech. */

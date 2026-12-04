@@ -1087,12 +1087,17 @@ export function SoftwareOverlay({
     void checkServerDiagnostics();
     if (!hasConfiguredBackend()) return;
 
-    // Non-blocking warmup for /api/incoming-question (Groq model cache + serverless cold start)
-    // and pre-fetch Deepgram short-lived live token so clicking Start connects in 0ms.
-    void fetch(apiUrl("/api/incoming-question"), {
-      method: "GET",
-      cache: "no-store",
-    }).catch(() => {});
+    // Non-blocking warmup + 25s keep-alive heartbeat for /api/incoming-question
+    // (keeps HTTP keep-alive, Groq TLS & model cache hot for consistent 200ms-230ms TTFT)
+    const warmAnswerEndpoint = () => {
+      void fetch(apiUrl("/api/incoming-question"), {
+        method: "GET",
+        cache: "no-store",
+        keepalive: true,
+      }).catch(() => {});
+    };
+    warmAnswerEndpoint();
+    const keepAliveTimer = window.setInterval(warmAnswerEndpoint, 25_000);
 
     const cur = profileRef.current;
     void fetch(apiUrl("/api/deepgram-token"), {
@@ -1121,6 +1126,10 @@ export function SoftwareOverlay({
         }
       })
       .catch(() => {});
+
+    return () => {
+      window.clearInterval(keepAliveTimer);
+    };
   }, [isSessionLive, checkServerDiagnostics]);
 
   // Called only when isolated SessionTimerDisplay hits 00:00
@@ -1273,9 +1282,7 @@ export function SoftwareOverlay({
         return;
       }
 
-      if (abortRef.current) {
-        abortRef.current.abort();
-      }
+      // Pipeline incoming questions smoothly without aborting a previous response that is still finishing
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -3131,20 +3138,20 @@ export function SoftwareOverlay({
         void openDeepgramLiveSocket(0);
 
         // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
-        // Dispatch after 350ms silence or 1.8s hard utterance cap so questions never merge.
-        const FALLBACK_PAUSE_MS = 350;
+        // Dispatch after 250ms silence or 1.5s hard utterance cap so questions finalize immediately.
+        const FALLBACK_PAUSE_MS = 250;
         const FALLBACK_MAX_UTTERANCE_MS = MAX_UTTERANCE_DISPATCH_MS;
 
         const maxPreRollFrames = Math.max(
           1,
-          Math.ceil((ctx.sampleRate * 0.2) / bufferSize)
+          Math.ceil((ctx.sampleRate * 0.25) / bufferSize)
         );
 
-        const calibrationEndsAt = Date.now() + 250;
+        const calibrationEndsAt = Date.now() + 200;
         let isCalibratingNoise = true;
         let noiseSampleSum = 0;
         let noiseSampleCount = 0;
-        let noiseFloorRms = 0.006;
+        let noiseFloorRms = 0.0025;
 
         const flushSpeechToWav = (opts?: {
           isFinalFlush?: boolean;
@@ -3239,7 +3246,7 @@ export function SoftwareOverlay({
           const nextSignalState: AudioInputDiagnostics["signalState"] =
             liveLevel.db > -2
               ? "Clipping"
-              : liveLevel.rms > 0.008
+              : liveLevel.rms > 0.0035
                 ? "Speech"
                 : "Silence";
           audioDiagRef.current = {
@@ -3323,21 +3330,21 @@ export function SoftwareOverlay({
             }
             if (now >= calibrationEndsAt) {
               const avgAmbient =
-                noiseSampleCount > 0 ? noiseSampleSum / noiseSampleCount : 0.003;
-              noiseFloorRms = Math.min(0.018, Math.max(0.0015, avgAmbient));
+                noiseSampleCount > 0 ? noiseSampleSum / noiseSampleCount : 0.002;
+              noiseFloorRms = Math.min(0.012, Math.max(0.001, avgAmbient));
               isCalibratingNoise = false;
             }
             return;
           }
 
-          // Sensitive thresholds tuned for Windows laptop mics & Call+Mic mixer so normal speech always captures
+          // Permissive VAD thresholds so normal conversational speech is picked up on the very first attempt
           const speechStartThreshold = Math.min(
-            0.05,
-            Math.max(0.0055, noiseFloorRms * 1.8 + 0.003)
+            0.025,
+            Math.max(0.0028, noiseFloorRms * 1.35 + 0.0012)
           );
           const speechSustainThreshold = Math.min(
-            0.038,
-            Math.max(0.0042, noiseFloorRms * 1.4 + 0.0022)
+            0.018,
+            Math.max(0.002, noiseFloorRms * 1.15 + 0.0008)
           );
           const activeThreshold = speechActiveRef.current
             ? speechSustainThreshold
@@ -3376,8 +3383,8 @@ export function SoftwareOverlay({
             }
           } else {
             noiseFloorRms = Math.min(
-              0.018,
-              Math.max(0.0015, noiseFloorRms * 0.96 + rms * 0.04)
+              0.012,
+              Math.max(0.001, noiseFloorRms * 0.96 + rms * 0.04)
             );
             preRollPcmRef.current.push(frameCopy);
             if (preRollPcmRef.current.length > maxPreRollFrames) {

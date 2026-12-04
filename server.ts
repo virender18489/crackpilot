@@ -166,9 +166,13 @@ import {
   adminUpdateEmployeeStatus,
   assignReferralToEmployee,
   changeEmployeePassword,
+  checkReferralEmailEligibility,
   createPortalEmployee,
+  flushReferralPortalStore,
+  getAdminAgentInspection,
   getAdminPortalDashboard,
   getEmployeePortalDashboard,
+  hydrateReferralPortalStore,
   issuePortalAdminSession,
   loginPortalEmployee,
   processRepeatRechargeRenewal,
@@ -178,6 +182,7 @@ import {
   revokePortalSession,
   updateEmployeeBankDetails,
   verifyPortalSession,
+  type ExternalCustomerLookupResult,
 } from "./server/referralPortalStore.ts";
 import { getPlanPricing } from "./src/utils/pricing.ts";
 import {
@@ -201,6 +206,7 @@ import {
   listFirestoreAdminUsers,
   listFirestoreInterviewSessions,
   logFirestoreQa,
+  lookupFirestoreCustomerByEmail,
   pingFirestore,
   prepareFirestoreUsageGate,
   saveFirestoreInterviewSession,
@@ -2074,6 +2080,24 @@ async function startServer() {
         res.status(404).json({ error: "Account token not found." });
         return;
       }
+      if (paymentStatus === "Paid" && updated.email) {
+        await hydrateReferralPortalStore();
+        registerEligibleCrackpilotCustomer({
+          email: updated.email,
+          name: updated.label,
+          planLabel: updated.planType,
+          durationMinutes: updated.totalMinutesGranted,
+          hasApprovedPurchase: true,
+        });
+        processRepeatRechargeRenewal({
+          customerEmail: updated.email,
+          planLabel: updated.planType,
+          durationMinutes: updated.totalMinutesGranted,
+          userName: updated.label,
+          ipAddress: getClientIp(req),
+        });
+        await flushReferralPortalStore();
+      }
       const quota = buildFirestoreQuotaSnapshot(updated, updated.status === "Active");
       broadcastEvent({ type: "quota_updated", tokenValue: updated.token, quota });
       res.json({ ok: true, account: updated, quota, source: "firebase" });
@@ -2083,6 +2107,24 @@ async function startServer() {
     if (!updated) {
       res.status(404).json({ error: "Account token not found." });
       return;
+    }
+    if (paymentStatus === "Paid" && updated.email) {
+      await hydrateReferralPortalStore();
+      registerEligibleCrackpilotCustomer({
+        email: updated.email,
+        name: updated.label,
+        planLabel: updated.planType,
+        durationMinutes: updated.totalMinutesGranted,
+        hasApprovedPurchase: true,
+      });
+      processRepeatRechargeRenewal({
+        customerEmail: updated.email,
+        planLabel: updated.planType,
+        durationMinutes: updated.totalMinutesGranted,
+        userName: updated.label,
+        ipAddress: getClientIp(req),
+      });
+      await flushReferralPortalStore();
     }
     const quota = buildQuotaSnapshot(updated);
     broadcastEvent({ type: "quota_updated", tokenValue: updated.token, quota });
@@ -2670,25 +2712,59 @@ async function startServer() {
   // =========================================================================
   // Referral & Commission Management Portal API (/api/portal/*)
   // =========================================================================
-  const requirePortalEmployee = (
+  const resolvePortalExternalCustomer = async (
+    cleanEmail: string
+  ): Promise<ExternalCustomerLookupResult> => {
+    const invoices = listBillingInvoices().filter(
+      (inv) => (inv.email || "").trim().toLowerCase() === cleanEmail
+    );
+    const managedAcc = findAccountByEmail(cleanEmail);
+    if (invoices.length > 0) {
+      const latest = invoices[0];
+      return {
+        exists: true,
+        hasApprovedPurchase: true,
+        userName: managedAcc?.label,
+        planLabel: latest.planLabel,
+        durationMinutes: latest.durationMinutes,
+      };
+    }
+    if (managedAcc) {
+      return {
+        exists: true,
+        hasApprovedPurchase: managedAcc.paymentStatus === "Paid",
+        userName: managedAcc.label,
+        planLabel: managedAcc.planType,
+        durationMinutes: managedAcc.totalMinutesGranted,
+      };
+    }
+    if (isFirebaseConfigured()) {
+      return lookupFirestoreCustomerByEmail(cleanEmail);
+    }
+    return { exists: false, hasApprovedPurchase: false };
+  };
+
+  const requirePortalEmployee = async (
     req: express.Request,
     res: express.Response,
     next: express.NextFunction
   ) => {
+    await hydrateReferralPortalStore();
     const session = verifyPortalSession(extractBearerToken(req));
     if (!session || session.role !== "employee") {
-      res.status(401).json({ ok: false, error: "Employee portal authentication required." });
+      res.status(401).json({ ok: false, error: "Agent portal authentication required." });
       return;
     }
     (req as express.Request & { portalSession?: typeof session }).portalSession = session;
     next();
   };
 
-  const requirePortalAdmin = (
+  const requirePortalAdmin = async (
     req: express.Request,
     res: express.Response,
     next: express.NextFunction
   ) => {
+    await hydrateReferralPortalStore();
     const session = verifyPortalSession(extractBearerToken(req));
     if (session && session.role === "admin") {
       (req as express.Request & { portalSession?: typeof session }).portalSession = session;
@@ -2705,10 +2781,11 @@ async function startServer() {
       next();
       return;
     }
-    res.status(401).json({ ok: false, error: "Administrator portal authentication required." });
+    res.status(401).json({ ok: false, error: "Super Admin authentication required." });
   };
 
   app.post("/api/portal/login", async (req, res) => {
+    await hydrateReferralPortalStore();
     const ipAddress = getClientIp(req);
     const rl = checkRateLimit({ key: `portal-login:${ipAddress}`, limit: 20, windowMs: 5 * 60_000 });
     if (!rl.allowed) {
@@ -2717,28 +2794,30 @@ async function startServer() {
       return;
     }
     const { role, email, password } = (req.body || {}) as {
-      role?: "employee" | "admin";
+      role?: "employee" | "agent" | "admin" | "super_admin";
       email?: string;
       password?: string;
     };
-    if (role === "admin") {
+    const isAdminLogin = role === "admin" || role === "super_admin";
+    if (isAdminLogin) {
       const check = await verifyAdminCredentialsWithFirestore(
         String(email || ""),
         String(password || "")
       );
       if (!check.valid) {
-        res.status(401).json({ ok: false, error: "Invalid Administrator Gmail or password." });
+        res.status(401).json({ ok: false, error: "Invalid Super Admin email or password." });
         return;
       }
       const portalToken = issuePortalAdminSession({
         email: check.subject,
         ipAddress,
       });
+      await flushReferralPortalStore();
       res.json({
         ok: true,
         role: "admin",
         portalToken,
-        user: { id: "admin", name: "Administrator", email: check.subject, role: "admin" },
+        user: { id: "admin", name: "Super Admin", email: check.subject, role: "admin" },
       });
       return;
     }
@@ -2752,6 +2831,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({
       ok: true,
       role: "employee",
@@ -2761,7 +2841,7 @@ async function startServer() {
         id: result.employee.id,
         name: result.employee.name,
         email: result.employee.email,
-        role: "employee",
+        role: "agent",
       },
     });
   });
@@ -2772,52 +2852,62 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get("/api/portal/employee/dashboard", requirePortalEmployee, (req, res) => {
+  const handlePortalAgentDashboard = (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
     const data = getEmployeePortalDashboard(sess.actorId);
     if (!data) {
-      res.status(404).json({ ok: false, error: "Employee account not found." });
+      res.status(404).json({ ok: false, error: "Agent account not found." });
       return;
     }
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, ...data });
-  });
+  };
+  app.get("/api/portal/employee/dashboard", requirePortalEmployee, handlePortalAgentDashboard);
+  app.get("/api/portal/agent/dashboard", requirePortalEmployee, handlePortalAgentDashboard);
 
-  app.post("/api/portal/employee/referrals", requirePortalEmployee, (req, res) => {
+  const handlePortalCheckEmail = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
     const { email } = (req.body || {}) as { email?: string };
-    const result = assignReferralToEmployee({
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const externalResult = cleanEmail
+      ? await resolvePortalExternalCustomer(cleanEmail)
+      : null;
+    const result = checkReferralEmailEligibility({
       employeeId: sess.actorId,
-      customerEmail: String(email || ""),
+      customerEmail: cleanEmail,
+      externalResult,
       ipAddress: getClientIp(req),
-      externalCustomerLookup: (cleanEmail) => {
-        const invoices = listBillingInvoices().filter(
-          (inv) => (inv.email || "").trim().toLowerCase() === cleanEmail
-        );
-        const managedAcc = findAccountByEmail(cleanEmail);
-        if (invoices.length > 0) {
-          const latest = invoices[0];
-          return {
-            exists: true,
-            hasApprovedPurchase: true,
-            userName: managedAcc?.label,
-            planLabel: latest.planLabel,
-            durationMinutes: latest.durationMinutes,
-          };
-        }
-        if (managedAcc) {
-          return {
-            exists: true,
-            hasApprovedPurchase: managedAcc.paymentStatus === "Paid",
-            userName: managedAcc.label,
-            durationMinutes: managedAcc.totalMinutesGranted,
-          };
-        }
-        return { exists: false, hasApprovedPurchase: false };
-      },
     });
     if (!result.ok) {
       res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    await flushReferralPortalStore();
+    res.json({ ok: true, check: result.check, log: result.log });
+  };
+  app.post("/api/portal/employee/check-email", requirePortalEmployee, handlePortalCheckEmail);
+  app.post("/api/portal/agent/check-email", requirePortalEmployee, handlePortalCheckEmail);
+
+  const handlePortalAssignReferral = async (req: express.Request, res: express.Response) => {
+    const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
+    const { email } = (req.body || {}) as { email?: string };
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const externalResult = cleanEmail
+      ? await resolvePortalExternalCustomer(cleanEmail)
+      : null;
+    const result = assignReferralToEmployee({
+      employeeId: sess.actorId,
+      customerEmail: cleanEmail,
+      externalResult,
+      ipAddress: getClientIp(req),
+    });
+    await flushReferralPortalStore();
+    if (!result.ok) {
+      res.status(result.status).json({
+        ok: false,
+        error: result.error,
+        check: result.check,
+      });
       return;
     }
     res.json({
@@ -2826,10 +2916,13 @@ async function startServer() {
       commissionInr: result.commissionInr,
       ledgerEntry: result.ledgerEntry,
       employee: result.employee,
+      check: result.check,
     });
-  });
+  };
+  app.post("/api/portal/employee/referrals", requirePortalEmployee, handlePortalAssignReferral);
+  app.post("/api/portal/agent/referrals", requirePortalEmployee, handlePortalAssignReferral);
 
-  app.post("/api/portal/employee/bank-details", requirePortalEmployee, (req, res) => {
+  const handlePortalBankDetails = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
     const body = (req.body || {}) as {
       accountHolderName?: string;
@@ -2853,10 +2946,13 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({ ok: true, employee: result.employee });
-  });
+  };
+  app.post("/api/portal/employee/bank-details", requirePortalEmployee, handlePortalBankDetails);
+  app.post("/api/portal/agent/bank-details", requirePortalEmployee, handlePortalBankDetails);
 
-  app.post("/api/portal/employee/withdrawals", requirePortalEmployee, (req, res) => {
+  const handlePortalWithdrawals = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
     const { upiId, amount } = (req.body || {}) as { upiId?: string; amount?: number };
     const result = requestEmployeeWithdrawal({
@@ -2869,15 +2965,18 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({
       ok: true,
       withdrawal: result.withdrawal,
       ledgerEntry: result.ledgerEntry,
       employee: result.employee,
     });
-  });
+  };
+  app.post("/api/portal/employee/withdrawals", requirePortalEmployee, handlePortalWithdrawals);
+  app.post("/api/portal/agent/withdrawals", requirePortalEmployee, handlePortalWithdrawals);
 
-  app.post("/api/portal/employee/password", requirePortalEmployee, (req, res) => {
+  const handlePortalChangePassword = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: NonNullable<ReturnType<typeof verifyPortalSession>> }).portalSession;
     const { currentPassword, newPassword } = (req.body || {}) as {
       currentPassword?: string;
@@ -2893,15 +2992,18 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({ ok: true });
-  });
+  };
+  app.post("/api/portal/employee/password", requirePortalEmployee, handlePortalChangePassword);
+  app.post("/api/portal/agent/password", requirePortalEmployee, handlePortalChangePassword);
 
   app.get("/api/portal/admin/dashboard", requirePortalAdmin, (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, ...getAdminPortalDashboard() });
   });
 
-  app.post("/api/portal/admin/employees", requirePortalAdmin, (req, res) => {
+  const handlePortalAdminCreateAgent = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
     const { name, email, password, status } = (req.body || {}) as {
       name?: string;
@@ -2921,14 +3023,29 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({ ok: true, employee: result.employee });
-  });
+  };
+  app.post("/api/portal/admin/employees", requirePortalAdmin, handlePortalAdminCreateAgent);
+  app.post("/api/portal/admin/agents", requirePortalAdmin, handlePortalAdminCreateAgent);
 
-  app.patch("/api/portal/admin/employees/:id/status", requirePortalAdmin, (req, res) => {
+  const handlePortalAdminInspectAgent = (req: express.Request, res: express.Response) => {
+    const detail = getAdminAgentInspection(req.params.id);
+    if (!detail) {
+      res.status(404).json({ ok: false, error: "Agent not found." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ ok: true, ...detail });
+  };
+  app.get("/api/portal/admin/employees/:id/inspect", requirePortalAdmin, handlePortalAdminInspectAgent);
+  app.get("/api/portal/admin/agents/:id/inspect", requirePortalAdmin, handlePortalAdminInspectAgent);
+
+  const handlePortalAdminAgentStatus = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
     const { status } = (req.body || {}) as { status?: "Active" | "Suspended" };
     if (status !== "Active" && status !== "Suspended") {
-      res.status(400).json({ ok: false, error: "Invalid employee status." });
+      res.status(400).json({ ok: false, error: "Invalid agent status." });
       return;
     }
     const updated = adminUpdateEmployeeStatus({
@@ -2938,13 +3055,16 @@ async function startServer() {
       ipAddress: getClientIp(req),
     });
     if (!updated) {
-      res.status(404).json({ ok: false, error: "Employee not found." });
+      res.status(404).json({ ok: false, error: "Agent not found." });
       return;
     }
+    await flushReferralPortalStore();
     res.json({ ok: true, employee: updated });
-  });
+  };
+  app.patch("/api/portal/admin/employees/:id/status", requirePortalAdmin, handlePortalAdminAgentStatus);
+  app.patch("/api/portal/admin/agents/:id/status", requirePortalAdmin, handlePortalAdminAgentStatus);
 
-  app.post("/api/portal/admin/employees/:id/reset-password", requirePortalAdmin, (req, res) => {
+  const handlePortalAdminResetPassword = async (req: express.Request, res: express.Response) => {
     const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
     const { newPassword } = (req.body || {}) as { newPassword?: string };
     const result = adminResetEmployeePassword({
@@ -2957,23 +3077,43 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({ ok: true, employee: result.employee });
-  });
+  };
+  app.post("/api/portal/admin/employees/:id/reset-password", requirePortalAdmin, handlePortalAdminResetPassword);
+  app.post("/api/portal/admin/agents/:id/reset-password", requirePortalAdmin, handlePortalAdminResetPassword);
 
-  app.post("/api/portal/admin/withdrawals/:id/decision", requirePortalAdmin, (req, res) => {
+  const handlePortalAdminWithdrawalDecision = async (
+    req: express.Request,
+    res: express.Response
+  ) => {
     const sess = (req as express.Request & { portalSession: { email: string } }).portalSession;
-    const { decision, remarks } = (req.body || {}) as {
-      decision?: "APPROVED" | "REJECTED";
+    const body = (req.body || {}) as {
+      decision?: "PENDING" | "APPROVED" | "DECLINED" | "CANCELLED" | "REJECTED";
+      status?: "PENDING" | "APPROVED" | "DECLINED" | "CANCELLED" | "REJECTED";
       remarks?: string;
     };
-    if (decision !== "APPROVED" && decision !== "REJECTED") {
-      res.status(400).json({ ok: false, error: "Decision must be APPROVED or REJECTED." });
+    const rawDecision = String(body.decision || body.status || "")
+      .trim()
+      .toUpperCase();
+    const allowed = new Set([
+      "PENDING",
+      "APPROVED",
+      "DECLINED",
+      "CANCELLED",
+      "REJECTED",
+    ]);
+    if (!allowed.has(rawDecision)) {
+      res.status(400).json({
+        ok: false,
+        error: "Status must be PENDING, APPROVED, DECLINED, or CANCELLED.",
+      });
       return;
     }
     const result = processWithdrawalDecision({
       withdrawalId: Number(req.params.id),
-      decision,
-      remarks: String(remarks || ""),
+      decision: rawDecision as "PENDING" | "APPROVED" | "DECLINED" | "CANCELLED" | "REJECTED",
+      remarks: typeof body.remarks === "string" ? body.remarks : undefined,
       adminEmail: sess.email,
       ipAddress: getClientIp(req),
     });
@@ -2981,8 +3121,11 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    await flushReferralPortalStore();
     res.json({ ok: true, withdrawal: result.withdrawal, employee: result.employee });
-  });
+  };
+  app.post("/api/portal/admin/withdrawals/:id/decision", requirePortalAdmin, handlePortalAdminWithdrawalDecision);
+  app.patch("/api/portal/admin/withdrawals/:id/decision", requirePortalAdmin, handlePortalAdminWithdrawalDecision);
 
   // Target Profile, Resume & JD Routes
   app.get("/api/profile", (_req, res) => {
@@ -3311,6 +3454,23 @@ async function startServer() {
 
     if (isFirebaseConfigured()) {
       await upsertFirestoreUser(acc);
+    }
+
+    if (acc.email) {
+      await hydrateReferralPortalStore();
+      registerEligibleCrackpilotCustomer({
+        email: acc.email,
+        name: acc.label,
+        durationMinutes: mins,
+        hasApprovedPurchase: true,
+      });
+      processRepeatRechargeRenewal({
+        customerEmail: acc.email,
+        durationMinutes: mins,
+        userName: acc.label,
+        ipAddress: getClientIp(req),
+      });
+      await flushReferralPortalStore();
     }
 
     const quota = buildQuotaSnapshot(acc);
@@ -4260,6 +4420,7 @@ async function startServer() {
       if (gateMs !== null) {
         serverTimingParts.push(`gate;dur=${gateMs}`);
       }
+      req.socket?.setNoDelay?.(true);
       res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-transform");
       res.setHeader("Connection", "keep-alive");
@@ -4494,10 +4655,10 @@ async function startServer() {
     const recentContext =
       Array.isArray(history) && history.length > 0
         ? history
-            .slice(-3)
+            .slice(-2)
             .map(
               (item, idx) =>
-                `Previous Q${idx + 1}: ${item.question}\nPrevious A${idx + 1}: ${item.answer.slice(0, 350)}`
+                `Previous Q${idx + 1}: ${item.question}\nPrevious A${idx + 1}: ${item.answer.slice(0, 220)}`
             )
             .join("\n\n")
         : "";
@@ -4515,12 +4676,12 @@ async function startServer() {
       normalizeAnswerStyle(answerStyle || activeProfile.answerStyle) ===
         "Detailed Explanation (In-Depth Human Answer)";
     const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Compare all three cleanly in 2 to 3 short plain-English sentences (25 to 45 words total). Give one direct contrast sentence and one short "I" sentence on practical use. Never start with "I think", "In my opinion", "Honestly", or "Basically", and avoid metaphors or banned AI buzzwords.`
-      : `Compare them cleanly in 2 to 3 short plain-English sentences (25 to 45 words total). Sentence 1 gives the direct plain difference; Sentence 2 gives one short "I" sentence on when you choose either. Never start with "I think", "In my opinion", "Honestly", or "Basically", and avoid metaphors or banned AI buzzwords.`;
+      ? `Contrast all three directly in 2 to 3 natural spoken sentences. Vary your opening—skip textbook templates, AI filler, or robotic phrasing.`
+      : `Explain the practical difference in 2 to 3 natural spoken sentences. Vary your opening naturally—no textbook formulas, robotic filler, or AI buzzwords.`;
 
     const standardFormatInstruction = isDetailedStyle
-      ? `Answer in 3 to 4 crisp plain-English sentences (40 to 65 words total). Sentence 1 defines the concept directly and simply (never start with "I think", "Honestly", "So basically", or "Basically"); the next sentences give a clear real-world "I" example using everyday developer words and zero banned AI buzzwords.${langConstraintHint}`
-      : `Reply strictly in 2 to 3 short sentences (25 to 45 words total). Sentence 1: give a direct plain-English definition (NEVER start with "I think", "I think of X as", "In my opinion", "Honestly", "So basically", or "Basically"). Sentence 2: give one short practical "I" sentence showing real-world use. Use plain everyday developer words and strictly zero metaphors or banned AI buzzwords (no natural flow, ancestors, wiring up, hammering the server, expensive function, set duration, leveraged, utilize, versatile, robust, seamless, comprehensive, delve, crucial, best practices).${langConstraintHint}`;
+      ? `Answer the exact question asked in 3 crisp, natural spoken sentences. Vary your sentence opening naturally, ground any personal details strictly in the saved profile/resume, and use zero AI filler or robotic phrasing.${langConstraintHint}`
+      : `Answer the exact question asked in 2 to 3 crisp, natural spoken sentences. Vary how you start—never use a rigid "X is a... I use it to..." template, never say "I am here and listening clearly", "As an AI", or "Great question", and ground personal answers strictly in the saved profile/resume.${langConstraintHint}`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -4528,15 +4689,22 @@ async function startServer() {
         : `Interviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
       : isCodeReq
         ? recentContext
-          ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
-          : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+          ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
+          : `Question:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
         : isComparisonReq
           ? recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
+            ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
+            : `Question:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
           : recentContext
-            ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`
-            : `Interviewer just asked:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
+            ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`
+            : `Question:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
+
+    const targetMaxTokens =
+      isCodeReq || isDsaFollowUp
+        ? 900
+        : isDetailedStyle
+          ? 140
+          : HUMAN_STYLE_MAX_TOKENS;
 
     let streamedAnyChunk = false;
     const groqKey = (process.env.GROQ_API_KEY || "")
@@ -4545,7 +4713,7 @@ async function startServer() {
     const validGroqKey =
       groqKey && !/your_|placeholder/i.test(groqKey) ? groqKey : "";
 
-    // Pipeline A: Groq with dynamic active chat model lookup
+    // Pipeline A: Groq with lowest-latency instant model & streaming
     if (validGroqKey && !quotaDenied) {
       try {
         const { emittedChars } = await streamGroqChatCompletion({
@@ -4556,15 +4724,10 @@ async function startServer() {
           ],
           temperature: HUMAN_STYLE_TEMPERATURE,
           topP: 0.9,
-          frequencyPenalty: 0.2,
-          presencePenalty: 0.1,
-          maxTokens:
-            isCodeReq || isDsaFollowUp
-              ? 1400
-              : isDetailedStyle
-                ? 130
-                : HUMAN_STYLE_MAX_TOKENS,
-          preferFastModel: Boolean(fastMode) || (!isCodeReq && !isDsaFollowUp),
+          frequencyPenalty: 0.25,
+          presencePenalty: 0.15,
+          maxTokens: targetMaxTokens,
+          preferFastModel: !isCodeReq && !isDsaFollowUp,
           signal: llmAbortController.signal,
           onMeta: (model) => {
             sendEvent({ meta: { engine: "groq", model } });
@@ -4617,8 +4780,9 @@ async function startServer() {
               stream: true,
               temperature: HUMAN_STYLE_TEMPERATURE,
               top_p: 0.9,
-              frequency_penalty: 0.45,
-              presence_penalty: 0.3,
+              frequency_penalty: 0.35,
+              presence_penalty: 0.2,
+              max_tokens: targetMaxTokens,
               messages: [
                 { role: "system", content: systemPrompt },
                 { role: "user", content: userPrompt },
@@ -4703,8 +4867,7 @@ async function startServer() {
             systemInstruction: systemPrompt,
             temperature: HUMAN_STYLE_TEMPERATURE,
             topP: 0.9,
-            maxOutputTokens:
-              isCodeReq || isDsaFollowUp ? 1400 : isDetailedStyle ? 180 : 120,
+            maxOutputTokens: targetMaxTokens,
             thinkingConfig: { thinkingBudget: 0 },
           },
         });

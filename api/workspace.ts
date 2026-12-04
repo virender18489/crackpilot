@@ -86,6 +86,12 @@ import {
   upsertFirestoreUser,
   verifyFirestoreToken,
 } from "./_firebase.ts";
+import {
+  flushReferralPortalStore,
+  hydrateReferralPortalStore,
+  processRepeatRechargeRenewal,
+  registerEligibleCrackpilotCustomer,
+} from "../server/referralPortalStore.ts";
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   const existing = (req as IncomingMessage & { body?: unknown }).body;
@@ -1163,6 +1169,24 @@ export default async function handler(
       });
       if (isFirebaseConfigured()) {
         await upsertFirestoreUser(credited);
+      }
+      if (buyerEmail) {
+        await hydrateReferralPortalStore();
+        registerEligibleCrackpilotCustomer({
+          email: buyerEmail,
+          name: credited.label,
+          planLabel: order.planLabel,
+          durationMinutes: order.durationMinutes,
+          hasApprovedPurchase: true,
+        });
+        processRepeatRechargeRenewal({
+          customerEmail: buyerEmail,
+          planLabel: order.planLabel,
+          durationMinutes: order.durationMinutes,
+          userName: credited.label,
+          ipAddress: ip,
+        });
+        await flushReferralPortalStore();
       }
       const quota = buildQuotaSnapshot(credited);
 

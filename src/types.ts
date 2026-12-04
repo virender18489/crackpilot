@@ -438,8 +438,10 @@ export interface UserReferralSummary {
 }
 
 // =========================================================================
-// Referral & Commission Management Portal (Employee & Admin) Types
+// Referral & Commission Management Portal (Agent & Super Admin) Types
 // =========================================================================
+
+export type WithdrawalStatus = "PENDING" | "APPROVED" | "DECLINED" | "CANCELLED";
 
 export interface EmployeeBankDetails {
   accountHolderName: string;
@@ -462,6 +464,7 @@ export interface ReferralPortalEmployee {
   pendingWithdrawal: number;
   approvedPayouts: number;
   totalUsers: number;
+  totalSales: number;
   todayUsers: number;
   todayEarnings: number;
   monthEarnings: number;
@@ -472,10 +475,9 @@ export interface ReferralPortalEmployee {
     hours40: number;
   };
   totalRenewals: number;
+  totalEmailChecks: number;
   bankDetails: EmployeeBankDetails;
   createdAt: string;
-  /** Visible only to authenticated Administrator */
-  adminVisiblePassword?: string;
 }
 
 export interface AssignedReferralRecord {
@@ -502,7 +504,7 @@ export interface WithdrawalRequestRecord {
   upiId: string;
   bankDetails: EmployeeBankDetails;
   amount: number;
-  status: "PENDING" | "APPROVED" | "REJECTED";
+  status: WithdrawalStatus;
   remarks: string;
   createdAt: string;
   processedAt: string | null;
@@ -522,6 +524,7 @@ export interface LedgerTransactionRecord {
 export interface PortalActivityLogRecord {
   id: string;
   actorId: string;
+  actorName?: string;
   actorEmail: string;
   actorRole: "employee" | "admin";
   action: string;
@@ -530,10 +533,50 @@ export interface PortalActivityLogRecord {
   timestamp: string;
 }
 
+export type EmailCheckOutcome =
+  | "ELIGIBLE"
+  | "ASSIGNED"
+  | "ALREADY_ASSIGNED"
+  | "NOT_FOUND"
+  | "UNPAID"
+  | "INVALID";
+
+export interface EmailCheckLogRecord {
+  id: string;
+  agentId: string;
+  agentName: string;
+  agentEmail: string;
+  checkedEmail: string;
+  existsInApp: boolean;
+  hasApprovedPurchase: boolean;
+  notAssignedToAnother: boolean;
+  outcome: EmailCheckOutcome;
+  planBadge: string | null;
+  commissionPreview: number;
+  ipAddress: string;
+  timestamp: string;
+}
+
+export interface EmailEligibilityCheckResult {
+  email: string;
+  existsInApp: boolean;
+  hasApprovedPurchase: boolean;
+  notAssignedToAnother: boolean;
+  eligible: boolean;
+  outcome: EmailCheckOutcome;
+  userName: string | null;
+  planCode: string | null;
+  planBadge: string | null;
+  commissionPreview: number;
+  assignedToAgentEmail?: string | null;
+  message: string;
+}
+
 export interface MonthlyMetricPoint {
   month: string;
   earnings: number;
   registrations: number;
 }
+
 
 

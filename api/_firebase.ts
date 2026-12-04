@@ -3437,3 +3437,156 @@ export async function clearFirestoreAccountLockout(
   });
 }
 
+// =========================================================================
+// Referral & Commission Portal Firestore Persistence & Audit Logs
+// =========================================================================
+const REFERRAL_PORTAL_COLLECTION = "referral_portal";
+const REFERRAL_PORTAL_STATE_DOC = "state_v1";
+const PORTAL_AUDIT_LOGS_COLLECTION = "portal_audit_logs";
+
+export async function loadFirestoreReferralPortalState(): Promise<Record<string, unknown> | null> {
+  const firestore = getDb();
+  if (!firestore) return null;
+  try {
+    const snap = await firestore
+      .collection(REFERRAL_PORTAL_COLLECTION)
+      .doc(REFERRAL_PORTAL_STATE_DOC)
+      .get();
+    if (!snap.exists) return null;
+    const data = snap.data() as { payloadJson?: string } | undefined;
+    if (data && typeof data.payloadJson === "string" && data.payloadJson.trim()) {
+      return JSON.parse(data.payloadJson) as Record<string, unknown>;
+    }
+    return null;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] loadFirestoreReferralPortalState failed:", err);
+    return null;
+  }
+}
+
+export async function saveFirestoreReferralPortalState(
+  stateObj: Record<string, unknown>
+): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  try {
+    await firestore
+      .collection(REFERRAL_PORTAL_COLLECTION)
+      .doc(REFERRAL_PORTAL_STATE_DOC)
+      .set(
+        {
+          payloadJson: JSON.stringify(stateObj),
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] saveFirestoreReferralPortalState failed:", err);
+    return false;
+  }
+}
+
+export async function appendFirestorePortalAuditLog(entry: {
+  id: string;
+  actorId: string;
+  actorName?: string;
+  actorEmail: string;
+  actorRole: "employee" | "admin";
+  action: string;
+  details: string;
+  ipAddress: string;
+  timestamp: string;
+}): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  try {
+    await firestore
+      .collection(PORTAL_AUDIT_LOGS_COLLECTION)
+      .doc(entry.id)
+      .set(entry, { merge: true });
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] appendFirestorePortalAuditLog failed:", err);
+    return false;
+  }
+}
+
+export async function lookupFirestoreCustomerByEmail(email: string): Promise<{
+  exists: boolean;
+  hasApprovedPurchase: boolean;
+  userName?: string;
+  planLabel?: string;
+  durationMinutes?: number;
+}> {
+  const firestore = getDb();
+  const cleanEmail = (email || "").trim().toLowerCase();
+  if (!firestore || !cleanEmail) {
+    return { exists: false, hasApprovedPurchase: false };
+  }
+
+  try {
+    // 1. Check `users` collection (CP tokens / paid licenses)
+    const usersSnap = await firestore
+      .collection(USERS_COLLECTION)
+      .where("email", "==", cleanEmail)
+      .limit(10)
+      .get();
+
+    if (!usersSnap.empty) {
+      let bestPaid: Partial<FirestoreUserDocument> | null = null;
+      let anyDoc: Partial<FirestoreUserDocument> | null = null;
+      for (const docSnap of usersSnap.docs) {
+        const d = docSnap.data() as Partial<FirestoreUserDocument>;
+        if (!anyDoc) anyDoc = d;
+        const isPaid =
+          d.paymentStatus === "Paid" ||
+          d.planTier === "pro" ||
+          (typeof d.paidAmount === "number" && d.paidAmount > 0);
+        if (isPaid) {
+          if (
+            !bestPaid ||
+            String(d.paidAt || d.updatedAt || "").localeCompare(
+              String(bestPaid.paidAt || bestPaid.updatedAt || "")
+            ) > 0
+          ) {
+            bestPaid = d;
+          }
+        }
+      }
+      const chosen = bestPaid || anyDoc;
+      if (chosen) {
+        const grantedMins = Number(chosen.totalMinutesGranted || 0);
+        const remMins = Math.ceil(Number(chosen.remainingSeconds || 0) / 60);
+        return {
+          exists: true,
+          hasApprovedPurchase: Boolean(bestPaid),
+          userName: chosen.userName || undefined,
+          planLabel: chosen.planType || undefined,
+          durationMinutes: grantedMins > 0 ? grantedMins : remMins > 0 ? remMins : 60,
+        };
+      }
+    }
+
+    // 2. Fallback check `workspace_users` collection (registered accounts without paid plan yet)
+    const wsSnap = await firestore
+      .collection(WORKSPACE_USERS_COLLECTION)
+      .doc(cleanEmail)
+      .get();
+    if (wsSnap.exists) {
+      const wsData = wsSnap.data() as { name?: string } | undefined;
+      return {
+        exists: true,
+        hasApprovedPurchase: false,
+        userName: wsData?.name || undefined,
+      };
+    }
+
+    return { exists: false, hasApprovedPurchase: false };
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] lookupFirestoreCustomerByEmail failed:", err);
+    return { exists: false, hasApprovedPurchase: false };
+  }
+}
+
+

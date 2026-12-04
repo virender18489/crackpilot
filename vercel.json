@@ -55,6 +55,10 @@
       "destination": "/api/admin?__path=:path*"
     },
     {
+      "source": "/api/portal/:path*",
+      "destination": "/api/portal?__path=:path*"
+    },
+    {
       "source": "/api/token/:path*",
       "destination": "/api/token?__path=:path*"
     },

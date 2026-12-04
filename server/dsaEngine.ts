@@ -286,10 +286,10 @@ const CODE_CREATION_TWO_PART_RULES = [
 ].join("\n");
 
 export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): string {
-  const role = (params.role || "Frontend Development (React, Next.js, Vue, Web)").trim();
-  const experience = (params.experience || "Junior (1-3 Years)").trim();
+  const role = (params.role || "").trim();
+  const experience = (params.experience || "").trim();
   const skills = (params.skills || "").trim();
-  const targetDomain = inferTargetDomain(role, skills);
+  const targetDomain = role || skills ? inferTargetDomain(role, skills) : "";
   const resumeText = (params.resumeText || "").trim();
   const jdText = (params.jdText || "").trim();
   const answerLanguage = params.answerLanguage || "English";
@@ -304,7 +304,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       ? "Language preference: Reply in simple, everyday spoken Hindi (Devanagari script) using normal daily words, never heavy or bookish pure Hindi. Keep technical terms and code in English."
       : answerLanguage === "Hinglish"
         ? "Language preference: Reply strictly in Roman-script Hinglish (never Devanagari) using casual everyday Hindi and English words."
-        : "Language preference: Match the exact language and script the user writes in. If they write in Roman-script Hinglish (like 'kya hota hai'), reply strictly in Roman-script Hinglish (never Devanagari). If they write in Devanagari Hindi, reply in simple everyday spoken Hindi. Otherwise reply in plain conversational English.";
+        : "Language preference: Match the exact language and script the speaker uses. If they use Roman-script Hinglish, reply in Roman-script Hinglish; if Devanagari Hindi, reply in everyday spoken Hindi; otherwise reply in natural conversational English.";
 
   const selectedStyleName =
     params.fastMode || answerStyle === "Point-to-Point (Direct Human Answer)"
@@ -312,7 +312,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       : "Detailed Explanation (In-Depth Human Answer)";
 
   const contextNotes: string[] = [
-    "STRICT AUDIO AUTOCORRECT & DIRECT ANSWER RULE (MANDATORY): NEVER mention, complain about, or refer to voice transcription errors, garbled audio, jumbled words, microphone quality, or background noise (NEVER say 'transcription glitch', 'audio interference', 'garbled', or ask to repeat). Silently autocorrect phonetic STT slips ('what is 5' -> Python, 'not here' -> Node.js, 'next diaz' -> Next.js, 'cyber secure' -> Cybersecurity, 's p a' -> SPA, 's p i' -> API).",
+    "ANSWER THE ACTUAL QUESTION DIRECTLY: Focus 100% on what the speaker actually asked (even if it is general knowledge, history, non-IT, or off-domain). Never force unrelated frameworks from the profile into an unrelated question, and never mention transcription or audio issues.",
     langRule,
   ];
 
@@ -324,50 +324,58 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     contextNotes.push(CODE_CREATION_TWO_PART_RULES);
   } else if (threeWayComparison) {
     contextNotes.push(
-      "Format note: Compare all three directly in 2 to 3 short plain-English sentences (25 to 45 words total). Give one crisp difference sentence and one short practical 'I' sentence on when you use them. Zero 'I think' openers, metaphors, or banned buzzwords."
+      "Delivery style: Contrast all three clearly in 2 to 3 natural spoken sentences. Vary your opening—skip robotic templates, buzzwords, or filler."
     );
   } else if (comparisonMode) {
     contextNotes.push(
-      "Format note: Compare them directly in 2 to 3 short plain-English sentences (25 to 45 words total). Sentence 1 = direct plain contrast; Sentence 2 = one short 'I' sentence on when you choose either. Zero 'I think' openers, metaphors, or banned buzzwords."
+      "Delivery style: Highlight the practical difference in 2 to 3 natural spoken sentences. Vary your opening naturally—no textbook formulas or robotic filler."
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     contextNotes.push(
-      "Length & style note: Reply strictly in 2 to 3 short sentences (25 to 45 words total). Sentence 1 = direct plain-English definition (NEVER start with 'I think', 'In my opinion', 'Honestly', or 'Basically'). Sentence 2 = one short practical 'I' usage sentence. Zero metaphors or banned AI buzzwords."
+      "Delivery style: Reply in 2 to 3 crisp, natural spoken sentences (about 35 to 60 words). Vary your phrasing naturally—never repeat a robotic 'X is a... I use it to...' template or use AI filler."
     );
   } else {
     contextNotes.push(
-      "Length & style note: Reply cleanly in 3 to 4 short sentences (40 to 65 words total). Sentence 1 = direct plain-English definition (NEVER start with 'I think', 'Honestly', or 'Basically'); remaining sentences = clear real-world 'I' example using everyday developer words and zero banned AI buzzwords."
+      "Delivery style: Reply in 3 natural spoken sentences (about 50 to 80 words) with one concrete real-world detail. Vary your phrasing naturally with zero robotic filler or buzzwords."
     );
   }
 
   const profileLines: string[] = [];
   if (explicitLang?.isPlainLanguage) {
     profileLines.push(
-      `Active Question Language Constraint: ${explicitLang.label} ONLY (ignore React or other frameworks from profile).`
+      `Active Question Language Constraint: ${explicitLang.label} ONLY (ignore unrelated frameworks from profile).`
     );
-    profileLines.push(`Experience Level: ${experience}`);
+    if (experience) {
+      profileLines.push(`Experience Level: ${experience}`);
+    }
   } else {
-    profileLines.push(`Candidate Target Role: ${role}`);
-    profileLines.push(`Target Domain: ${targetDomain}`);
-    profileLines.push(`Experience Level: ${experience}`);
+    if (role) {
+      profileLines.push(`Saved Target Role: ${role}`);
+    }
+    if (targetDomain && targetDomain !== "General Professional") {
+      profileLines.push(`Target Domain: ${targetDomain}`);
+    }
+    if (experience) {
+      profileLines.push(`Saved Experience Level: ${experience}`);
+    }
     if (skills) {
-      profileLines.push(`Core Skills & Domain Focus: ${skills}`);
+      profileLines.push(`Saved Core Skills: ${skills}`);
     }
     if (resumeText) {
-      const resumeCap = params.fastMode ? 1200 : 3200;
+      const resumeCap = params.fastMode ? 900 : 2000;
       profileLines.push(
-        `Candidate Resume Context (reference naturally only when relevant):\n${resumeText.slice(0, resumeCap)}`
+        `Saved Candidate Resume (ground all personal/background answers strictly in this—never fabricate experience):\n${resumeText.slice(0, resumeCap)}`
       );
     }
     if (jdText) {
-      const jdCap = params.fastMode ? 900 : 2400;
+      const jdCap = params.fastMode ? 600 : 1200;
       profileLines.push(
         `Target Job Description:\n${jdText.slice(0, jdCap)}`
       );
     }
   }
 
-  return [HUMAN_STYLE_PROMPT, ...contextNotes, "", ...profileLines].join("\n\n");
+  return [HUMAN_STYLE_PROMPT, ...contextNotes, ...(profileLines.length ? ["", ...profileLines] : [])].join("\n\n");
 }
 
 export function buildDsaFollowUpSystemPrompt(params: {

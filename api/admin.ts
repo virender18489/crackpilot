@@ -58,6 +58,12 @@ import {
   handleAdminResetPasswordRequest,
   verifyAdminCredentialsWithFirestore,
 } from "../server/adminPasswordResetService.ts";
+import {
+  flushReferralPortalStore,
+  hydrateReferralPortalStore,
+  processRepeatRechargeRenewal,
+  registerEligibleCrackpilotCustomer,
+} from "../server/referralPortalStore.ts";
 
 function applyAdminCors(req: IncomingMessage, res: ServerResponse): boolean {
   return applyStrictAdminCors(req, res);
@@ -797,6 +803,24 @@ export default async function handler(
             res.end(JSON.stringify({ error: "Account token not found." }));
             return;
           }
+          if (body.paymentStatus === "Paid" && updated.email) {
+            await hydrateReferralPortalStore();
+            registerEligibleCrackpilotCustomer({
+              email: updated.email,
+              name: updated.label,
+              planLabel: updated.planType,
+              durationMinutes: updated.totalMinutesGranted,
+              hasApprovedPurchase: true,
+            });
+            processRepeatRechargeRenewal({
+              customerEmail: updated.email,
+              planLabel: updated.planType,
+              durationMinutes: updated.totalMinutesGranted,
+              userName: updated.label,
+              ipAddress: getClientIpFromReq(req),
+            });
+            await flushReferralPortalStore();
+          }
           res.statusCode = 200;
           res.end(
             JSON.stringify({
@@ -820,6 +844,24 @@ export default async function handler(
           res.statusCode = 404;
           res.end(JSON.stringify({ error: "Account token not found." }));
           return;
+        }
+        if (body.paymentStatus === "Paid" && updated.email) {
+          await hydrateReferralPortalStore();
+          registerEligibleCrackpilotCustomer({
+            email: updated.email,
+            name: updated.label,
+            planLabel: updated.planType,
+            durationMinutes: updated.totalMinutesGranted,
+            hasApprovedPurchase: true,
+          });
+          processRepeatRechargeRenewal({
+            customerEmail: updated.email,
+            planLabel: updated.planType,
+            durationMinutes: updated.totalMinutesGranted,
+            userName: updated.label,
+            ipAddress: getClientIpFromReq(req),
+          });
+          await flushReferralPortalStore();
         }
         res.statusCode = 200;
         res.end(

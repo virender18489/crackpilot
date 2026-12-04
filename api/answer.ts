@@ -119,6 +119,7 @@ async function streamOpenAICompatible(params: {
   engineLabel: string;
   systemPrompt: string;
   userPrompt: string;
+  maxTokens?: number;
   sendEvent: (payload: Record<string, unknown>) => void;
 }): Promise<number> {
   const upstream = await fetch(params.url, {
@@ -132,9 +133,9 @@ async function streamOpenAICompatible(params: {
       stream: true,
       temperature: HUMAN_STYLE_TEMPERATURE,
       top_p: 0.9,
-      frequency_penalty: 0.45,
-      presence_penalty: 0.3,
-      max_tokens: 1400,
+      frequency_penalty: 0.35,
+      presence_penalty: 0.2,
+      max_tokens: params.maxTokens ?? HUMAN_STYLE_MAX_TOKENS,
       messages: [
         { role: "system", content: params.systemPrompt },
         { role: "user", content: params.userPrompt },
@@ -350,6 +351,7 @@ export default async function handler(
     if (gateMs !== null) {
       serverTimingParts.push(`gate;dur=${gateMs}`);
     }
+    req.socket?.setNoDelay?.(true);
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
@@ -550,8 +552,8 @@ export default async function handler(
     return;
   }
 
-  const role = body.role || "Frontend Development (React, Next.js, Vue, Web)";
-  const experience = body.experience || "Junior (1-3 Years)";
+  const role = typeof body.role === "string" ? body.role.trim() : "";
+  const experience = typeof body.experience === "string" ? body.experience.trim() : "";
   const lang = body.answerLanguage || "English";
   const preferredLanguage = normalizeProgrammingLanguage(body.preferredLanguage);
   const useDsaFollowUp = Boolean(body.dsaModeEnabled && body.activeProblemContext);
@@ -581,10 +583,10 @@ export default async function handler(
   const recentContext =
     Array.isArray(body.history) && body.history.length > 0
       ? body.history
-          .slice(-3)
+          .slice(-2)
           .map(
             (item, idx) =>
-              `Previous Q${idx + 1}: ${item.question}\nPrevious A${idx + 1}: ${String(item.answer || "").slice(0, 350)}`
+              `Previous Q${idx + 1}: ${item.question}\nPrevious A${idx + 1}: ${String(item.answer || "").slice(0, 220)}`
           )
           .join("\n\n")
       : "";
@@ -601,24 +603,31 @@ export default async function handler(
     !body.fastMode &&
     body.answerStyle === "Detailed Explanation (In-Depth Human Answer)";
   const comparisonFormatInstruction = isThreeWayComparisonReq
-    ? `Compare all three cleanly in 2 to 3 short plain-English sentences (25 to 45 words total). Give one direct contrast sentence and one short "I" sentence on practical use. Never start with "I think", "In my opinion", "Honestly", or "Basically", and avoid metaphors or banned AI buzzwords.`
-    : `Compare them cleanly in 2 to 3 short plain-English sentences (25 to 45 words total). Sentence 1 gives the direct plain difference; Sentence 2 gives one short "I" sentence on when you choose either. Never start with "I think", "In my opinion", "Honestly", or "Basically", and avoid metaphors or banned AI buzzwords.`;
+    ? `Contrast all three directly in 2 to 3 natural spoken sentences. Vary your opening—skip textbook templates, AI filler, or robotic phrasing.`
+    : `Explain the practical difference in 2 to 3 natural spoken sentences. Vary your opening naturally—no textbook formulas, robotic filler, or AI buzzwords.`;
 
   const standardFormatInstruction = isDetailedStyle
-    ? `Answer in 3 to 4 crisp plain-English sentences (40 to 65 words total). Sentence 1 defines the concept directly and simply (never start with "I think", "Honestly", "So basically", or "Basically"); the next sentences give a clear real-world "I" example using everyday developer words and zero banned AI buzzwords.${langConstraintHint}`
-    : `Reply strictly in 2 to 3 short sentences (25 to 45 words total). Sentence 1: give a direct plain-English definition (NEVER start with "I think", "I think of X as", "In my opinion", "Honestly", "So basically", or "Basically"). Sentence 2: give one short practical "I" sentence showing real-world use. Use plain everyday developer words and strictly zero metaphors or banned AI buzzwords (no natural flow, ancestors, wiring up, hammering the server, expensive function, set duration, leveraged, utilize, versatile, robust, seamless, comprehensive, delve, crucial, best practices).${langConstraintHint}`;
+    ? `Answer the exact question asked in 3 crisp, natural spoken sentences. Vary your sentence opening naturally, ground any personal details strictly in the saved profile/resume, and use zero AI filler or robotic phrasing.${langConstraintHint}`
+    : `Answer the exact question asked in 2 to 3 crisp, natural spoken sentences. Vary how you start—never use a rigid "X is a... I use it to..." template, never say "I am here and listening clearly", "As an AI", or "Great question", and ground personal answers strictly in the saved profile/resume.${langConstraintHint}`;
 
   const userPrompt = isCodeReq
     ? recentContext
-      ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
-      : `Interviewer just asked:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short simple conversational sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence with zero extra text.`
+      ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
+      : `Question:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
     : isComparisonReq
       ? recentContext
-        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
-        : `Interviewer just asked:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
+        ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
+        : `Question:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
       : recentContext
-        ? `Recent interview context:\n${recentContext}\n\nInterviewer just asked:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`
-        : `Interviewer just asked:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
+        ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`
+        : `Question:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
+
+  const targetMaxTokens =
+    isCodeReq || useDsaFollowUp
+      ? 900
+      : isDetailedStyle
+        ? 140
+        : HUMAN_STYLE_MAX_TOKENS;
 
   const groqKey = readCleanKey("GROQ_API_KEY");
   const openaiKey = readCleanKey("OPENAI_API_KEY");
@@ -626,7 +635,7 @@ export default async function handler(
 
   let streamedAnyChunk = false;
 
-  // Pipeline A (Priority 1): Groq with dynamic active chat model lookup
+  // Pipeline A (Priority 1): Groq with lowest-latency instant model & streaming
   if (groqKey && !quotaDenied) {
     try {
       const { emittedChars } = await streamGroqChatCompletion({
@@ -637,15 +646,10 @@ export default async function handler(
         ],
         temperature: HUMAN_STYLE_TEMPERATURE,
         topP: 0.9,
-        frequencyPenalty: 0.2,
-        presencePenalty: 0.1,
-        maxTokens:
-          isCodeReq || useDsaFollowUp
-            ? 1400
-            : isDetailedStyle
-              ? 130
-              : HUMAN_STYLE_MAX_TOKENS,
-        preferFastModel: Boolean(body.fastMode) || (!isCodeReq && !useDsaFollowUp),
+        frequencyPenalty: 0.25,
+        presencePenalty: 0.15,
+        maxTokens: targetMaxTokens,
+        preferFastModel: !isCodeReq && !useDsaFollowUp,
         signal: llmAbortController.signal,
         onMeta: (model) => {
           sendEvent({ meta: { engine: "groq", model } });
@@ -693,6 +697,7 @@ export default async function handler(
         engineLabel: "OpenAI",
         systemPrompt,
         userPrompt,
+        maxTokens: targetMaxTokens,
         sendEvent: (payload) => {
           if (payload.chunk) streamedAnyChunk = true;
           sendEvent(payload);
@@ -725,8 +730,7 @@ export default async function handler(
           systemInstruction: systemPrompt,
           temperature: HUMAN_STYLE_TEMPERATURE,
           topP: 0.9,
-          maxOutputTokens:
-            isCodeReq || useDsaFollowUp ? 1400 : isDetailedStyle ? 180 : 120,
+          maxOutputTokens: targetMaxTokens,
           thinkingConfig: { thinkingBudget: 0 },
         },
       });

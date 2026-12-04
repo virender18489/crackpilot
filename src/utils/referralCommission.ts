@@ -174,12 +174,13 @@ export function computeWithdrawableBalance(walletBalanceInr: number): {
     return {
       withdrawable: 0,
       locked: true,
-      subtext: "Locked (below min limit)",
+      subtext: `Min ₹${MIN_WITHDRAWAL_INR} required`,
     };
   }
   return {
     withdrawable: balance,
     locked: false,
-    subtext: "Available to withdraw",
+    subtext: "Available",
   };
 }
+

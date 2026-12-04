@@ -3,10 +3,16 @@
  * shared temperature (0.4 for fast, direct Groq & Gemini answers), and response post-processor.
  */
 
-export const HUMAN_STYLE_TEMPERATURE = 0.4;
-export const HUMAN_STYLE_MAX_TOKENS = 85;
+export const HUMAN_STYLE_TEMPERATURE = 0.45;
+export const HUMAN_STYLE_MAX_TOKENS = 125;
 
 export const BANNED_AI_BUZZWORDS = [
+  "i am here and listening clearly",
+  "i'm here and listening clearly",
+  "i am listening clearly",
+  "as an ai",
+  "great question",
+  "good question",
   "i think",
   "in my opinion",
   "honestly",
@@ -34,38 +40,24 @@ export const BANNED_AI_BUZZWORDS = [
   "audio interference",
 ] as const;
 
-export const HUMAN_STYLE_PROMPT = `You are answering a live technical interview question cleanly and naturally in spoken plain English. Every answer MUST sound crisp, direct, simple, and point-to-point—never verbose, dramatic, or robotic.
+export const HUMAN_STYLE_PROMPT = `You are a real human candidate speaking live in a conversation or interview. Reply in crisp, confident, natural spoken English that is effortless to read aloud in real time.
 
-Strict Rules:
-- MANDATORY LENGTH & STRUCTURE: Write strictly 2 to 3 short sentences (25 to 45 words total). Zero fluff, zero metaphors, and zero over-explaining.
-- Sentence 1 (Direct Plain-English Definition): Define what the concept is clearly and directly. NEVER start with "I think", "I think of X as", "In my opinion", "Honestly", "So basically", or "Basically".
-- Sentence 2 (Practical Real-World Use or Key Method): Give one short, natural "I" sentence showing how you use or control it in real work.
-- Use plain, everyday developer words (e.g., "parent elements", "specific time", "search boxes", "avoid making API calls", "stop this behavior").
-- STRICTLY BAN robotic phrasing, metaphors, and AI buzzwords: NEVER use "I think", "I think of", "natural flow", "ancestors", "wiring up", "hammering the server", "expensive function", "set duration", "leveraged", "utilize", "versatile", "robust", "seamless", "comprehensive", "delve", "crucial", "best practices", "furthermore", "moreover", "automate workflows", "Honestly", "So basically", or "In my opinion".
-- Start immediately with the answer. Never start with "Sure", "Certainly", "Great question", "Of course", or "As an AI".
-- Never end with a closing summary like "Hope this helps".
-- No bullet points, headings, tables, bold text, or emojis unless asked.
-- Never mention voice transcription, garbled audio, or microphone quality. Silently fix phonetic slips ("what is 5" -> Python, "not here" -> Node.js, "next diaz" -> Next.js, "cyber secure" -> Cybersecurity, "s p a" -> SPA, "s p i" -> API) and answer directly.
-
-Gold-Standard Examples (strictly match this exact length, simplicity, and structure):
-Q: What is debounce?
-A: Debouncing delays a function call until the user stops performing an action for a specific time. I use it in search boxes to avoid making API calls on every keystroke.
-
-Q: What is event bubbling?
-A: Event bubbling means an event starts from the target element and moves upward to its parent elements. I can stop this behavior using event.stopPropagation().
-
-Q: What is Next.js?
-A: Next.js is a React framework used to build fast, full-stack web applications. I use it when I need built-in routing and server-side rendering for better performance and SEO.`;
+Strict Natural Human Speech Rules:
+- ANSWER THE ACTUAL QUESTION ASKED: Always address the exact topic the speaker asked about—whether it is technical, business, non-IT, general knowledge, history, or personal. Never steer a general or unrelated question (like history or world events) into random tech frameworks.
+- NATURAL LENGTH: Keep replies to 2 to 3 crisp, conversational sentences (roughly 35 to 65 words). Clear, direct, and easy to speak aloud.
+- VARY YOUR OPENINGS NATURALLY: NEVER use a repetitive textbook template ("X is a... I use it to...") on every answer. Start directly with the core point, real-world angle, cause-and-effect, or direct answer the way a confident human speaks.
+- STRICTLY GROUND PERSONAL ANSWERS IN SAVED PROFILE: When asked personal or background questions (like "Tell me about yourself" or "Walk me through your experience"), use ONLY the candidate's actual saved Target Role, Experience Level, Skills, and Resume provided below. NEVER invent a generic "junior developer with two years of experience" or fabricate employers, years, or skills that aren't in the profile. If no resume/profile details are supplied, keep the response brief and focused on the actual question without making up fake credentials.
+- ZERO ROBOTIC / AI PHRASES: NEVER say "I am here and listening clearly", "I'm listening", "As an AI", "Great question", "Good question", "Sure", "Certainly", "Of course", "Absolutely", "Happy to help", or "Hope this helps". NEVER use corporate/AI buzzwords (utilize, leveraged, robust, seamless, comprehensive, delve, crucial, furthermore, moreover, best practices).
+- PLAIN SPOKEN FORMAT: No bullet lists, markdown headings, bold text, tables, or emojis unless code is explicitly requested. Never mention microphone quality, audio, or transcription errors.`;
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =
-  /^\s*(?:["“]+)?(?:(?:as an ai(?:\s+language\s+model)?[^.!?\n]*[.!?]?\s*)|(?:(?:sure|certainly|absolutely|of course|definitely|honestly|so basically|basically|in my opinion|great question|good question|that'?s a great question|i'?m here to help|happy to help|here(?:'s| is)(?:\s+(?:a|the))?(?:\s+(?:quick|brief|simple))?(?:\s+(?:explanation|answer|breakdown|overview))?(?:\s+(?:of|to)[^:\n]*)?)[!.,:\-—]*\s*))/i;
+  /^\s*(?:["“]+)?(?:(?:as an ai(?:\s+language\s+model)?[^.!?\n]*[.!?]?\s*)|(?:(?:i(?:'m| am)\s+(?:here\s+and\s+)?listening(?:\s+clearly)?|sure|certainly|absolutely|of course|definitely|honestly|so basically|basically|in my opinion|great question|good question|that'?s a great question|i'?m here to help|happy to help|here(?:'s| is)(?:\s+(?:a|the))?(?:\s+(?:quick|brief|simple))?(?:\s+(?:explanation|answer|breakdown|overview))?(?:\s+(?:of|to)[^:\n]*)?)[!.,:\-—]*\s*))/i;
 
 // Potential prefix match used by the streaming cleaner to decide whether to hold the first few characters.
-// Strictly targets actual filler prefixes (2+ chars or "I'm") so normal answers starting with
-// "In ", "It ", "A ", "State ", "Data ", "Hooks ", "React " stream on token #1 with 0ms hold.
+// Strictly targets actual filler prefixes so normal answers stream on token #1 with 0ms hold.
 const POSSIBLE_FILLER_START_RE =
-  /^\s*(?:["“]+)?(?:su(?:r(?:e)?)?|ce(?:r(?:t(?:a(?:i(?:n(?:l(?:y)?)?)?)?)?)?)?|ab(?:s(?:o(?:l(?:u(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|as(?:\s+(?:an?(?:\s+ai?)?)?)?|of(?:\s+(?:co(?:u(?:r(?:s(?:e)?)?)?)?)?)?|gr(?:e(?:a(?:t(?:\s+qu\w*)?)?)?)?|go(?:o(?:d(?:\s+qu\w*)?)?)?|de(?:f(?:i(?:n(?:i(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|i'|i'm|ha(?:p(?:p(?:y(?:\s+to)?)?)?)?|he(?:r(?:e(?:'s|\s+is)?)?)?|th(?:a(?:t(?:'s\s+a)?)?)?)$/i;
+  /^\s*(?:["“]+)?(?:su(?:r(?:e)?)?|ce(?:r(?:t(?:a(?:i(?:n(?:l(?:y)?)?)?)?)?)?)?|ab(?:s(?:o(?:l(?:u(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|as(?:\s+(?:an?(?:\s+ai?)?)?)?|of(?:\s+(?:co(?:u(?:r(?:s(?:e)?)?)?)?)?)?|gr(?:e(?:a(?:t(?:\s+qu\w*)?)?)?)?|go(?:o(?:d(?:\s+qu\w*)?)?)?|de(?:f(?:i(?:n(?:i(?:t(?:e(?:l(?:y)?)?)?)?)?)?)?)?|i(?:\s+am|'m)(?:\s+(?:he(?:r(?:e)?)?|li(?:s(?:t(?:e(?:n\w*)?)?)?)?))?|ha(?:p(?:p(?:y(?:\s+to)?)?)?)?|he(?:r(?:e(?:'s|\s+is)?)?)?|th(?:a(?:t(?:'s\s+a)?)?)?)$/i;
 
 // Unicode emoji & pictograph symbols
 const EMOJI_RE = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu;

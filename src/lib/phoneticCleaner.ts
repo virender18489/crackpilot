@@ -97,9 +97,8 @@ const IT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:diphther|dipther|deffer)\b/gi, "defer"],
   [/\b(?:async\s+prunus|a\s+sink\s+prunus)\b/gi, "async"],
 
-  // Core frontend & web terms + Indian-accent tech phonetic repair
-  [/\bwhat\s+is\s+(?:5|five)\b/gi, "What is Python"],
-  [/\b(?:not\s+here|not\s+js|no\s+js|i\s+not)\b/gi, "Node.js"],
+  // Core frontend & web terms + Indian-accent tech phonetic repair (never clobber common English)
+  [/\b(?:not\s+js|no\s+js)\b/gi, "Node.js"],
   [/\bnext\s+diaz\b/gi, "Next.js"],
   [/\bcyber\s+secure\b/gi, "Cybersecurity"],
   [/\b(?:clasp\s+component|glass\s+component)\b/gi, "class component"],
@@ -131,7 +130,7 @@ const IT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\bsequel\s+(and|vs\.?|versus|query|database|join|joins|index|indexing|injection)\b/gi, "SQL $1"],
   [/\b(?:eye\s+dock)\b/gi, "IDoc"],
   [/\b(?:rest\s+a\s+p\s+i)\b/gi, "REST API"],
-  [/\b(?:a\s+p\s+i|s\s+p\s+i)\b/gi, "API"],
+  [/\b(?:a\s+p\s+i)\b/gi, "API"],
   [/\b(?:s[\s.]+p[\s.]+a)\b/gi, "SPA"],
   [/\b(?:h\s+t\s+m\s+l)\b/gi, "HTML"],
   [/\b(?:c\s+s\s+s)\b/gi, "CSS"],

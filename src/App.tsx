@@ -75,6 +75,10 @@ function isPortalPath(pathname: string): boolean {
   return (
     pathname === "/portal" ||
     pathname === "/portal/login" ||
+    pathname === "/agent/dashboard" ||
+    pathname === "/agent/add-referral" ||
+    pathname === "/agent/wallet" ||
+    pathname === "/agent/password" ||
     pathname === "/employee" ||
     pathname === "/employee/dashboard" ||
     pathname === "/employee/add-user" ||
@@ -90,10 +94,20 @@ function getPortalSubViewFromLocation(): PortalSubView {
     .replace(/\/+$/, "")
     .toLowerCase();
   if (pathname === "/admin/dashboard") return "admin_dashboard";
-  if (pathname === "/employee/add-user") return "employee_add_user";
-  if (pathname === "/employee/wallet") return "employee_wallet";
-  if (pathname === "/employee/password") return "employee_password";
-  if (pathname === "/employee" || pathname === "/employee/dashboard") {
+  if (pathname === "/agent/add-referral" || pathname === "/employee/add-user") {
+    return "employee_add_user";
+  }
+  if (pathname === "/agent/wallet" || pathname === "/employee/wallet") {
+    return "employee_wallet";
+  }
+  if (pathname === "/agent/password" || pathname === "/employee/password") {
+    return "employee_password";
+  }
+  if (
+    pathname === "/agent/dashboard" ||
+    pathname === "/employee" ||
+    pathname === "/employee/dashboard"
+  ) {
     return "employee_dashboard";
   }
   return "login";

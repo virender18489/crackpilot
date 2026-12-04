@@ -13,8 +13,8 @@ export interface PcmCaptureSession {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const SPEECH_RMS_THRESHOLD = 0.014;
-const SILENCE_HOLD_MS = 380;
+const SPEECH_RMS_THRESHOLD = 0.0045;
+const SILENCE_HOLD_MS = 280;
 
 /**
  * Downsamples Float32 PCM from any hardware rate (e.g. 48kHz / 44.1kHz) to exact 16kHz

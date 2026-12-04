@@ -817,49 +817,28 @@ export function extractDynamicTechKeyterms(
 
   // 4. Role-matched interview core terms (IT & Non-IT domain-aware)
   const combinedRoleText = `${profile?.role || ""} ${profile?.skills || ""}`.trim();
-  let matchedAnyGroup = false;
-  let matchedItGroup = false;
-  let matchedNonItGroup = false;
   for (const group of ROLE_VOCAB_GROUPS) {
     if (combinedRoleText && group.match.test(combinedRoleText)) {
-      matchedAnyGroup = true;
-      if (group.isNonIt) {
-        matchedNonItGroup = true;
-      } else {
-        matchedItGroup = true;
-      }
       for (const term of group.terms) {
         pushTerm(term);
       }
     }
   }
 
-  // 5. Append IT baseline keyterms ONLY when the profile is IT or unmatched (never flood Non-IT profiles with React/Docker)
-  const isPureNonItProfile = matchedNonItGroup && !matchedItGroup;
-  if (!isPureNonItProfile) {
-    for (const term of ["Next.js", "Node.js", "React.js", "JavaScript", "API", "QA"]) {
-      pushTerm(term);
-    }
-    for (const term of TECH_KEYTERMS) {
-      pushTerm(term);
-    }
-
-    if (!matchedAnyGroup) {
-      for (const term of ROLE_VOCAB_GROUPS[0].terms) {
-        pushTerm(term);
-      }
-    }
-  }
-
+  // 5. Never inject hardcoded IT/frontend keywords when profile is Non-IT, General, or empty.
+  // Only append matched domain terms (already collected above) so general English words stay 100% accurate.
   return result;
 }
 
 export function buildDynamicWhisperPrompt(profile?: SttProfileContext): string {
-  const terms = extractDynamicTechKeyterms(profile, 45);
+  const terms = extractDynamicTechKeyterms(profile, 30);
+  if (terms.length === 0) {
+    return "Live spoken conversation and interview in clear English.";
+  }
   const roleLabel = profile?.role?.trim()
     ? ` for ${profile.role.trim()}`
     : "";
-  return `Live job interview${roleLabel} in English. Key vocabulary: ${terms.join(", ")}.`;
+  return `Live interview${roleLabel} in English. Relevant domain terms: ${terms.join(", ")}.`;
 }
 
 export const GROQ_WHISPER_TECH_PROMPT = buildDynamicWhisperPrompt();
@@ -872,60 +851,86 @@ function getFileExtension(mimeType: string): string {
   return "webm";
 }
 
-const PRIORITY_IT_KEYWORD_BOOSTS: ReadonlyArray<readonly [string, number]> = [
-  ["Python", 4],
-  ["Node.js", 4],
-  ["Next.js", 4],
-  ["React.js", 4],
-  ["Cybersecurity", 4],
-  ["JavaScript", 4],
-  ["TypeScript", 4],
-  ["API", 4],
-  ["SQL", 3],
-  ["Docker", 3],
-  ["AWS", 3],
-];
+// Short words/homophones that frequently overwrite normal English words in Deepgram Nova-2
+// ("Vue" overwrites "you", "REST" overwrites "First", "var" overwrites "war", "QA" overwrites "okay", etc.)
+const HOMOPHONE_UNSAFE_STT_KEYWORDS = new Set([
+  "vue",
+  "rest",
+  "qa",
+  "var",
+  "let",
+  "const",
+  "go",
+  "ui",
+  "ux",
+  "ai",
+  "ml",
+  "bi",
+  "gl",
+  "ap",
+  "ar",
+  "fa",
+  "pr",
+  "hr",
+  "it",
+  "web",
+  "next",
+  "node",
+  "react",
+  "api",
+  "dom",
+  "git",
+  "run",
+  "set",
+  "get",
+  "key",
+  "map",
+  "use",
+  "war",
+  "you",
+  "first",
+  "general",
+  "interview",
+]);
 
-function isPureNonItSttProfile(profile?: SttProfileContext): boolean {
-  const combined = `${profile?.role || ""} ${profile?.skills || ""}`.trim();
-  if (!combined) return false;
-  let matchedIt = false;
-  let matchedNonIt = false;
-  for (const group of ROLE_VOCAB_GROUPS) {
-    if (group.match.test(combined)) {
-      if (group.isNonIt) matchedNonIt = true;
-      else matchedIt = true;
-    }
+function isGeneralOrEmptyProfile(profile?: SttProfileContext): boolean {
+  const role = (profile?.role || "").trim();
+  const skills = (profile?.skills || "").trim();
+  const resume = (profile?.resumeText || "").trim();
+  if (!role && !skills && !resume) return true;
+  if (/general\s+interview|cross-domain/i.test(role) && !skills && !resume) {
+    return true;
   }
-  return matchedNonIt && !matchedIt;
+  return false;
 }
 
 function appendDeepgramNova2Keywords(
   params: URLSearchParams,
   profile?: SttProfileContext
 ): void {
-  const seen = new Set<string>();
-  const profileTerms = extractDynamicTechKeyterms(profile, 60);
+  if (isGeneralOrEmptyProfile(profile)) {
+    return;
+  }
 
-  // Dynamically prioritize the active Target Role, Core Skills, and Resume keywords FIRST
-  // (both IT and Non-IT domains get top boost weight instead of hardcoded JS defaults).
-  for (let i = 0; i < profileTerms.length; i++) {
+  const seen = new Set<string>();
+  // Keep keyword set compact (max 22 distinctive domain terms) with moderate weights (1.5 to 2.4)
+  // so common English words ("you", "first", "war", "world") are NEVER overwritten by tech jargon.
+  const profileTerms = extractDynamicTechKeyterms(profile, 36);
+  let appended = 0;
+
+  for (let i = 0; i < profileTerms.length && appended < 22; i++) {
     const term = profileTerms[i];
     const key = term.toLowerCase();
     if (seen.has(key)) continue;
+    if (HOMOPHONE_UNSAFE_STT_KEYWORDS.has(key)) continue;
+    // Skip tiny 2-letter tokens that risk distorting everyday English speech
+    if (term.length < 3) continue;
     seen.add(key);
-    const boost = i < 15 ? 4 : 3;
-    params.append("keywords", `${term}:${boost}`);
-  }
 
-  // Only append generic IT fallback keywords when profile is IT or unspecified (never Non-IT)
-  if (!isPureNonItSttProfile(profile)) {
-    for (const [term, boost] of PRIORITY_IT_KEYWORD_BOOSTS) {
-      const key = term.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      params.append("keywords", `${term}:${boost}`);
-    }
+    // Moderate boost weights strictly within 1.5 - 2.4 (never 3-4)
+    const boost = appended < 8 ? 2.2 : appended < 16 ? 1.8 : 1.5;
+    params.append("keywords", `${term}:${boost}`);
+    appended++;
   }
 }
 

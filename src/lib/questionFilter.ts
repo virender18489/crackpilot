@@ -344,7 +344,8 @@ const CASUAL_PATTERNS: RegExp[] = [
   // Casual household / room chatter without technical terms
   /^(?:please\s+)?(?:close|open|shut)\s+the\s+(?:door|window|curtain|lights?)\b/i,
   /^(?:bring|get|give)\s+me\s+(?:some\s+)?(?:water|tea|coffee|food|lunch|dinner|breakfast|my phone)\b/i,
-  /^(?:turn|switch)\s+(?:on|off)\s+the\s+(?:light|lights|fan|ac|tv|speaker|mic)\b/i,
+  // Mic-check / greeting / filler combinations ("QA Hello? Okay.", "Hello? Testing 1 2 3", "Okay hello testing")
+  /^(?:(?:qa|ok|okay|alright|hello|hi|hey|testing|test|check|mic|audio|sound|one|two|three|1|2|3|yes|yeah|yep|uh|um|hmm|ah|oh|sir|please)[\s,?.!-]*)+$/i,
 ];
 
 /**
@@ -352,7 +353,7 @@ const CASUAL_PATTERNS: RegExp[] = [
  */
 const QUESTION_OR_TASK_PATTERNS: RegExp[] = [
   /^(?:what|what's|whats|why|how|when|where|which|who|whom|whose)\b/i,
-  /\b(?:what is|what are|what was|what were|what does|what do|what's the|whats the|what happens when|what would happen)\b/i,
+  /\b(?:what is|what are|what was|what were|what does|what do|what about|what's the|whats the|what happens when|what would happen)\b/i,
   /\b(?:why do|why does|why is|why are|why would|why should|why did|why not)\b/i,
   /\b(?:how do|how does|how did|how can|how could|how would|how should|how to|how is|how are|how many|how much)\b/i,
   /\b(?:when do|when does|when should|when would|when is|when are|where do|where does|where is|which one|which is)\b/i,
@@ -757,6 +758,39 @@ function normalizeForCasualMatch(text: string): string {
     .trim();
 }
 
+const MIC_CHECK_FILLER_TOKENS = new Set([
+  "qa",
+  "ok",
+  "okay",
+  "alright",
+  "hello",
+  "hi",
+  "hey",
+  "testing",
+  "test",
+  "check",
+  "mic",
+  "audio",
+  "sound",
+  "one",
+  "two",
+  "three",
+  "1",
+  "2",
+  "3",
+  "yes",
+  "yeah",
+  "yep",
+  "yup",
+  "no",
+  "nope",
+  "sure",
+  "fine",
+  "good",
+  "right",
+  "please",
+]);
+
 export function isBackgroundNoiseFiller(rawText: string): boolean {
   const normalized = normalizeSpaces(rawText);
   if (!normalized) return true;
@@ -768,8 +802,13 @@ export function isBackgroundNoiseFiller(rawText: string): boolean {
   }
   const words = casualNorm.split(" ").filter(Boolean);
   if (
-    words.length <= 2 &&
-    words.every((w) => VERBAL_FILLERS.has(w) || CASUAL_EXACT_PHRASES.has(w))
+    words.length <= 6 &&
+    words.every(
+      (w) =>
+        VERBAL_FILLERS.has(w) ||
+        CASUAL_EXACT_PHRASES.has(w) ||
+        MIC_CHECK_FILLER_TOKENS.has(w)
+    )
   ) {
     return true;
   }
