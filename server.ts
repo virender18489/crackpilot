@@ -4042,6 +4042,35 @@ async function startServer() {
     }
   );
 
+  // Shared 5-second duplicate question trigger suppression (parity with api/answer.ts)
+  const DUPLICATE_QUESTION_WINDOW_MS = 5000;
+  const recentQuestionTriggers = new Map<string, number>();
+  const isDuplicateQuestionWithinWindow = (
+    clientKey: string,
+    cleanQuestion: string,
+    nowMs = Date.now()
+  ): boolean => {
+    const normalized = cleanQuestion
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    if (!normalized) return false;
+    if (recentQuestionTriggers.size > 400) {
+      for (const [k, ts] of recentQuestionTriggers.entries()) {
+        if (nowMs - ts > DUPLICATE_QUESTION_WINDOW_MS * 2) {
+          recentQuestionTriggers.delete(k);
+        }
+      }
+    }
+    const dedupKey = `${clientKey}::${normalized}`;
+    const prevTs = recentQuestionTriggers.get(dedupKey);
+    if (prevTs !== undefined && nowMs - prevTs < DUPLICATE_QUESTION_WINDOW_MS) {
+      return true;
+    }
+    recentQuestionTriggers.set(dedupKey, nowMs);
+    return false;
+  };
+
   // Shared sub-second SSE streaming interview answer handler (mounted on both /api/incoming-question and /api/answer)
   const handleStreamingInterviewAnswer = async (
     req: express.Request,
@@ -4104,6 +4133,7 @@ async function startServer() {
       activeProblemContext: reqProblemContext,
       history = [],
       knowledgeEntries: reqKnowledgeEntries,
+      force,
     } = req.body as {
       token?: string;
       question?: string;
@@ -4120,6 +4150,7 @@ async function startServer() {
       activeProblemContext?: ActiveProblemContext | null;
       history?: Array<{ question: string; answer: string }>;
       knowledgeEntries?: MatchableKnowledgeEntry[];
+      force?: boolean;
     };
 
     if (!question || !question.trim()) {
@@ -4133,8 +4164,9 @@ async function startServer() {
       resumeText: resumeText ?? activeProfile.resumeText,
       jdText: jdText ?? activeProfile.jdText,
     };
+    const rawQuestionTrimmed = question.trim();
     const cleanQuestion = sanitizePhoneticQuestion(
-      question.trim(),
+      rawQuestionTrimmed,
       effectiveProfileCtx
     );
 
@@ -4155,6 +4187,16 @@ async function startServer() {
     }
 
     const effectiveToken = (token || activeToken?.token || "").trim();
+    const dedupClientKey = effectiveToken || ip;
+    if (!force && isDuplicateQuestionWithinWindow(dedupClientKey, cleanQuestion)) {
+      res.status(200).json({
+        ok: true,
+        ignored: true,
+        duplicate: true,
+        reason: "duplicate_within_5s",
+      });
+      return;
+    }
     const isDemoAccount = Boolean(
       effectiveToken.toUpperCase().startsWith("DEMO-") && findAgentDemoKey(effectiveToken)
     );
@@ -4248,6 +4290,9 @@ async function startServer() {
             ...meta,
             region,
             gateMs,
+            ...(cleanQuestion !== rawQuestionTrimmed
+              ? { repairedQuestion: cleanQuestion }
+              : {}),
           },
         };
       }

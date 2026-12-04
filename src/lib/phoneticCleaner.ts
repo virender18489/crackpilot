@@ -165,7 +165,8 @@ const BUSINESS_NON_IT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, str
   [/\b(?:s\s+e\s+o)\b/gi, "SEO"],
   [/\b(?:r\s+o\s+a\s+s)\b/gi, "ROAS"],
   // Specialized enterprise, engineering, BPO/KPO, CRM & planning phonetic repairs
-  [/\b(?:prime\s*a\s*vera|prima\s+vera|primera\s+p\s*6|primavera\s+p\s+6)\b/gi, "Primavera P6"],
+  [/\b(?:prime\s*a\s*vera|prima\s+vera|primera|primavera)\s+p\s*6\b/gi, "Primavera P6"],
+  [/\b(?:prime\s*a\s*vera|prima\s+vera)\b/gi, "Primavera"],
   [/\b(?:oracle\s+fushion|oral\s+fusion|auricle\s+fusion)\b/gi, "Oracle Fusion"],
   [/\b(?:service\s+now)\b/gi, "ServiceNow"],
   [/\b(?:i\s+t\s+s\s+m)\b/gi, "ITSM"],

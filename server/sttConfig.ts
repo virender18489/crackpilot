@@ -59,7 +59,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
   terms: readonly string[];
 }> = [
   {
-    match: /front[\s-]*end|react|next|vue|angular|ui|web|javascript|typescript/i,
+    match: /front[\s-]*end|\breact\b|\bnext(?:\.js|js)?\b|\bvue(?:\.js)?\b|\bangular\b|\bui\/ux\b|\bui\s+dev|\bweb\s+dev|\bjavascript\b|\btypescript\b/i,
     terms: [
       "var",
       "let",
@@ -102,7 +102,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    match: /back[\s-]*end|full[\s-]*stack|node|java|spring|python|django|fastapi|go|api|micro/i,
+    match: /back[\s-]*end|full[\s-]*stack|\bnode(?:\.js|js)?\b|\bjava\b|\bspring(?:\s+boot)?\b|\bpython\b|\bdjango\b|\bfastapi\b|\bgolang\b|\brest\s+api\b|\bmicroservices?\b/i,
     terms: [
       "var",
       "let",
@@ -136,7 +136,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    match: /data|ml|ai|analytics|spark|etl|scientist|engineer|python/i,
+    match: /data\s+scien|data\s+engineer|machine\s+learning|deep\s+learning|\bml\b|\bai\b|\bllms?\b|\bpytorch\b|\btensorflow\b|\bpyspark\b|\bspark\b|\betl\b|\bpython\b/i,
     terms: [
       "PySpark",
       "Pandas",
@@ -159,7 +159,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    match: /devops|sre|cloud|aws|azure|gcp|infra|kubernetes/i,
+    match: /\bdevops\b|\bsre\b|\bcloud\b|\baws\b|\bazure\b|\bgcp\b|\binfrastructure\b|\bkubernetes\b|\bdocker\b|\bterraform\b/i,
     terms: [
       "Kubernetes",
       "Docker",
@@ -180,7 +180,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    match: /sap|abap|hana|fiori|basis/i,
+    match: /\bsap\b|\babap\b|\bhana\b|\bfiori\b/i,
     terms: [
       "ABAP",
       "IDoc",
@@ -197,7 +197,7 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
     ],
   },
   {
-    match: /mobile|ios|android|react\s+native|flutter|swift|kotlin/i,
+    match: /\bmobile\b|\bios\b|\bandroid\b|react\s+native|\bflutter\b|\bswift\b|\bkotlin\b/i,
     terms: [
       "React Native",
       "Flutter",

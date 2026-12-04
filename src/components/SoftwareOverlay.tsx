@@ -1453,6 +1453,7 @@ export function SoftwareOverlay({
                   model?: string;
                   region?: string;
                   gateMs?: number | null;
+                  repairedQuestion?: string;
                 };
                 timings?: {
                   gateMs?: number | null;
@@ -1465,6 +1466,10 @@ export function SoftwareOverlay({
                 };
                 dsaData?: DsaTeleprompterData;
               };
+              const repairedQ = payload.meta?.repairedQuestion?.trim();
+              if (repairedQ) {
+                resolvedQuestion = repairedQ;
+              }
               if (payload.meta?.engine) {
                 const eng =
                   payload.meta.engine === "knowledge"
@@ -1479,7 +1484,11 @@ export function SoftwareOverlay({
                 resolvedEngine = eng;
                 setLiveApiError(null);
                 setQaList((prev) =>
-                  prev.map((q) => (q.id === qaId ? { ...q, engine: eng } : q))
+                  prev.map((q) =>
+                    q.id === qaId
+                      ? { ...q, engine: eng, ...(repairedQ ? { question: repairedQ } : {}) }
+                      : q
+                  )
                 );
                 updatePipelineTrace(traceId, {
                   llmProvider: eng,
@@ -1490,6 +1499,10 @@ export function SoftwareOverlay({
                       ? payload.meta.gateMs
                       : null,
                 });
+              } else if (repairedQ) {
+                setQaList((prev) =>
+                  prev.map((q) => (q.id === qaId ? { ...q, question: repairedQ } : q))
+                );
               }
               if (payload.dsaData) {
                 const dsaPayload = payload.dsaData;
