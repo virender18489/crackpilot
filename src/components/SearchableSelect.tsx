@@ -9,6 +9,7 @@ interface SearchableSelectProps {
   placeholder?: string;
   searchPlaceholder?: string;
   searchable?: boolean;
+  searchAliases?: Record<string, readonly string[]>;
   id?: string;
 }
 
@@ -20,6 +21,7 @@ export function SearchableSelect({
   placeholder = "Select an option...",
   searchPlaceholder = "Search specializations...",
   searchable = true,
+  searchAliases,
   id,
 }: SearchableSelectProps) {
   const [open, setOpen] = useState(false);
@@ -32,8 +34,13 @@ export function SearchableSelect({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return [...options];
-    return options.filter((opt) => opt.toLowerCase().includes(q));
-  }, [options, query]);
+    return options.filter((opt) => {
+      if (opt.toLowerCase().includes(q)) return true;
+      const aliases = searchAliases?.[opt];
+      if (!aliases) return false;
+      return aliases.some((alias) => alias.toLowerCase().includes(q));
+    });
+  }, [options, query, searchAliases]);
 
   useEffect(() => {
     setHighlightedIndex(0);

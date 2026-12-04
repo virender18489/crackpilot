@@ -1767,13 +1767,13 @@ export function SoftwareOverlay({
         return;
       }
 
-      // Prevent duplicate triggers from overlapping speech recognition / VAD chunks
+      // Prevent duplicate triggers from overlapping speech recognition / VAD chunks (5s window)
       const now = Date.now();
       const norm = cleaned.toLowerCase();
       if (
         !allowWhenPaused &&
         lastAskedRef.current.text === norm &&
-        now - lastAskedRef.current.at < 3500
+        now - lastAskedRef.current.at < 5000
       ) {
         return;
       }
@@ -2619,9 +2619,9 @@ export function SoftwareOverlay({
         analyser.connect(gain);
         gain.connect(ctx.destination);
 
-        // ~42ms low-latency PCM frames (2048 @ 48kHz/44.1kHz, 1024 @ <=24kHz)
+        // ~85-128ms continuous low-latency PCM packets (4096 @ 44.1/48kHz, 2048 @ <=24kHz)
         // Accept 2 input channels so stereo loopback is downmixed cleanly without dropping either ear
-        const bufferSize = ctx.sampleRate >= 32000 ? 2048 : 1024;
+        const bufferSize = ctx.sampleRate >= 32000 ? 4096 : 2048;
         const processor = ctx.createScriptProcessor(bufferSize, 2, 1);
         const silentSink = ctx.createGain();
         silentSink.gain.value = 0.0;

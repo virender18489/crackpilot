@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import { warmGroqConnection } from "../server/groqHelper.ts";
+import { applySecurityHeaders } from "../server/securityOps.ts";
 import { isFirebaseConfigured, pingFirestore } from "./_firebase.ts";
 import answerHandler from "./answer.ts";
 
@@ -7,6 +8,7 @@ export default async function handler(
   req: IncomingMessage,
   res: ServerResponse
 ) {
+  applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");

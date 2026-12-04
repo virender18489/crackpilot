@@ -18,10 +18,10 @@ export interface PhoneticProfileContext {
 export type ProfileDomainKind = "it" | "non_it" | "general";
 
 const IT_PROFILE_RE =
-  /\b(software|developer|engineer|front[\s-]*end|back[\s-]*end|full[\s-]*stack|web|react|angular|vue|next\.?js|node\.?js|javascript|typescript|python|java|golang|rust|c\+\+|c#|devops|sre|cloud|aws|azure|gcp|kubernetes|docker|data\s+engineer|data\s+scientist|machine\s+learning|ml|ai|sql|database|sap|abap|qa|sdet|mobile|ios|android|flutter|cyber|security|it\b)\b/i;
+  /\b(software|developer|engineer|front[\s-]*end|back[\s-]*end|full[\s-]*stack|web|react|angular|vue|next\.?js|node\.?js|javascript|typescript|python|java|golang|rust|c\+\+|c#|devops|ci\/cd|sre|cloud|aws|azure|gcp|kubernetes|docker|terraform|data\s+engineer|data\s+scientist|data\s+analytics|power\s*bi|tableau|machine\s+learning|deep\s+learning|pytorch|ml|ai|sql|database|sap|abap|qa|sdet|mobile|ios|android|flutter|cyber|security|system\s+design|distributed\s+systems|servicenow|itsm|itom|vlsi|systemverilog|uvm|rtl|asic|fpga|semiconductor|wafer|eda|engineering\s+manager|tech\s+lead|it\b)\b/i;
 
 const NON_IT_PROFILE_RE =
-  /\b(finance|financial|accountant|accounting|audit|tax|banking|investment|cfa|cpa|sales|account\s+executive|business\s+development|bdr|sdr|crm|customer\s+support|customer\s+success|client\s+service|call\s+center|help\s+desk|hr\b|human\s+resources|recruiter|recruiting|talent\s+acquisition|people\s+ops|operations|supply\s+chain|procurement|logistics|inventory|warehouse|manufacturing|healthcare|clinical|nurse|nursing|medical|pharma|hospital|marketing|seo|brand|digital\s+marketing|growth|content|pr\b|legal|paralegal|consulting|business\s+analyst|project\s+manager|program\s+manager|product\s+manager|retail|hospitality|real\s+estate|insurance)\b/i;
+  /\b(finance|financial|accountant|accounting|audit|tax|taxation|banking|investment|cfa|cpa|oracle\s+fusion|fusion\s+finance|general\s+ledger|cash\s+management|planning\s*&\s*schedule|schedule\s+engineering|primavera|ms\s+project|project\s+controls|hubspot|hubl|bpo|kpo|teleperformance|voice\/non-voice|customer\s+experience|knowledge\s+process|market\s+research|legal\s+analytics|general\s+interview|aptitude|sales|account\s+executive|business\s+development|bdr|sdr|crm|customer\s+support|customer\s+success|client\s+service|call\s+center|help\s+desk|hr\b|human\s+resources|recruiter|recruiting|talent\s+acquisition|people\s+ops|behavioral|star\s+method|operations|supply\s+chain|procurement|logistics|inventory|warehouse|manufacturing|healthcare|clinical|nurse|nursing|medical|pharma|hospital|marketing|seo|brand|digital\s+marketing|growth|content|pr\b|legal|paralegal|consulting|business\s+analyst|project\s+manager|program\s+manager|product\s+manager|retail|hospitality|real\s+estate|insurance)\b/i;
 
 export function detectProfileDomainKind(
   profile?: PhoneticProfileContext
@@ -164,7 +164,86 @@ const BUSINESS_NON_IT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, str
   [/\b(?:hippa|h\s+i\s+p\s+a\s+a)\b/gi, "HIPAA"],
   [/\b(?:s\s+e\s+o)\b/gi, "SEO"],
   [/\b(?:r\s+o\s+a\s+s)\b/gi, "ROAS"],
+  // Specialized enterprise, engineering, BPO/KPO, CRM & planning phonetic repairs
+  [/\b(?:prime\s*a\s*vera|prima\s+vera|primera\s+p\s*6|primavera\s+p\s+6)\b/gi, "Primavera P6"],
+  [/\b(?:oracle\s+fushion|oral\s+fusion|auricle\s+fusion)\b/gi, "Oracle Fusion"],
+  [/\b(?:service\s+now)\b/gi, "ServiceNow"],
+  [/\b(?:i\s+t\s+s\s+m)\b/gi, "ITSM"],
+  [/\b(?:i\s+t\s+o\s+m)\b/gi, "ITOM"],
+  [/\b(?:c\s+m\s+d\s+b)\b/gi, "CMDB"],
+  [/\b(?:hub\s+spot)\b/gi, "HubSpot"],
+  [/\b(?:hub\s+l|hubble\s+template)\b/gi, "HubL"],
+  [/\b(?:tele\s+performance|telly\s+performance)\b/gi, "Teleperformance"],
+  [/\b(?:b\s+p\s+o)\b/gi, "BPO"],
+  [/\b(?:k\s+p\s+o)\b/gi, "KPO"],
+  [/\b(?:a\s+h\s+t)\b/gi, "AHT"],
+  [/\b(?:f\s+c\s+r)\b/gi, "FCR"],
+  [/\b(?:w\s+b\s+s)\b/gi, "WBS"],
+  [/\b(?:e\s+v\s+m)\b/gi, "EVM"],
+  [/\b(?:power\s+be\s+eye|power\s+b\s+i)\b/gi, "Power BI"],
+  [/\b(?:tab\s+low|tablo)\b/gi, "Tableau"],
+  [/\b(?:system\s+very\s+log|system\s+verilog)\b/gi, "SystemVerilog"],
+  [/\b(?:u\s+v\s+m)\b/gi, "UVM"],
+  [/\b(?:r\s+t\s+l)\b/gi, "RTL"],
+  [/\b(?:f\s+p\s+g\s+a)\b/gi, "FPGA"],
+  [/\b(?:a\s+s\s+i\s+c)\b/gi, "ASIC"],
+  [/\b(?:v\s+l\s+s\s+i)\b/gi, "VLSI"],
+  [/\b(?:e\s+d\s+a)\b/gi, "EDA"],
+  [/\b(?:f\s+b\s+d\s+i)\b/gi, "FBDI"],
+  [/\b(?:o\s+t\s+b\s+i)\b/gi, "OTBI"],
 ];
+
+/**
+ * Context-aware phonetic repair using the candidate's active Target Role, Core Skills,
+ * and Resume so split/misheard domain terms (e.g. "service now" -> "ServiceNow",
+ * "general ledgers" / "oracle fusion" / "power bi" / "react native") repair automatically.
+ */
+function applyContextAwareProfilePhoneticRepair(
+  text: string,
+  profile?: PhoneticProfileContext
+): string {
+  if (!text || !profile) return text;
+  const sourceBlob = [
+    profile.role || "",
+    profile.skills || "",
+    (profile.resumeText || "").slice(0, 4000),
+  ]
+    .join(" ")
+    .trim();
+  if (!sourceBlob) return text;
+
+  let out = text;
+
+  // Repair split camelCase / compound brand terms that actually appear in the active profile/resume
+  const compoundMatches = sourceBlob.match(
+    /\b(?:[A-Z][a-z]+[A-Z][a-zA-Z0-9]+|[A-Z][a-z]+\.[jJ][sS])\b/g
+  );
+  if (compoundMatches) {
+    const uniqueTerms = Array.from(new Set(compoundMatches)).slice(0, 30);
+    for (const term of uniqueTerms) {
+      const splitForm = term
+        .replace(/\.js$/i, " js")
+        .replace(/([a-z])([A-Z])/g, "$1 $2")
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const splitRe = new RegExp(`\\b${splitForm}\\b`, "gi");
+      out = out.replace(splitRe, term);
+    }
+  }
+
+  // Repair spaced acronyms only when that exact acronym exists in the active role/skills/resume
+  const acronymMatches = sourceBlob.match(/\b[A-Z]{2,5}\b/g);
+  if (acronymMatches) {
+    const uniqueAcronyms = Array.from(new Set(acronymMatches)).slice(0, 25);
+    for (const acr of uniqueAcronyms) {
+      if (acr.length < 2) continue;
+      const spaced = acr.split("").join("\\s+");
+      const re = new RegExp(`\\b${spaced}\\b`, "gi");
+      out = out.replace(re, acr);
+    }
+  }
+
+  return out;
+}
 
 // Single/phrase polite or noise endings after a question
 const TRAILING_POLITE_NOISE_REGEX =
@@ -403,10 +482,11 @@ export function sanitizePhoneticQuestion(
 
   const domainKind = detectProfileDomainKind(profile);
 
-  // Always apply universal business/acronym phonetic fixes
+  // Always apply universal business/acronym phonetic fixes + context-aware profile/resume repair
   for (const [pattern, replacement] of BUSINESS_NON_IT_PHONETIC_REPLACEMENTS) {
     cleaned = cleaned.replace(pattern, replacement);
   }
+  cleaned = applyContextAwareProfilePhoneticRepair(cleaned, profile);
 
   // Apply IT/Frontend/Engineering phonetic fixes when profile is IT or unspecified
   if (domainKind !== "non_it") {
@@ -414,9 +494,14 @@ export function sanitizePhoneticQuestion(
       cleaned = cleaned.replace(pattern, replacement);
     }
     // Deepgram/Whisper frequently mishears "API" as "SPI" in Web/Cloud/Software interviews;
-    // repair "SPI" -> "API" unless explicit embedded/hardware context is present.
+    // repair "SPI" -> "API" unless explicit embedded/hardware/project-controls context is present.
     const combinedContext = `${profile?.role || ""} ${profile?.skills || ""} ${cleaned}`;
-    if (!EMBEDDED_CONTEXT_RE.test(combinedContext)) {
+    const hasSpiDomainContext =
+      EMBEDDED_CONTEXT_RE.test(combinedContext) ||
+      /\b(?:primavera|earned\s+value|evm|schedule\s+performance|project\s+controls|cpi)\b/i.test(
+        combinedContext
+      );
+    if (!hasSpiDomainContext) {
       cleaned = cleaned
         .replace(/\b(?:rest\s+spi)\b/gi, "REST API")
         .replace(/\bspi(?!\s+(?:protocol|bus|interface|communication))\b/gi, "API");

@@ -59,6 +59,38 @@ interface AnswerBody {
   activeProblemContext?: ActiveProblemContext | null;
   history?: Array<{ question: string; answer: string }>;
   knowledgeEntries?: MatchableKnowledgeEntry[];
+  force?: boolean;
+}
+
+const DUPLICATE_QUESTION_WINDOW_MS = 5000;
+const recentQuestionTriggers = new Map<string, number>();
+
+function isDuplicateQuestionWithinWindow(
+  clientKey: string,
+  cleanQuestion: string,
+  nowMs = Date.now()
+): boolean {
+  const normalized = cleanQuestion
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (!normalized) return false;
+
+  if (recentQuestionTriggers.size > 400) {
+    for (const [k, ts] of recentQuestionTriggers.entries()) {
+      if (nowMs - ts > DUPLICATE_QUESTION_WINDOW_MS * 2) {
+        recentQuestionTriggers.delete(k);
+      }
+    }
+  }
+
+  const dedupKey = `${clientKey}::${normalized}`;
+  const prevTs = recentQuestionTriggers.get(dedupKey);
+  if (prevTs !== undefined && nowMs - prevTs < DUPLICATE_QUESTION_WINDOW_MS) {
+    return true;
+  }
+  recentQuestionTriggers.set(dedupKey, nowMs);
+  return false;
 }
 
 function readCleanKey(name: string): string {
@@ -238,6 +270,8 @@ export default async function handler(
   const cleanQuestion = rawQuestion
     ? sanitizePhoneticQuestion(rawQuestion, profileCtx)
     : "";
+  const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
+
   if (!normalizedImage) {
     const backendGate = shouldBackendIgnoreTranscript(cleanQuestion, profileCtx);
     if (backendGate.ignored) {
@@ -252,9 +286,25 @@ export default async function handler(
       );
       return;
     }
-  }
 
-  const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
+    // Block duplicate triggers of the same question within 5 seconds (unless explicitly forced)
+    if (!body.force) {
+      const dedupClientKey = effectiveToken || ip;
+      if (isDuplicateQuestionWithinWindow(dedupClientKey, cleanQuestion)) {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            ok: true,
+            ignored: true,
+            duplicate: true,
+            reason: "duplicate_within_5s",
+          })
+        );
+        return;
+      }
+    }
+  }
   const requiresFirestoreGate = Boolean(
     effectiveToken &&
       !effectiveToken.toUpperCase().startsWith("DEMO-") &&
@@ -347,6 +397,9 @@ export default async function handler(
           ...meta,
           region,
           gateMs,
+          ...(cleanQuestion && cleanQuestion !== rawQuestion
+            ? { repairedQuestion: cleanQuestion }
+            : {}),
         },
       };
     }

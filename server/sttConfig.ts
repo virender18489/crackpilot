@@ -196,6 +196,285 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
       "SAPUI5",
     ],
   },
+  {
+    match: /mobile|ios|android|react\s+native|flutter|swift|kotlin/i,
+    terms: [
+      "React Native",
+      "Flutter",
+      "Dart",
+      "Swift",
+      "SwiftUI",
+      "Kotlin",
+      "Jetpack Compose",
+      "iOS",
+      "Android",
+      "SQLite",
+      "Firebase",
+      "push notifications",
+      "deep linking",
+      "App Store",
+      "Play Store",
+    ],
+  },
+  {
+    match: /system\s+design|distributed\s+systems|hld|lld|architect/i,
+    terms: [
+      "HLD",
+      "LLD",
+      "load balancer",
+      "consistent hashing",
+      "sharding",
+      "CAP theorem",
+      "eventual consistency",
+      "Redis",
+      "Kafka",
+      "CDN",
+      "rate limiter",
+      "circuit breaker",
+      "replication",
+      "microservices",
+      "idempotency",
+    ],
+  },
+  {
+    match: /servicenow|itsm|itom|flow\s+designer|cmdb|snow\b/i,
+    terms: [
+      "ServiceNow",
+      "ITSM",
+      "ITOM",
+      "Flow Designer",
+      "CMDB",
+      "GlideRecord",
+      "GlideAjax",
+      "Business Rules",
+      "Client Scripts",
+      "Script Includes",
+      "MID Server",
+      "Update Sets",
+      "ACL",
+      "SLA",
+      "Discovery",
+      "Service Portal",
+    ],
+  },
+  {
+    match: /vlsi|systemverilog|uvm|rtl|asic|fpga|verification/i,
+    terms: [
+      "VLSI",
+      "SystemVerilog",
+      "UVM",
+      "RTL",
+      "ASIC",
+      "FPGA",
+      "Static Timing Analysis",
+      "STA",
+      "setup time",
+      "hold time",
+      "synthesis",
+      "DFT",
+      "Verilog",
+      "testbench",
+      "clock domain crossing",
+      "CDC",
+      "Lint",
+      "floorplanning",
+    ],
+  },
+  {
+    match: /semiconductor|fabrication|wafer|eda\b|lithography|process\s+engineering/i,
+    terms: [
+      "Semiconductor",
+      "wafer",
+      "fabrication",
+      "photolithography",
+      "EUV",
+      "EDA",
+      "FinFET",
+      "CMOS",
+      "etching",
+      "deposition",
+      "CVD",
+      "PVD",
+      "CMP",
+      "yield",
+      "cleanroom",
+      "metrology",
+      "SPC",
+      "defect density",
+    ],
+  },
+  {
+    match: /data\s+analytics|business\s+intelligence|power\s*bi|tableau|looker/i,
+    terms: [
+      "SQL",
+      "Power BI",
+      "DAX",
+      "Power Query",
+      "Tableau",
+      "KPI",
+      "ETL",
+      "data modeling",
+      "star schema",
+      "snowflake schema",
+      "JOIN",
+      "window functions",
+      "CTE",
+      "cohort analysis",
+      "dashboard",
+    ],
+  },
+  {
+    match: /engineering\s+manager|product\s+engineering\s+management|tech\s+lead/i,
+    terms: [
+      "Engineering Manager",
+      "Tech Lead",
+      "OKR",
+      "roadmap",
+      "RFC",
+      "sprint velocity",
+      "architecture review",
+      "incident postmortem",
+      "SLA",
+      "SLO",
+      "hiring",
+      "mentorship",
+      "stakeholder alignment",
+      "tech debt",
+    ],
+  },
+  {
+    match: /hubspot|hubl|marketing\s+hub|sales\s+hub|revops/i,
+    isNonIt: true,
+    terms: [
+      "HubSpot",
+      "HubL",
+      "Marketing Hub",
+      "Sales Hub",
+      "Service Hub",
+      "CMS Hub",
+      "CRM",
+      "workflows",
+      "lead scoring",
+      "attribution",
+      "RevOps",
+      "pipeline",
+      "lifecycle stages",
+      "webhooks",
+      "sequences",
+    ],
+  },
+  {
+    match: /oracle\s+fusion|fusion\s+finance|general\s+ledger|subledger|otbi|fbdi|\berp\b/i,
+    isNonIt: true,
+    terms: [
+      "Oracle Fusion",
+      "ERP",
+      "General Ledger",
+      "GL",
+      "Accounts Payable",
+      "AP",
+      "Accounts Receivable",
+      "AR",
+      "Fixed Assets",
+      "FA",
+      "Cash Management",
+      "Subledger Accounting",
+      "SLA",
+      "FBDI",
+      "OTBI",
+      "BI Publisher",
+      "Procure to Pay",
+      "Order to Cash",
+      "Chart of Accounts",
+      "Intercompany",
+    ],
+  },
+  {
+    match: /primavera|planning\s*&\s*schedule|schedule\s+engineering|ms\s+project|project\s+controls|wbs/i,
+    isNonIt: true,
+    terms: [
+      "Primavera P6",
+      "MS Project",
+      "Project Controls",
+      "WBS",
+      "Critical Path",
+      "CPM",
+      "Earned Value",
+      "EVM",
+      "SPI",
+      "CPI",
+      "baseline",
+      "float",
+      "S-curve",
+      "resource leveling",
+      "delay analysis",
+      "Gantt chart",
+      "lookahead schedule",
+      "milestone",
+    ],
+  },
+  {
+    match: /\bbpo\b|teleperformance|voice\/non-voice|customer\s+experience|call\s+center|technical\s*&\s*customer\s+support/i,
+    isNonIt: true,
+    terms: [
+      "Teleperformance",
+      "BPO",
+      "CSAT",
+      "NPS",
+      "AHT",
+      "FCR",
+      "SLA",
+      "escalation",
+      "voice support",
+      "non-voice",
+      "ticket triage",
+      "de-escalation",
+      "QA audit",
+      "CRM",
+      "Zendesk",
+      "Salesforce",
+      "adherence",
+      "shrinkage",
+    ],
+  },
+  {
+    match: /\bkpo\b|knowledge\s+process|market\s+research|legal\s+analytics|equity\s+research/i,
+    isNonIt: true,
+    terms: [
+      "KPO",
+      "Market Research",
+      "Financial Analytics",
+      "Legal Analytics",
+      "Due Diligence",
+      "Equity Research",
+      "Valuation",
+      "DCF",
+      "Benchmarking",
+      "Competitive Intelligence",
+      "Primary Research",
+      "Secondary Research",
+      "Contract Review",
+      "SLA",
+      "Data Synthesis",
+    ],
+  },
+  {
+    match: /general\s+interview|cross-domain|aptitude|leadership\s*&\s*communication/i,
+    isNonIt: true,
+    terms: [
+      "STAR method",
+      "leadership",
+      "communication",
+      "stakeholder management",
+      "conflict resolution",
+      "problem solving",
+      "prioritization",
+      "teamwork",
+      "time management",
+      "ownership",
+      "adaptability",
+    ],
+  },
   // Non-IT Domain Vocab Groups
   {
     match: /finance|financial|accountant|accounting|audit|tax|banking|investment|cfa|cpa|bookkeep|treasury|fp&a|business\s+analyst/i,
@@ -369,7 +648,8 @@ const ROLE_VOCAB_GROUPS: ReadonlyArray<{
   },
 ];
 
-const KNOWN_TECH_DICTIONARY = new Set([
+const KNOWN_DOMAIN_DICTIONARY = new Set([
+  // IT & Engineering terms
   "react", "reactjs", "nextjs", "vue", "angular", "svelte", "javascript", "typescript",
   "html", "css", "scss", "sass", "tailwind", "bootstrap", "redux", "zustand", "mobx",
   "webpack", "vite", "babel", "eslint", "jest", "cypress", "playwright", "vitest",
@@ -386,7 +666,20 @@ const KNOWN_TECH_DICTIONARY = new Set([
   "usecontext", "useref", "virtualdom", "hydration", "memoization", "debounce", "throttle",
   "indexing", "sharding", "partitioning", "replication", "caching", "pagination",
   "pyspark", "pandas", "numpy", "airflow", "snowflake", "databricks", "bigquery",
-  "abap", "idoc", "bapi", "odata", "fiori", "sapui5",
+  "abap", "idoc", "bapi", "odata", "fiori", "sapui5", "pytorch", "tensorflow", "flutter",
+  "kotlin", "swift", "swiftui", "servicenow", "itsm", "itom", "cmdb", "gliderecord",
+  "vlsi", "systemverilog", "verilog", "uvm", "rtl", "asic", "fpga", "semiconductor",
+  "wafer", "lithography", "finfet", "cmos", "tableau", "dax", "powerbi",
+  // Non-IT, Business, Finance, HR, Sales, BPO, KPO, Planning, Healthcare terms
+  "ebitda", "gaap", "ifrs", "ledger", "reconciliation", "accrual", "amortization",
+  "depreciation", "valuation", "taxation", "audit", "compliance", "treasury", "oracle",
+  "fusion", "subledger", "fbdi", "otbi", "primavera", "gantt", "baseline", "wbs",
+  "milestone", "hubspot", "hubl", "salesforce", "zendesk", "freshdesk", "revops",
+  "pipeline", "quota", "meddic", "upselling", "churn", "retention", "teleperformance",
+  "bpo", "kpo", "csat", "nps", "aht", "fcr", "sla", "escalation", "onboarding",
+  "attrition", "payroll", "recruiting", "sourcing", "workday", "greenhouse",
+  "hipaa", "ehr", "emr", "triage", "pharmacology", "clinical", "procurement",
+  "logistics", "inventory", "kanban", "scrum", "agile", "benchmarking", "research",
 ]);
 
 const ACRONYM_IGNORE = new Set([
@@ -419,9 +712,9 @@ function extractTechnicalTermsFromDocument(docText: string, maxExtracted = 28): 
     found.push(cleaned);
   };
 
-  // 1. Dotted/slashed/special tech tokens (Next.js, Node.js, CI/CD, S/4HANA, C++, C#, REST API)
+  // 1. Dotted/slashed/special multi-word domain tokens (IT & Non-IT)
   const specialMatches = text.match(
-    /\b(?:[A-Za-z][A-Za-z0-9]*\.[jJ][sS]|[A-Z]{2,5}\/[A-Z0-9]{2,6}|C\+\+|C#|S\/4HANA|REST\s+API|Virtual\s+DOM|Real\s+DOM|React\s+Native|Spring\s+Boot|Tailwind\s+CSS|GitHub\s+Actions|Google\s+Cloud)\b/g
+    /\b(?:[A-Za-z][A-Za-z0-9]*\.[jJ][sS]|[A-Z]{2,5}\/[A-Z0-9]{2,6}|C\+\+|C#|S\/4HANA|REST\s+API|Virtual\s+DOM|Real\s+DOM|React\s+Native|Spring\s+Boot|Tailwind\s+CSS|GitHub\s+Actions|Google\s+Cloud|Power\s+BI|Oracle\s+Fusion|Primavera\s+P6|MS\s+Project|Flow\s+Designer|Earned\s+Value|Critical\s+Path|General\s+Ledger|Accounts\s+Payable|Accounts\s+Receivable|Fixed\s+Assets|Cash\s+Management|Market\s+Research|Due\s+Diligence|STAR\s+Method)\b/gi
   );
   if (specialMatches) {
     for (const m of specialMatches) {
@@ -430,7 +723,7 @@ function extractTechnicalTermsFromDocument(docText: string, maxExtracted = 28): 
     }
   }
 
-  // 2. CamelCase / PascalCase identifiers (useEffect, TypeScript, GraphQL, PostgreSQL, FastAPI)
+  // 2. CamelCase / PascalCase identifiers (useEffect, TypeScript, GraphQL, ServiceNow, HubSpot, SystemVerilog)
   const camelMatches = text.match(
     /\b(?:use[A-Z][a-zA-Z0-9]+|[A-Z][a-z]+[A-Z][a-zA-Z0-9]+|[a-z]+[A-Z][a-zA-Z0-9]+)\b/g
   );
@@ -441,7 +734,7 @@ function extractTechnicalTermsFromDocument(docText: string, maxExtracted = 28): 
     }
   }
 
-  // 3. Technical acronyms (SQL, JOIN, CORS, DOM, SSR, CSR, JWT, AWS, API, HTML, CSS)
+  // 3. Domain acronyms (SQL, ERP, GL, AP, AR, WBS, EVM, ITSM, CMDB, UVM, RTL, ASIC, FPGA, BPO, KPO, CSAT, AHT, EBITDA, KYC, HIPAA)
   const acronymMatches = text.match(/\b[A-Z]{2,6}\b/g);
   if (acronymMatches) {
     for (const m of acronymMatches) {
@@ -452,12 +745,12 @@ function extractTechnicalTermsFromDocument(docText: string, maxExtracted = 28): 
     }
   }
 
-  // 4. Dictionary tech terms mentioned anywhere in Resume or JD
+  // 4. Dictionary IT & Non-IT domain terms mentioned anywhere in Resume or JD
   const words = text.split(/[^a-zA-Z0-9.+#/-]+/);
   for (const rawWord of words) {
     const cleaned = cleanCandidateTerm(rawWord);
     if (!cleaned) continue;
-    if (KNOWN_TECH_DICTIONARY.has(cleaned.toLowerCase())) {
+    if (KNOWN_DOMAIN_DICTIONARY.has(cleaned.toLowerCase())) {
       add(cleaned);
       if (found.length >= maxExtracted) return found;
     }
@@ -579,7 +872,7 @@ function getFileExtension(mimeType: string): string {
   return "webm";
 }
 
-const PRIORITY_KEYWORD_BOOSTS: ReadonlyArray<readonly [string, number]> = [
+const PRIORITY_IT_KEYWORD_BOOSTS: ReadonlyArray<readonly [string, number]> = [
   ["Python", 4],
   ["Node.js", 4],
   ["Next.js", 4],
@@ -593,21 +886,46 @@ const PRIORITY_KEYWORD_BOOSTS: ReadonlyArray<readonly [string, number]> = [
   ["AWS", 3],
 ];
 
+function isPureNonItSttProfile(profile?: SttProfileContext): boolean {
+  const combined = `${profile?.role || ""} ${profile?.skills || ""}`.trim();
+  if (!combined) return false;
+  let matchedIt = false;
+  let matchedNonIt = false;
+  for (const group of ROLE_VOCAB_GROUPS) {
+    if (group.match.test(combined)) {
+      if (group.isNonIt) matchedNonIt = true;
+      else matchedIt = true;
+    }
+  }
+  return matchedNonIt && !matchedIt;
+}
+
 function appendDeepgramNova2Keywords(
   params: URLSearchParams,
   profile?: SttProfileContext
 ): void {
   const seen = new Set<string>();
-  for (const [term, boost] of PRIORITY_KEYWORD_BOOSTS) {
-    seen.add(term.toLowerCase());
-    params.append("keywords", `${term}:${boost}`);
-  }
   const profileTerms = extractDynamicTechKeyterms(profile, 60);
-  for (const term of profileTerms) {
+
+  // Dynamically prioritize the active Target Role, Core Skills, and Resume keywords FIRST
+  // (both IT and Non-IT domains get top boost weight instead of hardcoded JS defaults).
+  for (let i = 0; i < profileTerms.length; i++) {
+    const term = profileTerms[i];
     const key = term.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    params.append("keywords", `${term}:3`);
+    const boost = i < 15 ? 4 : 3;
+    params.append("keywords", `${term}:${boost}`);
+  }
+
+  // Only append generic IT fallback keywords when profile is IT or unspecified (never Non-IT)
+  if (!isPureNonItSttProfile(profile)) {
+    for (const [term, boost] of PRIORITY_IT_KEYWORD_BOOSTS) {
+      const key = term.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      params.append("keywords", `${term}:${boost}`);
+    }
   }
 }
 

@@ -42,6 +42,7 @@ import {
   EXPERIENCE_LEVELS,
   PROGRAMMING_LANGUAGES,
   QUICK_ROLE_TABS,
+  ROLE_SEARCH_ALIASES,
   TARGET_JOB_ROLES,
   getSuggestedSkillsForRole,
   hasSkillInCsv,
@@ -1459,7 +1460,8 @@ export function Dashboard({
                       }
                     }}
                     placeholder="Select specialization..."
-                    searchPlaceholder="Search 31 roles (e.g. SAP, Frontend, DevOps, Healthcare)..."
+                    searchPlaceholder={`Search ${TARGET_JOB_ROLES.length} roles (e.g. Oracle ERP, Primavera, Teleperformance, DevOps)...`}
+                    searchAliases={ROLE_SEARCH_ALIASES}
                     searchable
                   />
 

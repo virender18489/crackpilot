@@ -3282,3 +3282,158 @@ export async function getFirestoreAgentAppVersionInfo(params: {
     return null;
   }
 }
+
+// =========================================================================
+// Account Brute-Force Login Lockout Persistence (users, agents, super_admin)
+// =========================================================================
+export interface FirestoreAccountLockoutState {
+  failedLoginAttempts: number;
+  lastFailedLoginAt: number;
+  lockedUntil: number;
+  unlockTokenHash: string | null;
+  unlockTokenExpiresAt: number;
+}
+
+const ACCOUNT_LOCKOUTS_COLLECTION = "account_lockouts";
+
+function lockoutDocKey(scope: "user" | "agent" | "admin", identifier: string): string {
+  const clean = String(identifier || "").trim().toLowerCase();
+  const safeId = clean.replace(/[^a-z0-9@._-]/g, "_").slice(0, 120) || "unknown";
+  return `${scope}_${safeId}`;
+}
+
+export async function getFirestoreAccountLockoutState(
+  scope: "user" | "agent" | "admin",
+  identifier: string
+): Promise<FirestoreAccountLockoutState | null> {
+  const firestore = getDb();
+  if (!firestore) return null;
+  const cleanId = String(identifier || "").trim().toLowerCase();
+  if (!cleanId) return null;
+
+  try {
+    let data: Record<string, unknown> | null = null;
+    if (scope === "admin") {
+      const snap = await firestore
+        .collection(CONFIG_COLLECTION)
+        .doc(SUPER_ADMIN_DOC_ID)
+        .get();
+      if (snap.exists) data = snap.data() as Record<string, unknown>;
+    } else if (scope === "agent") {
+      const snap = await firestore
+        .collection(ADMIN_AGENTS_COLLECTION)
+        .where("email", "==", cleanId)
+        .limit(1)
+        .get();
+      if (!snap.empty) {
+        data = snap.docs[0].data() as Record<string, unknown>;
+      }
+    } else {
+      const wsSnap = await firestore
+        .collection(WORKSPACE_USERS_COLLECTION)
+        .doc(cleanId)
+        .get();
+      if (wsSnap.exists) {
+        data = wsSnap.data() as Record<string, unknown>;
+      }
+    }
+
+    if (!data || typeof data.failedLoginAttempts !== "number") {
+      const fallbackSnap = await firestore
+        .collection(ACCOUNT_LOCKOUTS_COLLECTION)
+        .doc(lockoutDocKey(scope, cleanId))
+        .get();
+      if (fallbackSnap.exists) {
+        data = fallbackSnap.data() as Record<string, unknown>;
+      }
+    }
+
+    if (!data) return null;
+    return {
+      failedLoginAttempts:
+        typeof data.failedLoginAttempts === "number" ? data.failedLoginAttempts : 0,
+      lastFailedLoginAt:
+        typeof data.lastFailedLoginAt === "number" ? data.lastFailedLoginAt : 0,
+      lockedUntil:
+        typeof data.lockedUntil === "number" ? data.lockedUntil : 0,
+      unlockTokenHash:
+        typeof data.unlockTokenHash === "string" ? data.unlockTokenHash : null,
+      unlockTokenExpiresAt:
+        typeof data.unlockTokenExpiresAt === "number" ? data.unlockTokenExpiresAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveFirestoreAccountLockoutState(params: {
+  scope: "user" | "agent" | "admin";
+  identifier: string;
+  failedLoginAttempts: number;
+  lastFailedLoginAt: number;
+  lockedUntil: number;
+  unlockTokenHash: string | null;
+  unlockTokenExpiresAt: number;
+}): Promise<boolean> {
+  const firestore = getDb();
+  if (!firestore) return false;
+  const cleanId = String(params.identifier || "").trim().toLowerCase();
+  if (!cleanId) return false;
+
+  const patch: Record<string, unknown> = {
+    failedLoginAttempts: params.failedLoginAttempts,
+    lastFailedLoginAt: params.lastFailedLoginAt,
+    lockedUntil: params.lockedUntil,
+    unlockTokenHash: params.unlockTokenHash,
+    unlockTokenExpiresAt: params.unlockTokenExpiresAt,
+    lockoutUpdatedAt: new Date().toISOString(),
+  };
+
+  try {
+    await firestore
+      .collection(ACCOUNT_LOCKOUTS_COLLECTION)
+      .doc(lockoutDocKey(params.scope, cleanId))
+      .set({ scope: params.scope, identifier: cleanId, ...patch }, { merge: true });
+
+    if (params.scope === "admin") {
+      await firestore
+        .collection(CONFIG_COLLECTION)
+        .doc(SUPER_ADMIN_DOC_ID)
+        .set(patch, { merge: true });
+    } else if (params.scope === "agent") {
+      const snap = await firestore
+        .collection(ADMIN_AGENTS_COLLECTION)
+        .where("email", "==", cleanId)
+        .limit(1)
+        .get();
+      if (!snap.empty) {
+        await snap.docs[0].ref.set(patch, { merge: true });
+      }
+    } else {
+      await firestore
+        .collection(WORKSPACE_USERS_COLLECTION)
+        .doc(cleanId)
+        .set(patch, { merge: true });
+    }
+    return true;
+  } catch (err) {
+    console.warn("[Crackpilot Firebase] saveFirestoreAccountLockoutState failed:", err);
+    return false;
+  }
+}
+
+export async function clearFirestoreAccountLockout(
+  scope: "user" | "agent" | "admin",
+  identifier: string
+): Promise<boolean> {
+  return saveFirestoreAccountLockoutState({
+    scope,
+    identifier,
+    failedLoginAttempts: 0,
+    lastFailedLoginAt: 0,
+    lockedUntil: 0,
+    unlockTokenHash: null,
+    unlockTokenExpiresAt: 0,
+  });
+}
+
