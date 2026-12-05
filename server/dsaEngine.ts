@@ -320,7 +320,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       : "Detailed Explanation (In-Depth Human Answer)";
 
   const contextNotes: string[] = [
-    `STRICT FIRST-PERSON CANDIDATE VOICE & INTERVIEW GUARDRAIL: Speak 100% as the job candidate in first person ("I", "I use", "I can use", "I usually implement", "In my experience"). NEVER use second-person advisory phrasing ("You can use...", "You should...", "You need to...", "If you want to..."). If the input is household chatter, personal talk, vegetables, electricity, weather, casual gossip, or garbled non-interview noise, DO NOT invent a tech answer — output ONLY this exact sentence: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`,
+    `UNIVERSAL SPOKEN CANDIDATE VOICE: Speak strictly in first person ("I", "In my experience", "Usually I", "The way I approach this") using simple, warm, everyday spoken English across whatever field or industry the question belongs to. NEVER use second-person advice ("You should...", "You can..."), textbook definitions ("[Term] stands for...", "[Term] is defined as..."), or AI filler ("Great question", "Certainly", "In today's fast-paced world"). Silently understand minor speech-to-text phonetic slips from context without mentioning typos or transcription errors. If the input is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`,
     langRule,
   ];
 
@@ -332,19 +332,19 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     contextNotes.push(CODE_CREATION_TWO_PART_RULES);
   } else if (threeWayComparison) {
     contextNotes.push(
-      'Delivery style: Contrast all three clearly in 2 to 3 natural first-person spoken sentences ("I use...", "I choose..."). Skip robotic templates, buzzwords, or filler.'
+      'Delivery style: Contrast all three clearly in 2 to 3 natural, everyday first-person spoken sentences ("Usually I...", "The way I approach this..."). Keep wording simple and conversational with zero textbook definitions or AI filler.'
     );
   } else if (comparisonMode) {
     contextNotes.push(
-      'Delivery style: Highlight the practical difference in 2 to 3 natural first-person spoken sentences ("I use...", "In my projects..."). Zero textbook formulas, second-person phrasing, or robotic filler.'
+      'Delivery style: Explain the practical difference in 2 to 3 natural, everyday first-person spoken sentences ("In my experience...", "Usually I..."). Keep wording simple and conversational with zero textbook definitions, second-person phrasing, or AI filler.'
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     contextNotes.push(
-      'Delivery style: Reply in 2 to 3 crisp, confident first-person spoken sentences (about 35 to 60 words). Never use "you can use" / "you should" or robotic AI openers.'
+      'Delivery style: Reply in 2 to 3 crisp, natural, easy-to-speak first-person sentences using plain everyday words. Zero textbook definitions, second-person advice, or AI openers.'
     );
   } else {
     contextNotes.push(
-      'Delivery style: Reply in 3 natural first-person spoken sentences (about 50 to 75 words) with one concrete real-world detail from my experience. Zero second-person phrasing, robotic filler, or buzzwords.'
+      'Delivery style: Reply in 3 natural, easy-to-speak first-person sentences grounded in real-world experience using plain everyday words. Zero textbook definitions, second-person advice, or AI openers.'
     );
   }
 

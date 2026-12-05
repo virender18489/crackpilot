@@ -7,7 +7,7 @@
  * WITHOUT creating a Q&A card, calling the LLM, or deducting prompt credits.
  */
 
-export const INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS = 2200; // 2.2 seconds extra wait for hanging sentences
+export const INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS = 1500; // 1.5s Universal Sentence Completeness Buffer
 export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
   "Not an interview question — I don't have an answer for casual or off-topic conversation.";
 
@@ -951,8 +951,8 @@ export function hasTrailingIncompleteWord(text: string): boolean {
   const cleaned = normalizeSpaces(text);
   if (!cleaned) return false;
 
-  // Explicit trailing ellipsis ("What is...", "How can we…") always indicates unfinished speech
-  if (/(?:\.{2,}|…)\s*$/.test(cleaned)) {
+  // Explicit trailing ellipsis or mid-clause punctuation (",", ";", ":", "—", "-") indicates unfinished speech
+  if (/(?:\.{2,}|…|[,;:\u2014-])\s*$/.test(cleaned)) {
     return true;
   }
 
@@ -1036,8 +1036,9 @@ export function isOffTopicHouseholdQuestion(
 }
 
 /**
- * Checks whether a non-chatter utterance carries genuine interview question,
- * coding/design task, or technical problem-statement intent.
+ * Universal, domain-agnostic check for whether a non-chatter, non-household
+ * utterance carries genuine interview question or prompt intent across ANY field
+ * (HR, Sales, Finance, Marketing, Operations, Healthcare, Engineering, Management).
  */
 export function hasInterviewQuestionIntent(
   text: string,
@@ -1046,7 +1047,7 @@ export function hasInterviewQuestionIntent(
   const cleaned = normalizeSpaces(text);
   if (!cleaned) return false;
 
-  // Explicit question mark on non-casual text with sufficient content
+  // Explicit question mark on non-casual, non-household text
   if (cleaned.includes("?")) {
     return true;
   }
@@ -1058,7 +1059,13 @@ export function hasInterviewQuestionIntent(
   }
 
   const words = extractMeaningfulWords(cleaned);
-  if (words.length >= 4 && containsTechnicalOrProfileTerm(words, profile)) {
+  if (words.length >= 4) {
+    // Universal domain-agnostic rule: any 4+ word non-chatter, non-household spoken prompt
+    // (behavioral, sales, HR, finance, clinical, operations, engineering, etc.) is valid.
+    return true;
+  }
+
+  if (words.length >= 3 && containsTechnicalOrProfileTerm(words, profile)) {
     return true;
   }
 
@@ -1066,12 +1073,12 @@ export function hasInterviewQuestionIntent(
 }
 
 /**
- * Strict Question & Intent Gate.
+ * Universal Question & Sentence Completeness Gate.
  *
  * - Pass `isFinalAfterWait: false` on the initial speech pause so incomplete
- *   hanging fragments like `"How can we create"` return `action: "wait_incomplete"`
- *   with `extraWaitMs: 2200` (2.2s extra wait).
- * - Pass `isFinalAfterWait: true` after the 2.2s extra wait expires OR on the
+ *   hanging fragments or `< 3` word chunks return `action: "wait_incomplete"`
+ *   with `extraWaitMs: 1500` (1.5s merge buffer) to combine seamlessly with the next segment.
+ * - Pass `isFinalAfterWait: true` after the 1.5s merge buffer expires OR on the
  *   backend `/api/incoming-question` safety layer so abandoned fragments are
  *   silently discarded (`action: "ignore"`).
  */
@@ -1101,8 +1108,11 @@ export function evaluateQuestionGate(
   const wordCount = meaningfulWords.length;
   const trailingIncomplete = hasTrailingIncompleteWord(cleanedText);
 
-  // 1. Always discard casual room chatter, greetings, call checks, and duration remarks
-  if (isCasualBackgroundChatter(cleanedText)) {
+  // 1. Always discard casual room chatter, mic checks, greetings, and household off-topic talk
+  if (
+    isCasualBackgroundChatter(cleanedText) ||
+    isOffTopicHouseholdQuestion(cleanedText, profile)
+  ) {
     return {
       action: "ignore",
       reason: "casual_chatter",
@@ -1113,10 +1123,9 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 2. Trailing incomplete word / ellipsis check ("How can we create", "What is...")
+  // 2. Trailing incomplete word / mid-clause punctuation check ("Difference between", "What is...", "Tell me about the")
   if (trailingIncomplete) {
     if (!isFinalAfterWait) {
-      // Wait an additional 2.2 seconds for the speaker to finish the thought
       return {
         action: "wait_incomplete",
         reason: "trailing_incomplete",
@@ -1126,7 +1135,6 @@ export function evaluateQuestionGate(
         extraWaitMs: INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
       };
     }
-    // Speaker abandoned the incomplete fragment -> silently discard
     return {
       action: "ignore",
       reason: "trailing_incomplete",
@@ -1137,21 +1145,14 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 3. Minimum Complete-Thought Requirement:
-  // Fragments with < 4 meaningful words MUST contain a genuine interview/technical/profile
-  // topic (e.g., "Explain React", "What is SQL?", "Redux vs Context") — never pass short
-  // casual phrases like "Not a fan?", "Did you get it?", or "Are you sure?" just for having "?".
-  if (wordCount < 4) {
-    const hasTopic = containsTechnicalOrProfileTerm(meaningfulWords, profile);
-    const isExplicitComparison = /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText);
-    const isExplicitShortInterviewQuestion =
-      wordCount >= 2 &&
-      hasTopic &&
-      (cleanedText.includes("?") ||
-        SHORT_COMMAND_STARTERS.test(cleanedText) ||
-        wordCount === 3);
+  // 3. Universal < 3 words Sentence Completeness Buffer:
+  // Hold short 1–2 word fragments in the 1.5s merge buffer unless they carry clear standalone intent.
+  if (wordCount < 3) {
+    const hasStandaloneIntent =
+      wordCount === 2 &&
+      (cleanedText.includes("?") || SHORT_COMMAND_STARTERS.test(cleanedText));
 
-    if (isExplicitShortInterviewQuestion || (wordCount >= 3 && isExplicitComparison)) {
+    if (hasStandaloneIntent) {
       return {
         action: "allow",
         reason: "valid_short_technical_command",
@@ -1159,6 +1160,17 @@ export function evaluateQuestionGate(
         meaningfulWordCount: wordCount,
         hasTrailingIncomplete: false,
         extraWaitMs: 0,
+      };
+    }
+
+    if (!isFinalAfterWait) {
+      return {
+        action: "wait_incomplete",
+        reason: "too_short",
+        cleanedText,
+        meaningfulWordCount: wordCount,
+        hasTrailingIncomplete: false,
+        extraWaitMs: INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
       };
     }
 
@@ -1172,7 +1184,49 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 4. Genuine question / task / technical problem-statement intent check
+  // 4. Complete 3-word prompts across ANY domain (e.g. "Explain sales funnel", "What is EBITDA?", "KPI vs OKR")
+  if (wordCount === 3) {
+    const isExplicitComparison = /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText);
+    const hasClearPromptIntent =
+      cleanedText.includes("?") ||
+      SHORT_COMMAND_STARTERS.test(cleanedText) ||
+      isExplicitComparison ||
+      QUESTION_OR_TASK_PATTERNS.some((p) => p.test(cleanedText)) ||
+      containsTechnicalOrProfileTerm(meaningfulWords, profile);
+
+    if (hasClearPromptIntent) {
+      return {
+        action: "allow",
+        reason: "valid_question",
+        cleanedText,
+        meaningfulWordCount: wordCount,
+        hasTrailingIncomplete: false,
+        extraWaitMs: 0,
+      };
+    }
+
+    if (!isFinalAfterWait) {
+      return {
+        action: "wait_incomplete",
+        reason: "too_short",
+        cleanedText,
+        meaningfulWordCount: wordCount,
+        hasTrailingIncomplete: false,
+        extraWaitMs: INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+      };
+    }
+
+    return {
+      action: "ignore",
+      reason: "no_interview_intent",
+      cleanedText,
+      meaningfulWordCount: wordCount,
+      hasTrailingIncomplete: false,
+      extraWaitMs: 0,
+    };
+  }
+
+  // 5. Universal >= 4 words interview question/prompt check (all domains worldwide)
   if (!hasInterviewQuestionIntent(cleanedText, profile)) {
     return {
       action: "ignore",

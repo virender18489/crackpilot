@@ -16,7 +16,10 @@ export type DashboardTab =
   | "billing"
   | "agent"
   | "password"
-  | "support";
+  | "settings"
+  | "support"
+  | "demo"
+  | "review";
 
 export type UserRole = "user" | "admin" | "agent" | "employee";
 
@@ -577,6 +580,73 @@ export interface MonthlyMetricPoint {
   earnings: number;
   registrations: number;
 }
+
+// =========================================================================
+// Session Reviews & Demo Bookings
+// =========================================================================
+
+export type ExperienceRating = "Excellent" | "Good" | "Average" | "Poor";
+export type ResponseSpeedUnit = "ms" | "s";
+
+export interface SessionReviewRecord {
+  id: string;
+  uid: string;
+  displayName: string;
+  userEmail: string;
+  roleTitle: string;
+  headline: string;
+  experienceRating: ExperienceRating;
+  helpfulnessStars: number;
+  accuracyStars: number;
+  responseSpeedValue: number;
+  responseSpeedUnit: ResponseSpeedUnit;
+  comment: string;
+  showOnHomepage: boolean;
+  isApproved: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface PublicReviewCard {
+  id: string;
+  displayName: string;
+  roleTitle: string;
+  headline: string;
+  experienceRating: ExperienceRating;
+  helpfulnessStars: number;
+  accuracyStars: number;
+  averageStars: number;
+  responseSpeedValue: number;
+  responseSpeedUnit: ResponseSpeedUnit;
+  comment: string;
+  createdAt: string;
+}
+
+export type DemoBookingStatus =
+  | "PENDING"
+  | "CONFIRMED"
+  | "COMPLETED"
+  | "CANCELLED";
+export type DemoConnectChannel = "Google Meet" | "WhatsApp";
+export type DemoPreferredLanguage = "English" | "Hindi";
+
+export interface DemoBookingRecord {
+  id: string;
+  uid: string;
+  userName: string;
+  userEmail: string;
+  preferredDate: string; // YYYY-MM-DD
+  timeSlot: string;
+  connectThrough: DemoConnectChannel;
+  phone: string;
+  preferredLanguage: DemoPreferredLanguage;
+  notes: string;
+  status: DemoBookingStatus;
+  meetingLink: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 
 
 

@@ -93,6 +93,15 @@ import {
   processRepeatRechargeRenewal,
   registerEligibleCrackpilotCustomer,
 } from "../server/referralPortalStore.ts";
+import {
+  cascadeDeleteUserAccount,
+  createDemoBooking,
+  createSessionReview,
+  listPublicHomepageReviews,
+  listUserDemoBookings,
+  listUserReviews,
+  resolveAuthenticatedCaller,
+} from "../server/engagementStore.ts";
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   const existing = (req as IncomingMessage & { body?: unknown }).body;
@@ -1588,6 +1597,250 @@ export default async function handler(
       res.end(JSON.stringify({ ok: true, ticket: result.ticket }));
       return;
     }
+  }
+
+  // =========================================================================
+  // Session Reviews (/api/reviews)
+  // =========================================================================
+  if (route === "reviews") {
+    if (method === "GET" && url.searchParams.get("public") === "true") {
+      try {
+        const payload = await listPublicHomepageReviews();
+        res.setHeader(
+          "Cache-Control",
+          "public, max-age=30, stale-while-revalidate=60"
+        );
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, ...payload }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to load reviews.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "GET") {
+      const caller = await resolveAuthenticatedCaller(req);
+      if (!caller) {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
+        return;
+      }
+      try {
+        const reviews = await listUserReviews(caller.uid, caller.email);
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, reviews }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to load your reviews.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "POST") {
+      const rl = checkRateLimit(`reviews:${ip}`, 15, 60_000);
+      if (!rl.allowed) {
+        res.statusCode = 429;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: "Too many review submissions. Please wait a moment.",
+          })
+        );
+        return;
+      }
+      const caller = await resolveAuthenticatedCaller(req);
+      if (!caller) {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
+        return;
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        body = await readJsonBody<Record<string, unknown>>(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      try {
+        const result = await createSessionReview(caller, body);
+        if (!result.ok) {
+          res.statusCode = result.status;
+          res.end(JSON.stringify({ ok: false, error: result.error }));
+          return;
+        }
+        res.statusCode = 201;
+        res.end(JSON.stringify({ ok: true, review: result.review }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to submit review.",
+          })
+        );
+      }
+      return;
+    }
+  }
+
+  // =========================================================================
+  // Demo Bookings (/api/demo-bookings)
+  // =========================================================================
+  if (route === "demo-bookings") {
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
+      return;
+    }
+
+    if (method === "GET") {
+      try {
+        const bookings = await listUserDemoBookings(caller.uid, caller.email);
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, bookings }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Failed to load demo bookings.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "POST") {
+      const rl = checkRateLimit(`demo:${ip}`, 10, 60_000);
+      if (!rl.allowed) {
+        res.statusCode = 429;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error: "Too many booking requests. Please wait a moment.",
+          })
+        );
+        return;
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        body = await readJsonBody<Record<string, unknown>>(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      try {
+        const result = await createDemoBooking(caller, body);
+        if (!result.ok) {
+          res.statusCode = result.status;
+          res.end(JSON.stringify({ ok: false, error: result.error }));
+          return;
+        }
+        res.statusCode = 201;
+        res.end(JSON.stringify({ ok: true, booking: result.booking }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to schedule demo.",
+          })
+        );
+      }
+      return;
+    }
+  }
+
+  // =========================================================================
+  // Cascading Account Deletion (/api/account/delete)
+  // =========================================================================
+  if (route === "account/delete" && (method === "POST" || method === "DELETE")) {
+    const rl = checkRateLimit(`acct-del:${ip}`, 5, 60_000);
+    if (!rl.allowed) {
+      res.statusCode = 429;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: "Too many deletion attempts. Please wait a moment.",
+        })
+      );
+      return;
+    }
+
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
+      return;
+    }
+
+    let body: { confirmation?: string } = {};
+    try {
+      body = await readJsonBody<{ confirmation?: string }>(req);
+    } catch {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+      return;
+    }
+
+    if (String(body.confirmation || "").trim() !== "DELETE") {
+      res.statusCode = 400;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: 'Please type "DELETE" exactly to confirm permanent account deletion.',
+        })
+      );
+      return;
+    }
+
+    try {
+      const result = await cascadeDeleteUserAccount(caller);
+      res.setHeader(
+        "Set-Cookie",
+        buildWorkspaceClearCookieHeader(isHttpsRequest(req))
+      );
+      appLog("warn", "account_deleted", {
+        email: caller.email,
+        deletedCollections: result.deletedCollections,
+        firebaseAuthDeleted: result.firebaseAuthDeleted,
+      });
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, deleted: true, ...result }));
+    } catch (err) {
+      res.statusCode = 500;
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to delete your account.",
+        })
+      );
+    }
+    return;
   }
 
   res.statusCode = 404;

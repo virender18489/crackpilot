@@ -59,6 +59,13 @@ import {
   verifyAdminCredentialsWithFirestore,
 } from "../server/adminPasswordResetService.ts";
 import {
+  deleteReviewAdmin,
+  listAllDemoBookingsForAdmin,
+  listAllReviewsForAdmin,
+  updateDemoBookingAdmin,
+  updateReviewModerationAdmin,
+} from "../server/engagementStore.ts";
+import {
   flushReferralPortalStore,
   hydrateReferralPortalStore,
   processRepeatRechargeRenewal,
@@ -1166,6 +1173,152 @@ export default async function handler(
       }
       res.statusCode = 200;
       res.end(JSON.stringify({ ok: true, release: saved.release }));
+      return;
+    }
+  }
+
+  // =========================================================================
+  // Super Admin Customer Reviews Moderation (/api/admin/reviews)
+  // =========================================================================
+  if (segments[0] === "reviews") {
+    if (method === "GET") {
+      if (!requireAdmin(req, res, false)) return;
+      try {
+        const reviews = await listAllReviewsForAdmin();
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, reviews }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to load reviews.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "PATCH" && segments[1]) {
+      if (!requireAdmin(req, res, true)) return;
+      let body: { showOnHomepage?: boolean; isApproved?: boolean } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      try {
+        const updated = await updateReviewModerationAdmin(
+          decodeURIComponent(segments[1]),
+          body
+        );
+        if (!updated.ok) {
+          res.statusCode = updated.status;
+          res.end(JSON.stringify({ ok: false, error: updated.error }));
+          return;
+        }
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, review: updated.review }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to update review.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "DELETE" && segments[1]) {
+      if (!requireAdmin(req, res, true)) return;
+      try {
+        const removed = await deleteReviewAdmin(decodeURIComponent(segments[1]));
+        if (!removed.ok) {
+          res.statusCode = removed.status;
+          res.end(JSON.stringify({ ok: false, error: removed.error }));
+          return;
+        }
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to delete review.",
+          })
+        );
+      }
+      return;
+    }
+  }
+
+  // =========================================================================
+  // Super Admin Demo Bookings Management (/api/admin/demo-bookings)
+  // =========================================================================
+  if (segments[0] === "demo-bookings") {
+    if (method === "GET") {
+      if (!requireAdmin(req, res, false)) return;
+      try {
+        const bookings = await listAllDemoBookingsForAdmin();
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, bookings }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Failed to load demo bookings.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "PATCH" && segments[1]) {
+      if (!requireAdmin(req, res, true)) return;
+      let body: { status?: unknown; meetingLink?: unknown } = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: "Invalid JSON payload." }));
+        return;
+      }
+      try {
+        const updated = await updateDemoBookingAdmin(
+          decodeURIComponent(segments[1]),
+          body
+        );
+        if (!updated.ok) {
+          res.statusCode = updated.status;
+          res.end(JSON.stringify({ ok: false, error: updated.error }));
+          return;
+        }
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, booking: updated.booking }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Failed to update demo booking.",
+          })
+        );
+      }
       return;
     }
   }

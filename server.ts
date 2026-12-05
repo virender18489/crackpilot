@@ -145,6 +145,20 @@ import {
 } from "./server/releaseService.ts";
 import { normalizeSemver } from "./src/lib/appRelease.ts";
 import {
+  cascadeDeleteUserAccount,
+  createDemoBooking,
+  createSessionReview,
+  deleteReviewAdmin,
+  listAllDemoBookingsForAdmin,
+  listAllReviewsForAdmin,
+  listPublicHomepageReviews,
+  listUserDemoBookings,
+  listUserReviews,
+  resolveAuthenticatedCaller,
+  updateDemoBookingAdmin,
+  updateReviewModerationAdmin,
+} from "./server/engagementStore.ts";
+import {
   authenticateAgentCredentials,
   authenticateDemoKey,
   buildDemoQuotaSnapshot,
@@ -4134,7 +4148,7 @@ async function startServer() {
         // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + dynamic role/skills/resume/JD keyterms)
         if (dgKey) {
           try {
-            const { text, language: matchedLang } =
+            const { text, language: matchedLang, model: matchedModel } =
               await transcribeWithDeepgramEnglish(
                 audioBuffer,
                 cleanMime,
@@ -4144,7 +4158,7 @@ async function startServer() {
             res.json({
               text,
               engine: "deepgram",
-              model: "nova-3",
+              model: matchedModel,
               language: matchedLang,
             });
             return;
@@ -4528,9 +4542,6 @@ async function startServer() {
             ...meta,
             region,
             gateMs,
-            ...(cleanQuestion !== rawQuestionTrimmed
-              ? { repairedQuestion: cleanQuestion }
-              : {}),
           },
         };
       }
@@ -4755,12 +4766,12 @@ async function startServer() {
       normalizeAnswerStyle(answerStyle || activeProfile.answerStyle) ===
         "Detailed Explanation (In-Depth Human Answer)";
     const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Contrast all three directly in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
-      : `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Explain the practical difference in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
+      ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and contrast all three directly in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
+      : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and explain the practical difference in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
 
     const standardFormatInstruction = isDetailedStyle
-      ? `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", "you need to", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Answer in 3 crisp, natural spoken sentences, grounded in the saved profile/resume, with zero AI filler. If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
-      : `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", "you need to", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Answer in 2 to 3 crisp spoken sentences with zero robotic openers ("Great question", "As an AI", "I am listening"). If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
+      ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question" or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 3 crisp, natural spoken sentences grounded in the saved profile when available. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
+      : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question", "Certainly", or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 2 to 3 crisp, easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -4779,11 +4790,7 @@ async function startServer() {
             : `Question:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
 
     const targetMaxTokens =
-      isCodeReq || isDsaFollowUp
-        ? 900
-        : isDetailedStyle
-          ? 150
-          : HUMAN_STYLE_MAX_TOKENS;
+      isCodeReq || isDsaFollowUp ? 900 : HUMAN_STYLE_MAX_TOKENS;
 
     const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
       hasImage: false,
@@ -5745,6 +5752,243 @@ async function startServer() {
     res.setHeader("Cache-Control", "no-store");
     res.sendFile(zipPath);
   });
+
+  // =========================================================================
+  // Session Reviews, Demo Bookings, Account Deletion & Admin Moderation
+  // (Express + Vercel parity)
+  // =========================================================================
+  app.get("/api/reviews", async (req, res) => {
+    if (String(req.query.public || "") === "true") {
+      try {
+        const payload = await listPublicHomepageReviews();
+        res.setHeader(
+          "Cache-Control",
+          "public, max-age=30, stale-while-revalidate=60"
+        );
+        res.json({ ok: true, ...payload });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error: err instanceof Error ? err.message : "Failed to load reviews.",
+        });
+      }
+      return;
+    }
+
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.status(401).json({ ok: false, error: "Authentication required." });
+      return;
+    }
+    try {
+      const reviews = await listUserReviews(caller.uid, caller.email);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, reviews });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "Failed to load your reviews.",
+      });
+    }
+  });
+
+  app.post("/api/reviews", async (req, res) => {
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.status(401).json({ ok: false, error: "Authentication required." });
+      return;
+    }
+    try {
+      const result = await createSessionReview(
+        caller,
+        (req.body || {}) as Record<string, unknown>
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+      res.status(201).json({ ok: true, review: result.review });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to submit review.",
+      });
+    }
+  });
+
+  app.get("/api/demo-bookings", async (req, res) => {
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.status(401).json({ ok: false, error: "Authentication required." });
+      return;
+    }
+    try {
+      const bookings = await listUserDemoBookings(caller.uid, caller.email);
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, bookings });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "Failed to load demo bookings.",
+      });
+    }
+  });
+
+  app.post("/api/demo-bookings", async (req, res) => {
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.status(401).json({ ok: false, error: "Authentication required." });
+      return;
+    }
+    try {
+      const result = await createDemoBooking(
+        caller,
+        (req.body || {}) as Record<string, unknown>
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+      res.status(201).json({ ok: true, booking: result.booking });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to schedule demo.",
+      });
+    }
+  });
+
+  const handleExpressAccountDelete = async (
+    req: express.Request,
+    res: express.Response
+  ) => {
+    const caller = await resolveAuthenticatedCaller(req);
+    if (!caller) {
+      res.status(401).json({ ok: false, error: "Authentication required." });
+      return;
+    }
+    const confirmation = String(
+      (req.body as { confirmation?: string } | undefined)?.confirmation || ""
+    ).trim();
+    if (confirmation !== "DELETE") {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Please type "DELETE" exactly to confirm permanent account deletion.',
+      });
+      return;
+    }
+    try {
+      const result = await cascadeDeleteUserAccount(caller);
+      const isHttps =
+        req.secure ||
+        String(req.headers["x-forwarded-proto"] || "")
+          .toLowerCase()
+          .includes("https");
+      res.setHeader("Set-Cookie", buildWorkspaceClearCookieHeader(isHttps));
+      res.json({ ok: true, deleted: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "Failed to delete your account.",
+      });
+    }
+  };
+  app.post("/api/account/delete", handleExpressAccountDelete);
+  app.delete("/api/account/delete", handleExpressAccountDelete);
+
+  app.get("/api/admin/reviews", requireAdminAuth, async (_req, res) => {
+    try {
+      const reviews = await listAllReviewsForAdmin();
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, reviews });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to load reviews.",
+      });
+    }
+  });
+
+  app.patch("/api/admin/reviews/:id", requireAdminAuth, async (req, res) => {
+    try {
+      const updated = await updateReviewModerationAdmin(
+        decodeURIComponent(req.params.id || ""),
+        (req.body || {}) as { showOnHomepage?: boolean; isApproved?: boolean }
+      );
+      if (!updated.ok) {
+        res.status(updated.status).json({ ok: false, error: updated.error });
+        return;
+      }
+      res.json({ ok: true, review: updated.review });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to update review.",
+      });
+    }
+  });
+
+  app.delete("/api/admin/reviews/:id", requireAdminAuth, async (req, res) => {
+    try {
+      const removed = await deleteReviewAdmin(
+        decodeURIComponent(req.params.id || "")
+      );
+      if (!removed.ok) {
+        res.status(removed.status).json({ ok: false, error: removed.error });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Failed to delete review.",
+      });
+    }
+  });
+
+  app.get("/api/admin/demo-bookings", requireAdminAuth, async (_req, res) => {
+    try {
+      const bookings = await listAllDemoBookingsForAdmin();
+      res.setHeader("Cache-Control", "no-store");
+      res.json({ ok: true, bookings });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error:
+          err instanceof Error ? err.message : "Failed to load demo bookings.",
+      });
+    }
+  });
+
+  app.patch(
+    "/api/admin/demo-bookings/:id",
+    requireAdminAuth,
+    async (req, res) => {
+      try {
+        const updated = await updateDemoBookingAdmin(
+          decodeURIComponent(req.params.id || ""),
+          (req.body || {}) as { status?: unknown; meetingLink?: unknown }
+        );
+        if (!updated.ok) {
+          res.status(updated.status).json({ ok: false, error: updated.error });
+          return;
+        }
+        res.json({ ok: true, booking: updated.booking });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to update demo booking.",
+        });
+      }
+    }
+  );
 
   if (!isProd) {
     const vite = await createViteServer({

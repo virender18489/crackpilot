@@ -84,11 +84,13 @@ import {
   MAX_UTTERANCE_DISPATCH_MS,
   MicrophoneNoiseGate,
   QUESTION_MARK_DISPATCH_MS,
+  SENTENCE_MERGE_BUFFER_MS,
   SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
   computeRmsAndDb,
   downmixToMonoFloat32,
   downsampleFloat32ToInt16,
+  isIncompleteSentenceFragment,
 } from "../lib/transcriptionPipeline";
 import {
   INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
@@ -1507,10 +1509,6 @@ export function SoftwareOverlay({
                 };
                 dsaData?: DsaTeleprompterData;
               };
-              const repairedQ = payload.meta?.repairedQuestion?.trim();
-              if (repairedQ) {
-                resolvedQuestion = repairedQ;
-              }
               if (payload.meta?.engine) {
                 const eng =
                   payload.meta.engine === "knowledge"
@@ -1527,11 +1525,7 @@ export function SoftwareOverlay({
                 resolvedEngine = eng;
                 setLiveApiError(null);
                 setQaList((prev) =>
-                  prev.map((q) =>
-                    q.id === qaId
-                      ? { ...q, engine: eng, ...(repairedQ ? { question: repairedQ } : {}) }
-                      : q
-                  )
+                  prev.map((q) => (q.id === qaId ? { ...q, engine: eng } : q))
                 );
                 updatePipelineTrace(traceId, {
                   llmProvider: eng,
@@ -1542,10 +1536,6 @@ export function SoftwareOverlay({
                       ? payload.meta.gateMs
                       : null,
                 });
-              } else if (repairedQ) {
-                setQaList((prev) =>
-                  prev.map((q) => (q.id === qaId ? { ...q, question: repairedQ } : q))
-                );
               }
               if (payload.dsaData) {
                 const dsaPayload = payload.dsaData;
@@ -2837,12 +2827,12 @@ export function SoftwareOverlay({
                 window.clearTimeout(pauseTriggerTimerRef.current);
               }
               if (transcriptAccRef.current.hasContent()) {
-                const wordCount = display.split(/\s+/).filter(Boolean).length;
-                const isIncomplete = hasTrailingIncompleteWord(display);
+                const isIncomplete =
+                  isIncompleteSentenceFragment(display) ||
+                  hasTrailingIncompleteWord(display);
                 const waitMs = isIncomplete
-                  ? SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS +
-                    INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
-                  : cleanedFinal && wordCount >= 2
+                  ? SENTENCE_MERGE_BUFFER_MS
+                  : cleanedFinal
                     ? display.trim().endsWith("?")
                       ? QUESTION_MARK_DISPATCH_MS
                       : FAST_COMPLETE_QUESTION_TRIGGER_MS
@@ -2850,7 +2840,7 @@ export function SoftwareOverlay({
                 pauseTriggerTimerRef.current = window.setTimeout(() => {
                   pendingFinalizeRef.current = {
                     fastMode: false,
-                    forceFinalize: isIncomplete,
+                    forceFinalize: false,
                   };
                   commitPendingAnswerIfReady();
                 }, waitMs);
@@ -3120,7 +3110,7 @@ export function SoftwareOverlay({
                   }
                   pendingFinalizeRef.current = {
                     fastMode: false,
-                    forceFinalize: true,
+                    forceFinalize: false,
                   };
                   commitPendingAnswerIfReady();
                 } else if (result.silenceTimerActionMs === -1) {
@@ -3137,7 +3127,7 @@ export function SoftwareOverlay({
                       dgUtteranceStartedAtRef.current = 0;
                       pendingFinalizeRef.current = {
                         fastMode: false,
-                        forceFinalize: true,
+                        forceFinalize: false,
                       };
                       commitPendingAnswerIfReady();
                     }

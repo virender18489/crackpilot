@@ -151,7 +151,10 @@ function getViewFromLocation(): RootView {
       pathname === "/dashboard/billing" ||
       pathname === "/dashboard/password" ||
       pathname === "/dashboard/update-password" ||
+      pathname === "/dashboard/settings" ||
       pathname === "/dashboard/support" ||
+      pathname === "/dashboard/demo" ||
+      pathname === "/dashboard/review" ||
       mode === "dashboard"
     )
       return "dashboard";
@@ -185,7 +188,10 @@ function getInitialDashboardTab(): DashboardTab {
   ) {
     return "password";
   }
+  if (pathname === "/dashboard/settings") return "settings";
   if (pathname === "/dashboard/support") return "support";
+  if (pathname === "/dashboard/demo") return "demo";
+  if (pathname === "/dashboard/review") return "review";
   return "overview";
 }
 
@@ -203,8 +209,14 @@ function getDashboardTabPath(tab: DashboardTab): string {
       return "/dashboard/billing";
     case "password":
       return "/dashboard/update-password";
+    case "settings":
+      return "/dashboard/settings";
     case "support":
       return "/dashboard/support";
+    case "demo":
+      return "/dashboard/demo";
+    case "review":
+      return "/dashboard/review";
     default:
       return "/dashboard";
   }
@@ -484,6 +496,17 @@ export default function App() {
     navigateClean("landing", "/");
   };
 
+  const handleAccountDeleted = () => {
+    clearOverlayAuthStorage();
+    setUser(null);
+    setTokenState(null);
+    setUserCredits(null);
+    setPendingCredits(null);
+    setProfile({ ...DEFAULT_PROFILE });
+    setDashboardTab("overview");
+    navigateClean("login", "/login");
+  };
+
   // Restrict agents from accessing /admin license console, and wait for session hydration cleanly
   if (view === "admin") {
     if (!authHydrated) {
@@ -677,6 +700,7 @@ export default function App() {
         }
         onOpenSoftware={() => setView("software")}
         onLogout={() => void handleLogout()}
+        onAccountDeleted={handleAccountDeleted}
         onGoHome={() => navigateClean("landing", "/")}
       />
     );

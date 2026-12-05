@@ -131,6 +131,26 @@
       "destination": "/api/workspace?__path=app-version/:path*"
     },
     {
+      "source": "/api/reviews",
+      "destination": "/api/workspace?__path=reviews"
+    },
+    {
+      "source": "/api/reviews/:path*",
+      "destination": "/api/workspace?__path=reviews/:path*"
+    },
+    {
+      "source": "/api/demo-bookings",
+      "destination": "/api/workspace?__path=demo-bookings"
+    },
+    {
+      "source": "/api/demo-bookings/:path*",
+      "destination": "/api/workspace?__path=demo-bookings/:path*"
+    },
+    {
+      "source": "/api/account/delete",
+      "destination": "/api/workspace?__path=account/delete"
+    },
+    {
       "source": "/api/diagnostics/:path*",
       "destination": "/api/diagnostics?__path=:path*"
     },

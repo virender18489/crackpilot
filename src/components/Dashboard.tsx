@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
+  Calendar,
   Check,
   ChevronDown,
   Clock,
@@ -17,14 +18,17 @@ import {
   LayoutDashboard,
   LifeBuoy,
   LogOut,
+  MessageCircle,
   Monitor,
   Plus,
   QrCode,
   RefreshCw,
   Save,
+  Settings,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   UserCheck,
@@ -68,9 +72,12 @@ import {
   syncTokenToCloud,
   syncUserTrialCreditsClient,
 } from "../lib/clientStore";
+import { AccountSettingsPanel } from "./AccountSettingsPanel";
 import { AgentPartnerConsole } from "./AgentPartnerConsole";
 import { BillingPaymentsPanel } from "./BillingPaymentsPanel";
+import { BookDemoPanel } from "./BookDemoPanel";
 import { KnowledgeEnginePanel } from "./KnowledgeEnginePanel";
+import { ReviewSessionPanel } from "./ReviewSessionPanel";
 import { SearchableSelect } from "./SearchableSelect";
 import { SessionHistoryPanel } from "./SessionHistoryPanel";
 import { SoftwareUpdateBanner } from "./SoftwareUpdateBanner";
@@ -124,6 +131,7 @@ interface DashboardProps {
   }) => void;
   onOpenSoftware: () => void;
   onLogout: () => void;
+  onAccountDeleted?: () => void;
   onGoHome: () => void;
 }
 
@@ -186,6 +194,7 @@ export function Dashboard({
   onUserVersionUpdated,
   onOpenSoftware,
   onLogout,
+  onAccountDeleted,
   onGoHome,
 }: DashboardProps) {
   const [localRelease, setLocalRelease] = useState<AppReleaseInfo | null>(externalRelease);
@@ -642,7 +651,10 @@ export function Dashboard({
         { id: "history", label: "Session History", icon: History },
         { id: "billing", label: "Billing & Credits", icon: CreditCard },
         { id: "password", label: "Update Password", icon: KeyRound },
+        { id: "settings", label: "Account Settings", icon: Settings },
         { id: "support", label: "Support Ticket", icon: LifeBuoy },
+        { id: "demo", label: "Book a Demo", icon: Calendar },
+        { id: "review", label: "Review CrackPilot", icon: Star },
       ];
 
   const skillTags = profile.skills
@@ -2140,10 +2152,47 @@ export function Dashboard({
           {/* UPDATE PASSWORD TAB */}
           {activeTab === "password" && <UpdatePasswordPanel user={user} />}
 
+          {/* ACCOUNT SETTINGS TAB */}
+          {activeTab === "settings" && !isAgentRole && (
+            <AccountSettingsPanel
+              user={user}
+              onAccountDeleted={() => {
+                if (onAccountDeleted) {
+                  onAccountDeleted();
+                } else {
+                  onLogout();
+                }
+              }}
+            />
+          )}
+
           {/* SUPPORT TICKET TAB */}
           {activeTab === "support" && <SupportTicketPanel user={user} />}
+
+          {/* BOOK A DEMO TAB */}
+          {activeTab === "demo" && !isAgentRole && (
+            <BookDemoPanel user={user} />
+          )}
+
+          {/* REVIEW CRACKPILOT TAB */}
+          {activeTab === "review" && !isAgentRole && (
+            <ReviewSessionPanel user={user} profile={profile} />
+          )}
         </div>
       </main>
+
+      {/* Floating WhatsApp Quick-Support Button */}
+      <a
+        href="https://wa.me/?text=Hi%20CrackPilot%20Support%2C%20I%20need%20help%20with%20my%20account."
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="Quick WhatsApp Support"
+        title="Chat on WhatsApp Support"
+        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full bg-[#25D366] hover:bg-[#22c55e] text-[#050709] font-semibold text-xs px-4 py-3 shadow-[0_10px_30px_rgba(37,211,102,0.3)] transition-transform hover:scale-105"
+      >
+        <MessageCircle className="h-4 w-4 fill-current" />
+        <span className="hidden sm:inline">WhatsApp Support</span>
+      </a>
     </div>
   );
 }

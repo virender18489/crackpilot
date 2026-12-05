@@ -1,7 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import {
   buildDeepgramLiveWsUrl,
-  extractDynamicTechKeyterms,
   requestDeepgramShortLivedToken,
   type SttProfileContext,
 } from "../server/sttConfig.ts";
@@ -97,7 +96,6 @@ export default async function handler(
   }
 
   const profileCtx = await readProfileContext(req);
-  const keyterms = extractDynamicTechKeyterms(profileCtx);
 
   const orderedKeys = deepgramPool.getOrderedKeys();
   let grant: { accessToken: string; expiresIn: number } | null = null;
@@ -117,10 +115,10 @@ export default async function handler(
         mode: "bearer",
         token: grant.accessToken,
         expiresIn: grant.expiresIn,
-        wsUrl: buildDeepgramLiveWsUrl("en", true, profileCtx),
-        fallbackWsUrl: buildDeepgramLiveWsUrl("en", false, profileCtx),
-        keytermCount: keyterms.length,
-        keyterms: keyterms.slice(0, 30),
+        wsUrl: buildDeepgramLiveWsUrl("en", false, profileCtx, "nova-3"),
+        fallbackWsUrl: buildDeepgramLiveWsUrl("en", false, profileCtx, "nova-2"),
+        keytermCount: 0,
+        keyterms: [],
       })
     );
     return;

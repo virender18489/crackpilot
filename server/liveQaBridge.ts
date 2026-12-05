@@ -194,7 +194,7 @@ export function attachLiveQaWebSocketServer(
 
     let upstream: WebSocket | null = null;
     let upstreamKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
-    let triedFallbackLang = false;
+    let triedFallbackModel = false;
     let closedByClient = false;
     const pendingBuffers: Buffer[] = [];
 
@@ -205,10 +205,10 @@ export function attachLiveQaWebSocketServer(
       }
     };
 
-    const connectUpstream = (lang: "en-IN" | "en") => {
+    const connectUpstream = (model: "nova-3" | "nova-2") => {
       if (closedByClient) return;
       clearUpstreamKeepAlive();
-      const dgUrl = buildDeepgramLiveWsUrl(lang, true, profileCtx);
+      const dgUrl = buildDeepgramLiveWsUrl("en", false, profileCtx, model);
       const ws = new WebSocket(dgUrl, {
         headers: {
           Authorization: `Token ${dgKey}`,
@@ -234,7 +234,7 @@ export function attachLiveQaWebSocketServer(
 
         if (clientWs.readyState === WebSocket.OPEN) {
           clientWs.send(
-            JSON.stringify({ type: "DeepgramReady", model: "nova-3", language: lang })
+            JSON.stringify({ type: "DeepgramReady", model, language: "en" })
           );
         }
         while (pendingBuffers.length > 0 && ws.readyState === WebSocket.OPEN) {
@@ -251,17 +251,17 @@ export function attachLiveQaWebSocketServer(
 
       ws.on("error", () => {
         clearUpstreamKeepAlive();
-        if (!triedFallbackLang && !closedByClient) {
-          triedFallbackLang = true;
-          connectUpstream("en");
+        if (!triedFallbackModel && !closedByClient) {
+          triedFallbackModel = true;
+          connectUpstream("nova-2");
         }
       });
 
       ws.on("close", (code) => {
         clearUpstreamKeepAlive();
-        if (!triedFallbackLang && !closedByClient && code !== 1000) {
-          triedFallbackLang = true;
-          connectUpstream("en");
+        if (!triedFallbackModel && !closedByClient && code !== 1000) {
+          triedFallbackModel = true;
+          connectUpstream("nova-2");
           return;
         }
         if (!closedByClient && clientWs.readyState === WebSocket.OPEN) {
@@ -270,7 +270,7 @@ export function attachLiveQaWebSocketServer(
       });
     };
 
-    connectUpstream("en");
+    connectUpstream("nova-3");
 
     clientWs.on("message", (data, isBinary) => {
       if (upstream && upstream.readyState === WebSocket.OPEN) {

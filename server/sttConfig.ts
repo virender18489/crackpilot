@@ -830,15 +830,8 @@ export function extractDynamicTechKeyterms(
   return result;
 }
 
-export function buildDynamicWhisperPrompt(profile?: SttProfileContext): string {
-  const terms = extractDynamicTechKeyterms(profile, 30);
-  if (terms.length === 0) {
-    return "Live spoken conversation and interview in clear English.";
-  }
-  const roleLabel = profile?.role?.trim()
-    ? ` for ${profile.role.trim()}`
-    : "";
-  return `Live interview${roleLabel} in English. Relevant domain terms: ${terms.join(", ")}.`;
+export function buildDynamicWhisperPrompt(_profile?: SttProfileContext): string {
+  return "Live spoken interview conversation in clear, natural English.";
 }
 
 export const GROQ_WHISPER_TECH_PROMPT = buildDynamicWhisperPrompt();
@@ -851,112 +844,39 @@ function getFileExtension(mimeType: string): string {
   return "webm";
 }
 
-// Short words/homophones that frequently overwrite normal English words in Deepgram Nova-2
-// ("Vue" overwrites "you", "REST" overwrites "First", "var" overwrites "war", "QA" overwrites "okay", etc.)
-const HOMOPHONE_UNSAFE_STT_KEYWORDS = new Set([
-  "vue",
-  "rest",
-  "qa",
-  "var",
-  "let",
-  "const",
-  "go",
-  "ui",
-  "ux",
-  "ai",
-  "ml",
-  "bi",
-  "gl",
-  "ap",
-  "ar",
-  "fa",
-  "pr",
-  "hr",
-  "it",
-  "web",
-  "next",
-  "node",
-  "react",
-  "api",
-  "dom",
-  "git",
-  "run",
-  "set",
-  "get",
-  "key",
-  "map",
-  "use",
-  "war",
-  "you",
-  "first",
-  "general",
-  "interview",
-]);
-
-function isGeneralOrEmptyProfile(profile?: SttProfileContext): boolean {
-  const role = (profile?.role || "").trim();
-  const skills = (profile?.skills || "").trim();
-  const resume = (profile?.resumeText || "").trim();
-  if (!role && !skills && !resume) return true;
-  if (/general\s+interview|cross-domain/i.test(role) && !skills && !resume) {
-    return true;
-  }
-  return false;
-}
-
-function appendDeepgramNova2Keywords(
-  params: URLSearchParams,
-  profile?: SttProfileContext
-): void {
-  if (isGeneralOrEmptyProfile(profile)) {
-    return;
-  }
-
-  const seen = new Set<string>();
-  // Keep keyword set compact (max 22 distinctive domain terms) with moderate weights (1.5 to 2.4)
-  // so common English words ("you", "first", "war", "world") are NEVER overwritten by tech jargon.
-  const profileTerms = extractDynamicTechKeyterms(profile, 36);
-  let appended = 0;
-
-  for (let i = 0; i < profileTerms.length && appended < 22; i++) {
-    const term = profileTerms[i];
-    const key = term.toLowerCase();
-    if (seen.has(key)) continue;
-    if (HOMOPHONE_UNSAFE_STT_KEYWORDS.has(key)) continue;
-    // Skip tiny 2-letter tokens that risk distorting everyday English speech
-    if (term.length < 3) continue;
-    seen.add(key);
-
-    // Moderate boost weights strictly within 1.5 - 2.4 (never 3-4)
-    const boost = appended < 8 ? 2.2 : appended < 16 ? 1.8 : 1.5;
-    params.append("keywords", `${term}:${boost}`);
-    appended++;
-  }
-}
-
+/**
+ * Universal, domain-agnostic Deepgram batch transcription URL.
+ * Uses Nova-3 (with Nova-2 fallback) with zero biased keyword boosting so words
+ * across EVERY profession and accent are transcribed faithfully as spoken.
+ */
 export function buildDeepgramListenUrl(
   langCode: "en" | "en-IN" = "en",
-  includeKeyterms = true,
-  profile?: SttProfileContext
+  _includeKeyterms = false,
+  _profile?: SttProfileContext,
+  model: "nova-3" | "nova-2" = "nova-3"
 ): string {
   const params = new URLSearchParams();
-  params.set("model", "nova-2");
+  params.set("model", model);
   params.set("language", langCode);
   params.set("smart_format", "true");
   params.set("punctuate", "true");
-  if (includeKeyterms) {
-    appendDeepgramNova2Keywords(params, profile);
-  }
   return `https://api.deepgram.com/v1/listen?${params.toString()}`;
 }
 
+/**
+ * Universal, domain-agnostic Deepgram live streaming WebSocket URL.
+ * Configured with Nova-3 (Nova-2 fallback), smart_format=true, punctuate=true,
+ * interim_results=true, endpointing=700ms, utterance_end_ms=1200ms, and ZERO
+ * keyword boosting so ordinary spoken words are never mutated into tech jargon.
+ */
 export function buildDeepgramLiveWsUrl(
   langCode: "en" | "en-IN" = "en",
-  includeKeyterms = true,
-  profile?: SttProfileContext
+  _includeKeyterms = false,
+  _profile?: SttProfileContext,
+  model: "nova-3" | "nova-2" = "nova-3"
 ): string {
   const params = new URLSearchParams();
-  params.set("model", "nova-2");
+  params.set("model", model);
   params.set("language", langCode);
   params.set("encoding", "linear16");
   params.set("sample_rate", "16000");
@@ -967,9 +887,6 @@ export function buildDeepgramLiveWsUrl(
   params.set("vad_events", "true");
   params.set("endpointing", String(DEEPGRAM_ENDPOINTING_MS));
   params.set("utterance_end_ms", String(DEEPGRAM_UTTERANCE_END_MS));
-  if (includeKeyterms) {
-    appendDeepgramNova2Keywords(params, profile);
-  }
   return `wss://api.deepgram.com/v1/listen?${params.toString()}`;
 }
 
@@ -1024,24 +941,24 @@ export async function requestDeepgramShortLivedToken(
 }
 
 /**
- * Strictly English-locked Deepgram Nova-2 transcription with dynamic profile keyterm boosting.
- * Uses language="en" first so background Hindi chatter is not mis-transcribed as garbled English.
+ * Universal multi-accent English Deepgram transcription (Nova-3 primary, Nova-2 fallback).
+ * Zero keyword boosting and zero word mutation.
  */
 export async function transcribeWithDeepgramEnglish(
   audioBuffer: Buffer,
   mimeType: string,
   apiKey: string,
   profile?: SttProfileContext
-): Promise<{ text: string; language: string }> {
-  const attempts: Array<{ lang: "en" | "en-IN"; keyterms: boolean }> = [
-    { lang: "en", keyterms: true },
-    { lang: "en", keyterms: false },
+): Promise<{ text: string; language: string; model: "nova-3" | "nova-2" }> {
+  const attempts: Array<{ lang: "en"; model: "nova-3" | "nova-2" }> = [
+    { lang: "en", model: "nova-3" },
+    { lang: "en", model: "nova-2" },
   ];
 
-  let lastErr: Error = new Error("Deepgram Nova-3 transcription failed.");
+  let lastErr: Error = new Error("Deepgram transcription failed.");
 
   for (const attempt of attempts) {
-    const dgUrl = buildDeepgramListenUrl(attempt.lang, attempt.keyterms, profile);
+    const dgUrl = buildDeepgramListenUrl(attempt.lang, false, profile, attempt.model);
     const dgRes = await fetch(dgUrl, {
       method: "POST",
       headers: {
@@ -1065,15 +982,16 @@ export async function transcribeWithDeepgramEnglish(
       return {
         text: sanitizePhoneticQuestion(rawText, profile),
         language: attempt.lang,
+        model: attempt.model,
       };
     }
 
     const errBody = await dgRes.text().catch(() => "");
     lastErr = new Error(
-      `Deepgram Nova-3 error (${dgRes.status}): ${errBody.slice(0, 180)}`
+      `Deepgram ${attempt.model} error (${dgRes.status}): ${errBody.slice(0, 180)}`
     );
 
-    if (dgRes.status !== 400) {
+    if (dgRes.status !== 400 && dgRes.status !== 403 && dgRes.status !== 404) {
       throw lastErr;
     }
   }

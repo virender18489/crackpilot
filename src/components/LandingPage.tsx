@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   AudioLines,
@@ -30,6 +30,7 @@ import {
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Star,
   Terminal,
   Vibrate,
   Video,
@@ -40,7 +41,7 @@ import {
   WINDOWS_EXE_URL,
   type DownloadPlatform,
 } from "../data/crackpilotPackages";
-import type { CheckoutPlanPayload } from "../types";
+import type { CheckoutPlanPayload, PublicReviewCard } from "../types";
 import {
   PRICING_STEPS,
   formatCurrencyAmount,
@@ -348,6 +349,11 @@ export function LandingPage({
   const [heroTab, setHeroTab] = useState(0);
   const [roleTab, setRoleTab] = useState(0);
   const [testimonialOffset, setTestimonialOffset] = useState(0);
+  const [liveReviews, setLiveReviews] = useState<PublicReviewCard[]>([]);
+  const [liveReviewStats, setLiveReviewStats] = useState<{
+    totalApprovedCount: number;
+    averageRating: number;
+  }>({ totalApprovedCount: 0, averageRating: 4.9 });
   const [currency, setCurrency] = useState<"INR" | "USD">("INR");
   const [stepIndex, setStepIndex] = useState(0);
   const [openFaq, setOpenFaq] = useState<number>(0);
@@ -363,14 +369,78 @@ export function LandingPage({
   const [demoNotes, setDemoNotes] = useState("");
   const [demoSubmitted, setDemoSubmitted] = useState(false);
 
+  useEffect(() => {
+    let active = true;
+    fetch("/api/reviews?public=true")
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            ok?: boolean;
+            reviews?: PublicReviewCard[];
+            totalApprovedCount?: number;
+            averageRating?: number;
+          } | null
+        ) => {
+          if (!active || !data?.ok || !Array.isArray(data.reviews)) return;
+          setLiveReviews(data.reviews);
+          setLiveReviewStats({
+            totalApprovedCount:
+              typeof data.totalApprovedCount === "number"
+                ? data.totalApprovedCount
+                : data.reviews.length,
+            averageRating:
+              typeof data.averageRating === "number" ? data.averageRating : 4.9,
+          });
+        }
+      )
+      .catch(() => {
+        // Fallback smoothly to curated stories when offline
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const activeHero = HERO_TABS[heroTab];
   const activeRole = ROLE_TABS[roleTab];
   const activeStep = PRICING_STEPS[stepIndex] ?? PRICING_STEPS[0];
   const price = getPlanPricing(stepIndex, currency);
   const sym = price.symbol;
 
+  const carouselReviews = useMemo(() => {
+    const mappedLive = liveReviews.map((rev) => {
+      const statsLabel = `★ ${rev.averageStars.toFixed(1)} · ${rev.experienceRating} · ${rev.responseSpeedValue}${rev.responseSpeedUnit} Response`;
+      const trimmedComment = rev.comment.trim();
+      const quoted =
+        trimmedComment.startsWith("“") || trimmedComment.startsWith('"')
+          ? trimmedComment
+          : `“${trimmedComment}”`;
+      return {
+        id: rev.id,
+        metric: rev.headline ? `${statsLabel} — ${rev.headline}` : statsLabel,
+        quote: quoted,
+        name: rev.displayName,
+        role: `${rev.roleTitle} · Verified CrackPilot User`,
+      };
+    });
+
+    if (mappedLive.length >= 3) {
+      return mappedLive;
+    }
+
+    const fallbackItems = TESTIMONIALS.map((t, i) => ({
+      id: `fallback-${i}`,
+      ...t,
+    }));
+    const needed = Math.max(0, 4 - mappedLive.length);
+    return [...mappedLive, ...fallbackItems.slice(0, needed)];
+  }, [liveReviews]);
+
+  const totalSlides = carouselReviews.length || 1;
+  const safeOffset = testimonialOffset % totalSlides;
   const visibleTestimonials = [0, 1, 2].map(
-    (idx) => TESTIMONIALS[(testimonialOffset + idx) % TESTIMONIALS.length]
+    (idx) => carouselReviews[(safeOffset + idx) % totalSlides]
   );
 
   const handleCheckoutClick = () => {
@@ -1345,22 +1415,37 @@ export function LandingPage({
         </div>
       </section>
 
-      {/* SECTION 7: TESTIMONIALS (final-3, light #f4f5ef) */}
+      {/* SECTION 7: LIVE CUSTOMER REVIEWS CAROUSEL (light #f4f5ef) */}
       <section id="reviews" className="bg-[#f4f5ef] text-[#0c100d] py-20">
         <div className="mx-auto max-w-6xl px-5 space-y-8">
           <div className="flex flex-wrap items-end justify-between gap-4">
-            <h2 className="max-w-xl text-3xl sm:text-4xl font-extrabold tracking-tight leading-[1.1]">
-              Used across technical panels, product cases, and final loops.
-            </h2>
+            <div className="space-y-3">
+              <div className="inline-flex items-center gap-2 font-mono text-xs font-semibold text-[#475e0c]">
+                <Star className="h-3.5 w-3.5 fill-[#7da510] text-[#7da510]" />
+                <span>
+                  {liveReviewStats.averageRating.toFixed(1)} Average Rating ·{" "}
+                  {liveReviewStats.totalApprovedCount > 0
+                    ? `${liveReviewStats.totalApprovedCount} Verified User ${
+                        liveReviewStats.totalApprovedCount === 1
+                          ? "Review"
+                          : "Reviews"
+                      }`
+                    : "Verified Candidate Reviews"}
+                </span>
+              </div>
+              <h2 className="max-w-xl text-3xl sm:text-4xl font-extrabold tracking-tight leading-[1.1]">
+                Trusted across technical panels, product cases, and real interviews.
+              </h2>
+            </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
                   setTestimonialOffset(
-                    (o) => (o - 1 + TESTIMONIALS.length) % TESTIMONIALS.length
+                    (o) => (o - 1 + totalSlides) % totalSlides
                   )
                 }
-                aria-label="Previous testimonial"
+                aria-label="Previous review"
                 className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#d6dacd] bg-white text-[#1c2218] hover:bg-[#eef1e6] cursor-pointer"
               >
                 <ChevronLeft className="h-4 w-4" />
@@ -1368,9 +1453,9 @@ export function LandingPage({
               <button
                 type="button"
                 onClick={() =>
-                  setTestimonialOffset((o) => (o + 1) % TESTIMONIALS.length)
+                  setTestimonialOffset((o) => (o + 1) % totalSlides)
                 }
-                aria-label="Next testimonial"
+                aria-label="Next review"
                 className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#d6dacd] bg-white text-[#1c2218] hover:bg-[#eef1e6] cursor-pointer"
               >
                 <ChevronRight className="h-4 w-4" />
@@ -1379,9 +1464,9 @@ export function LandingPage({
           </div>
 
           <div className="grid gap-5 md:grid-cols-3">
-            {visibleTestimonials.map((t) => (
+            {visibleTestimonials.map((t, i) => (
               <div
-                key={t.name}
+                key={`${t.id}-${i}`}
                 className="rounded-2xl border border-[#e2e5da] bg-[#fbfcf8] p-6 flex flex-col justify-between gap-6"
               >
                 <div className="space-y-3">
@@ -1401,14 +1486,14 @@ export function LandingPage({
           </div>
 
           <div className="flex items-center justify-center gap-1.5">
-            {TESTIMONIALS.map((t, idx) => (
+            {carouselReviews.map((t, idx) => (
               <button
-                key={t.name}
+                key={t.id}
                 type="button"
                 onClick={() => setTestimonialOffset(idx)}
-                aria-label={`Slide ${idx + 1}`}
+                aria-label={`Review slide ${idx + 1}`}
                 className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                  testimonialOffset === idx
+                  safeOffset === idx
                     ? "w-6 bg-[#98ca14]"
                     : "w-1.5 bg-[#c9cec0]"
                 }`}

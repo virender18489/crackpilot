@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Ban,
+  Calendar,
   Camera,
   Check,
   CheckCircle2,
@@ -19,6 +20,7 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  Star,
   Trash2,
   UserPlus,
   Users,
@@ -26,6 +28,10 @@ import {
   Zap,
 } from "lucide-react";
 import { AdminAgentsSection } from "./AdminAgentsSection";
+import {
+  AdminDemoBookingsSection,
+  AdminReviewsSection,
+} from "./AdminEngagementSections";
 import { apiUrl } from "../lib/api";
 import { getBundledAppVersion } from "../lib/appRelease";
 import { probeApiAvailable, syncTokenToCloud } from "../lib/clientStore";
@@ -133,9 +139,9 @@ export function AdminPanel({
   onOpenReferralPortal,
   onGoHome,
 }: AdminPanelProps) {
-  const [adminSection, setAdminSection] = useState<"accounts" | "agents">(
-    "accounts"
-  );
+  const [adminSection, setAdminSection] = useState<
+    "accounts" | "agents" | "reviews" | "demos"
+  >("accounts");
   // Auth & backend mode state
   const [authLoading, setAuthLoading] = useState(true);
   const [backendAvailable, setBackendAvailable] = useState(true);
@@ -1604,10 +1610,38 @@ export function AdminPanel({
             <Shield className="h-3.5 w-3.5" />
             <span>Agents &amp; Payouts</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setAdminSection("reviews")}
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-bold transition-colors cursor-pointer ${
+              adminSection === "reviews"
+                ? "border-[#b4f416]/45 bg-[#1a2210] text-[#b4f416]"
+                : "border-white/10 bg-[#111111] text-zinc-400 hover:text-white"
+            }`}
+          >
+            <Star className="h-3.5 w-3.5" />
+            <span>Customer Reviews</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdminSection("demos")}
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2 text-xs font-bold transition-colors cursor-pointer ${
+              adminSection === "demos"
+                ? "border-[#b4f416]/45 bg-[#1a2210] text-[#b4f416]"
+                : "border-white/10 bg-[#111111] text-zinc-400 hover:text-white"
+            }`}
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            <span>Demo Bookings</span>
+          </button>
         </div>
 
         {adminSection === "agents" ? (
           <AdminAgentsSection />
+        ) : adminSection === "reviews" ? (
+          <AdminReviewsSection />
+        ) : adminSection === "demos" ? (
+          <AdminDemoBookingsSection />
         ) : (
           <>
         {/* 1. Admin Overview Stats Bar */}

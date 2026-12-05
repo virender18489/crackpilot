@@ -550,9 +550,6 @@ export default async function handler(
           ...meta,
           region,
           gateMs,
-          ...(cleanQuestion && cleanQuestion !== rawQuestion
-            ? { repairedQuestion: cleanQuestion }
-            : {}),
         },
       };
     }
@@ -780,12 +777,12 @@ export default async function handler(
     !body.fastMode &&
     body.answerStyle === "Detailed Explanation (In-Depth Human Answer)";
   const comparisonFormatInstruction = isThreeWayComparisonReq
-    ? `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Contrast all three directly in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
-    : `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Explain the practical difference in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
+    ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and contrast all three directly in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
+    : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and explain the practical difference in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
 
   const standardFormatInstruction = isDetailedStyle
-    ? `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", "you need to", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Answer in 3 crisp, natural spoken sentences, grounded in the saved profile/resume, with zero AI filler. If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
-    : `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", "you need to", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Answer in 2 to 3 crisp spoken sentences with zero robotic openers ("Great question", "As an AI", "I am listening"). If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
+    ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question" or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 3 crisp, natural spoken sentences grounded in the saved profile when available. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
+    : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question", "Certainly", or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 2 to 3 crisp, easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
 
   const userPrompt = isCodeReq
     ? recentContext
@@ -800,11 +797,7 @@ export default async function handler(
         : `Question:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
 
   const targetMaxTokens =
-    isCodeReq || useDsaFollowUp
-      ? 900
-      : isDetailedStyle
-        ? 150
-        : HUMAN_STYLE_MAX_TOKENS;
+    isCodeReq || useDsaFollowUp ? 900 : HUMAN_STYLE_MAX_TOKENS;
 
   const anthropicPool = getAnthropicKeyPool();
   const groqPool = getGroqKeyPool();

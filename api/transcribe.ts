@@ -114,23 +114,11 @@ async function transcribeWithGeminiFallback(
     apiKey,
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
-  const profileHint = [
-    meta.role ? `Target Role: ${meta.role}` : "",
-    meta.skills ? `Domain Core Skills & Tech Terms: ${meta.skills}` : "",
-    meta.resumeText ? `Resume Context: ${meta.resumeText.slice(0, 500)}` : "",
-    meta.jdText ? `JD Context: ${meta.jdText.slice(0, 500)}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
   const promptText = [
-    "Transcribe the interviewer's spoken technical question STRICTLY in English (Indian English accent aware). NEVER output Russian or any non-English script.",
-    `KEY TECHNICAL TERMS: ${buildDynamicWhisperPrompt(meta)}`,
-    profileHint ? `TARGET PROFILE CONTEXT:\n${profileHint}` : "",
-    "Output ONLY the clean English spoken question. If silent or noise only, return empty string.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+    "Transcribe the spoken interview question faithfully in clear English across any accent or profession (technical or non-technical).",
+    "NEVER invent, alter, or replace spoken words with unrelated terms, and NEVER add commentary like 'You mean...'.",
+    "Output ONLY the exact spoken English text. If silent or noise only, return an empty string.",
+  ].join("\n\n");
 
   const models = ["gemini-2.5-flash", "gemini-2.0-flash"] as const;
   let lastErr: unknown;
@@ -280,17 +268,18 @@ export default async function handler(
   // Tier 1: Deepgram (multi-key round-robin + instant 429/502/503/timeout failover)
   if (deepgramPool.hasKeys()) {
     try {
-      const { text, language: matchedLang } = await deepgramPool.executeWithFailover(
-        ({ key }) =>
-          transcribeWithDeepgramEnglish(audioBuffer, cleanMime, key, meta),
-        { timeoutMs: 3500, cooldownMs: 15_000 }
-      );
+      const { text, language: matchedLang, model: matchedModel } =
+        await deepgramPool.executeWithFailover(
+          ({ key }) =>
+            transcribeWithDeepgramEnglish(audioBuffer, cleanMime, key, meta),
+          { timeoutMs: 3500, cooldownMs: 15_000 }
+        );
       res.statusCode = 200;
       res.end(
         JSON.stringify({
           text,
           engine: "deepgram",
-          model: "nova-2",
+          model: matchedModel,
           language: matchedLang,
         })
       );

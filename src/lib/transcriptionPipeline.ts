@@ -14,21 +14,56 @@
  */
 
 import {
-  INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
   hasTrailingIncompleteWord,
   isBackgroundNoiseFiller,
 } from "./questionFilter.ts";
 
-export const DEEPGRAM_ENDPOINTING_MS = 250;
-export const DEEPGRAM_UTTERANCE_END_MS = 650;
+export const DEEPGRAM_ENDPOINTING_MS = 700;
+export const DEEPGRAM_UTTERANCE_END_MS = 1200;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
-export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 650;
-export const QUESTION_MARK_DISPATCH_MS = 160; // Instant dispatch if finalized chunk ends with '?'
-export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 220; // Fast dispatch after any >=2-word is_final chunk
+export const SENTENCE_MERGE_BUFFER_MS = 1500; // 1.5s Universal Sentence Completeness Buffer
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1200;
+export const QUESTION_MARK_DISPATCH_MS = 450; // Fast dispatch once a complete sentence ends with '?'
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 700; // Complete sentence dispatch after final segment
 export const INSTANT_FINAL_DISPATCH_MS = FAST_COMPLETE_QUESTION_TRIGGER_MS;
-export const MAX_UTTERANCE_DISPATCH_MS = 4500; // Hard 4.5s max-utterance auto-flush so continuous room noise never stalls recognition
+export const MAX_UTTERANCE_DISPATCH_MS = 15000; // Generous 15s ceiling so full spoken questions are never cut mid-thought
 export const MIN_DEEPGRAM_CONFIDENCE = 0.42;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
+
+/**
+ * Universal, domain-agnostic check for whether a finalized speech buffer is still
+ * mid-thought and should wait in the 1.5s sentence merge buffer before dispatch:
+ * - Ends with a hanging preposition/conjunction/article/interrogative ("of", "between", "and", "the", "what", etc.)
+ * - Trails off mid-clause (comma, semicolon, colon, dash, ellipsis)
+ * - Has fewer than 3 meaningful words without clear standalone question intent
+ */
+export function isIncompleteSentenceFragment(text: string): boolean {
+  const trimmed = (text || "").replace(/\s+/g, " ").trim();
+  if (!trimmed) return false;
+
+  if (
+    hasTrailingIncompleteWord(trimmed) ||
+    /[,;:\u2014-]\s*$/.test(trimmed) ||
+    /(?:\.{2,}|…)\s*$/.test(trimmed)
+  ) {
+    return true;
+  }
+
+  const meaningfulWords = trimmed
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^\w]+|[^\w]+$/g, ""))
+    .filter(Boolean);
+
+  if (meaningfulWords.length < 3) {
+    // Allow only a clear standalone 2-word explicit question ending with '?'
+    if (meaningfulWords.length === 2 && trimmed.endsWith("?")) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
 
 /** Raised microphone energy gate thresholds so distant room/household voices are ignored while clear speaker audio captures immediately. */
 export const DEFAULT_MIC_GATE_OPEN_DB = -46;
@@ -551,21 +586,17 @@ export class TranscriptAccumulator {
         };
       }
 
-      const wordCount = nextDisplay.split(/\s+/).filter(Boolean).length;
-      const isTrailingFragment =
-        hasTrailingIncompleteWord(nextDisplay) ||
-        /[,;:\u2014-]$/.test(nextDisplay.trim());
+      const isIncomplete = isIncompleteSentenceFragment(nextDisplay);
 
-      // Fast instant single-question dispatch: 250ms if ending with '?', else 350ms after ANY
-      // is_final:true chunk with >=2 words (without waiting on Deepgram UtteranceEnd).
-      if (opts?.fastCompleteTrigger && isFinal && this.hasContent() && wordCount >= 2) {
-        if (isTrailingFragment) {
+      // Complete-sentence dispatch: hold incomplete fragments (< 3 words or trailing hanging word/punctuation)
+      // in the 1.5s Universal Sentence Completeness Buffer so the next spoken segment merges cleanly.
+      if (opts?.fastCompleteTrigger && isFinal && this.hasContent()) {
+        if (isIncomplete) {
           return {
             displayText: nextDisplay,
             didUpdate,
             shouldFinalizeNow: false,
-            silenceTimerActionMs:
-              this.silenceTriggerMs + INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+            silenceTimerActionMs: SENTENCE_MERGE_BUFFER_MS,
           };
         }
         this.speechFinalAtMs = nowMs;
@@ -581,16 +612,15 @@ export class TranscriptAccumulator {
 
       if (speechFinal && this.hasContent()) {
         this.speechFinalAtMs = nowMs;
-        if (isTrailingFragment) {
+        if (isIncomplete) {
           return {
             displayText: nextDisplay,
             didUpdate,
             shouldFinalizeNow: false,
-            silenceTimerActionMs:
-              this.silenceTriggerMs + INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
+            silenceTimerActionMs: SENTENCE_MERGE_BUFFER_MS,
           };
         }
-        if (opts?.fastCompleteTrigger && wordCount >= 2) {
+        if (opts?.fastCompleteTrigger) {
           return {
             displayText: nextDisplay,
             didUpdate,
@@ -619,6 +649,16 @@ export class TranscriptAccumulator {
     }
 
     if (msg.type === "UtteranceEnd" && this.hasContent()) {
+      // Never finalize mid-sentence on UtteranceEnd when the buffered fragment is incomplete;
+      // hold in the 1.5s merge buffer so the continuation combines seamlessly.
+      if (isIncompleteSentenceFragment(prevDisplay)) {
+        return {
+          displayText: prevDisplay,
+          didUpdate: false,
+          shouldFinalizeNow: false,
+          silenceTimerActionMs: SENTENCE_MERGE_BUFFER_MS,
+        };
+      }
       return {
         displayText: prevDisplay,
         didUpdate: false,
@@ -638,8 +678,7 @@ export class TranscriptAccumulator {
   /**
    * Returns true if enough true silence has elapsed since the last speech/speech_final
    * to automatically trigger the AI answer (used by fallback WebSpeech/WAV paths and tests).
-   * Automatically waits an additional 2.2 seconds when the transcript ends with a
-   * hanging/incomplete word.
+   * Automatically holds incomplete fragments for the 1.5s Universal Sentence Completeness Buffer.
    */
   public isSilenceReadyToTrigger(nowMs: number = Date.now()): boolean {
     if (!this.hasContent()) return false;
@@ -648,11 +687,9 @@ export class TranscriptAccumulator {
     }
     const anchor = this.speechFinalAtMs ?? this.lastSpeechAtMs;
     if (!anchor) return false;
-    const requiredSilenceMs =
-      this.silenceTriggerMs +
-      (hasTrailingIncompleteWord(this.getDisplayText())
-        ? INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS
-        : 0);
+    const requiredSilenceMs = isIncompleteSentenceFragment(this.getDisplayText())
+      ? Math.max(this.silenceTriggerMs, SENTENCE_MERGE_BUFFER_MS)
+      : this.silenceTriggerMs;
     return nowMs - anchor >= requiredSilenceMs;
   }
 
