@@ -8,6 +8,8 @@
  */
 
 export const INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS = 2200; // 2.2 seconds extra wait for hanging sentences
+export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
+  "Not an interview question — I don't have an answer for casual or off-topic conversation.";
 
 export interface QuestionFilterProfileContext {
   role?: string;
@@ -330,23 +332,90 @@ const CASUAL_EXACT_PHRASES = new Set([
   "i have to go",
   "gotta go",
   "who is that",
+  "not a fan",
+  "did you get it",
+  "did you get that",
+  "you get it",
+  "do you get it",
+  "are you okay",
+  "are you ok",
+  "you okay",
+  "what is up",
+  "whats up",
+  "nothing much",
+  "never mind that",
+  "leave it",
+  "forget it",
+  "come here",
+  "go there",
+  "sit down",
+  "wait here",
+  "stop it",
+  "dont worry",
+  "do not worry",
+  "it is fine",
+  "its fine",
+  "no issue",
+  "no issues",
+  "ek minute",
+  "ek second",
+  "ruko",
+  "ruk jao",
+  "kya hua",
+  "kya bol rahe ho",
+  "haan",
+  "haan ji",
+  "hanji",
+  "nahi",
+  "na",
+  "theek hai",
+  "thik hai",
+  "accha",
+  "achha",
+  "acha",
+  "chalo",
+  "suno",
+  "sunno",
+  "bhai",
+  "didi",
+  "beta",
+  "mummy",
+  "papa",
+  "maa",
+  "baad mein",
+  "abhi nahi",
+  "kahan ho",
+  "kya kar rahe ho",
+  "khana kha liya",
+  "pani de do",
+  "paani de do",
+  "chai pi lo",
 ]);
 
 const CASUAL_PATTERNS: RegExp[] = [
   // Pure numbers / time durations / casual time mentions ("Twenty minute.", "Five minutes", "10 seconds", "Half an hour")
   /^(?:about\s+|around\s+|like\s+|just\s+|only\s+|in\s+|for\s+)?(?:a|an|half\s+an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|twenty\s+five|thirty|forty|forty\s+five|fifty|sixty|\d+)\s+(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|rupee|rupees|dollar|dollars|bucks)\b[.!?]*$/i,
   // Meeting housekeeping / audio-video checks & brief background conversational noise
-  /^(?:hey|hi|hello|okay|ok|alright|sorry|please|excuse me)?\s*,?\s*(?:can you hear me|am i audible|are you able to hear me|can you see my screen|is my screen visible|you(?:'re| are) on mute|wait a (?:sec|second|minute|moment)|give me a (?:sec|second|minute|moment)|hold on(?: a (?:sec|second|minute))?|let me (?:check|see|share my screen|open that)|one (?:sec|second|minute|moment)|just a (?:sec|second|minute|moment)|are you ready|shall we (?:start|begin)|what time is it|how much time (?:is left|do we have))\b[^a-z0-9]*$/i,
+  /^(?:hey|hi|hello|okay|ok|alright|sorry|please|excuse me)?\s*,?\s*(?:can you hear me|am i audible|are you able to hear me|can you see my screen|is my screen visible|you(?:'re| are) on mute|wait a (?:sec|second|minute|moment)|give me a (?:sec|second|minute|moment)|hold on(?: a (?:sec|second|minute))?|let me (?:check|see|share my screen|open that)|one (?:sec|second|minute|moment)|just a (?:sec|second|minute|moment)|are you ready|shall we (?:start|begin)|what time is it|how much time (?:is left|do we have)|did you get (?:it|that)|not a fan)\b[^a-z0-9]*$/i,
   /^(?:hi|hello|hey),?\s+[a-z]{2,18}\b[.!?]*$/i,
-  /^(?:what happened|what(?:'s| is) yes|i need to go|i have to go|i gotta go|gotta go)\b[.!?]*$/i,
+  /^(?:what happened|what(?:'s| is) yes|i need to go|i have to go|i gotta go|gotta go|not a fan(?:[.,!?\s]+did you get (?:it|that))?)\b[.!?]*$/i,
   // Casual gratitude / sign-offs / pleasantries
   /^(?:ok|okay|alright|sure|yeah|yes)?\s*,?\s*(?:thank you(?: so much| very much)?|thanks(?: a lot)?|have a (?:good|great|nice) day|nice talking to you|nice meeting you|how are you(?: doing)?|i(?:'m| am) (?:good|fine|doing well))\b[^a-z0-9]*$/i,
   // Casual household / room chatter without technical terms
-  /^(?:please\s+)?(?:close|open|shut)\s+the\s+(?:door|window|curtain|lights?)\b/i,
-  /^(?:bring|get|give)\s+me\s+(?:some\s+)?(?:water|tea|coffee|food|lunch|dinner|breakfast|my phone)\b/i,
+  /^(?:please\s+)?(?:close|open|shut|turn\s+(?:on|off)|switch\s+(?:on|off))\s+(?:the\s+)?(?:door|window|curtain|lights?|fan|ac|tv|gas|stove|tap)\b/i,
+  /^(?:bring|get|give|pass|make)\s+me\s+(?:some\s+)?(?:water|tea|chai|coffee|food|lunch|dinner|breakfast|my phone|charger|towel)\b/i,
+  // Hindi / Hinglish household & casual chatter words (mummy, papa, sabzi, tamatar, bijli, paani, ek minute, ruko, kya hua, etc.)
+  /\b(?:mummy|mummi|papa|didi|bhaiya|bhayia|beta|sabzi|sabji|tamatar|aaloo|aloo|pyaz|pyaaz|bhindi|gobhi|mirchi|dhaniya|bijli|paani|pani|ek\s+minute|ek\s+min|ruko|ruk\s+jao|kya\s+hua|kya\s+kar\s+rahe|khana|khaana|doodh|dudh|chai|roti|dal|daal|chawal|bazaar|bazar|darwaza|pankha|kholo|band\s+karo|chalu\s+karo|kahan\s+ho|kaha\s+ho|theek\s+hai|thik\s+hai|accha\s+theek|baad\s+mein|abhi\s+nahi|sunno|suno\s+na|ghar\s+pe|ghar\s+mein|light\s+chali\s+gayi|mausam)\b/i,
   // Mic-check / greeting / filler combinations ("QA Hello? Okay.", "Hello? Testing 1 2 3", "Okay hello testing")
-  /^(?:(?:qa|ok|okay|alright|hello|hi|hey|testing|test|check|mic|audio|sound|one|two|three|1|2|3|yes|yeah|yep|uh|um|hmm|ah|oh|sir|please)[\s,?.!-]*)+$/i,
+  /^(?:(?:qa|ok|okay|alright|hello|hi|hey|sorry|testing|test|check|mic|audio|sound|one|two|three|1|2|3|yes|yeah|yep|uh|um|hmm|ah|oh|sir|please|haan|nahi|ruko|accha)[\s,?.!-]*)+$/i,
 ];
+
+/**
+ * Household, domestic, personal, weather, grocery, and casual gossip topics that are
+ * strictly outside an interview when no technical/profile/interview terms are present.
+ */
+const OFF_TOPIC_HOUSEHOLD_RE =
+  /\b(?:tomato|tomatoes|potato|potatoes|onion|onions|vegetable|vegetables|grocer(?:y|ies)|sabzi|tamatar|milk|bread|breakfast|lunch|dinner|cooking|kitchen|fridge|refrigerator|washing\s+machine|laundry|electricity|power\s+cut|inverter|generator|bijli|air\s+conditioner|ceiling\s+fan|mosquito|weather|raining|rain\s+outside|sunny\s+today|hot\s+today|cold\s+today|my\s+mom|my\s+dad|my\s+mother|my\s+father|my\s+wife|my\s+husband|my\s+sister|my\s+brother|mummy|papa|neighbor|neighbour|plumber|electrician|maid|driver|traffic\s+jam|cricket\s+match|movie\s+tonight|gossip)\b/i;
 
 /**
  * Leading or embedded genuine interview question / task starters.
@@ -949,6 +1018,24 @@ export function isCasualBackgroundChatter(text: string): boolean {
 }
 
 /**
+ * Returns true when a multi-word spoken sentence is clearly off-topic household,
+ * personal, weather, grocery, electricity, or casual gossip talk lacking any
+ * interview/technical/profile subject.
+ */
+export function isOffTopicHouseholdQuestion(
+  text: string,
+  profile?: QuestionFilterProfileContext
+): boolean {
+  const cleaned = normalizeSpaces(text);
+  if (!cleaned) return false;
+  const words = extractMeaningfulWords(cleaned);
+  if (containsTechnicalOrProfileTerm(words, profile)) {
+    return false;
+  }
+  return OFF_TOPIC_HOUSEHOLD_RE.test(cleaned);
+}
+
+/**
  * Checks whether a non-chatter utterance carries genuine interview question,
  * coding/design task, or technical problem-statement intent.
  */
@@ -1050,22 +1137,21 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 3. Minimum Complete-Thought Requirement: allow explicit 2+ word questions/commands
-  // (e.g. "Explain React", "What is SPI?", "Cyber security?"), 3-word technical phrases,
-  // or 4+ word interview questions while discarding single-word / non-question noise.
+  // 3. Minimum Complete-Thought Requirement:
+  // Fragments with < 4 meaningful words MUST contain a genuine interview/technical/profile
+  // topic (e.g., "Explain React", "What is SQL?", "Redux vs Context") — never pass short
+  // casual phrases like "Not a fan?", "Did you get it?", or "Are you sure?" just for having "?".
   if (wordCount < 4) {
-    const isExplicitShortQuestionOrCommand =
+    const hasTopic = containsTechnicalOrProfileTerm(meaningfulWords, profile);
+    const isExplicitComparison = /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText);
+    const isExplicitShortInterviewQuestion =
       wordCount >= 2 &&
+      hasTopic &&
       (cleanedText.includes("?") ||
         SHORT_COMMAND_STARTERS.test(cleanedText) ||
-        /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText));
+        wordCount === 3);
 
-    const isShortTechTopic =
-      wordCount >= 2 &&
-      wordCount === 3 &&
-      containsTechnicalOrProfileTerm(meaningfulWords, profile);
-
-    if (isExplicitShortQuestionOrCommand || isShortTechTopic) {
+    if (isExplicitShortInterviewQuestion || (wordCount >= 3 && isExplicitComparison)) {
       return {
         action: "allow",
         reason: "valid_short_technical_command",

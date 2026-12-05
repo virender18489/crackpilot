@@ -31,6 +31,7 @@ const LOG_DIR = path.resolve(__dirname, "..", "logs");
 const LOG_FILE = path.join(LOG_DIR, "crackpilot.log");
 const logRing: StructuredLogEntry[] = [];
 let logSeq = 0;
+let logDirInitPromise: Promise<void> | null = null;
 
 const SENSITIVE_KEY_RE =
   /password|secret|private_key|api_key|apikey|authorization|cookie|tokenHash/i;
@@ -93,10 +94,15 @@ export function appLog(
 
   if (!process.env.VERCEL && process.env.NODE_ENV !== "test") {
     try {
-      if (!fs.existsSync(LOG_DIR)) {
-        fs.mkdirSync(LOG_DIR, { recursive: true });
+      if (!logDirInitPromise) {
+        logDirInitPromise = fs.promises
+          .mkdir(LOG_DIR, { recursive: true })
+          .then(() => undefined)
+          .catch(() => undefined);
       }
-      fs.appendFile(LOG_FILE, `${JSON.stringify(entry)}\n`, () => {});
+      void logDirInitPromise.then(() => {
+        fs.appendFile(LOG_FILE, `${JSON.stringify(entry)}\n`, () => {});
+      });
     } catch {
       // Never crash request handling on log write errors
     }

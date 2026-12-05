@@ -76,6 +76,7 @@ import {
   authenticateOrRegisterFirestoreWorkspaceUser,
   checkAndIncrementFirestoreUsage,
   deleteFirestoreInterviewSession,
+  getCachedFirestoreTargetProfile,
   getFirestoreUserRecord,
   isFirebaseConfigured,
   listFirestoreInterviewSessions,
@@ -185,6 +186,12 @@ export default async function handler(
     if (method === "GET") {
       const token = (url.searchParams.get("token") || "").trim();
       if (token && isFirebaseConfigured()) {
+        const cachedProfile = getCachedFirestoreTargetProfile(token);
+        if (cachedProfile !== undefined) {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ ok: true, profile: cachedProfile, cached: true }));
+          return;
+        }
         const found = await getFirestoreUserRecord(token);
         if (found?.targetProfile) {
           res.statusCode = 200;

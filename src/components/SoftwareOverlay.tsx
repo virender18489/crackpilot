@@ -313,6 +313,9 @@ export function SoftwareOverlay({
   const monitorGainRef = useRef<GainNode | null>(null);
   const sseRef = useRef<EventSource | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const clientSessionIdRef = useRef<string>(
+    `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  );
   const glitchTimerRef = useRef<number | null>(null);
   const videoScanTimerRef = useRef<number | null>(null);
   const videoFrameIntervalRef = useRef<number | null>(null);
@@ -401,6 +404,8 @@ export function SoftwareOverlay({
     micError: null,
   });
   const dgUtteranceStartedAtRef = useRef<number>(0);
+  const speechEndedAtPerfRef = useRef<number | null>(null);
+  const lastWarmPingAtRef = useRef<number>(0);
   const lastSttDiagRef = useRef<{
     mode: string;
     sttMs: number | null;
@@ -1282,7 +1287,12 @@ export function SoftwareOverlay({
         return;
       }
 
-      // Pipeline incoming questions smoothly without aborting a previous response that is still finishing
+      // Cancel superseded in-flight text/voice answer request cleanly so sockets & LLM streams free immediately
+      const isTextQuestionEndpoint =
+        endpoint === "/api/incoming-question" || endpoint === "/api/answer";
+      if (isTextQuestionEndpoint && abortRef.current && !body.image && !body.imageBase64) {
+        abortRef.current.abort();
+      }
       const controller = new AbortController();
       abortRef.current = controller;
 
@@ -1300,6 +1310,14 @@ export function SoftwareOverlay({
       }
 
       const requestStartedAt = performance.now();
+      const speechEndedPerf = speechEndedAtPerfRef.current;
+      speechEndedAtPerfRef.current = null;
+      const latencyAnchorPerf =
+        speechEndedPerf !== null &&
+        requestStartedAt >= speechEndedPerf &&
+        requestStartedAt - speechEndedPerf < 5000
+          ? speechEndedPerf
+          : requestStartedAt;
       let firstTokenRecorded = false;
       const seed = pendingTraceSeedRef.current;
       pendingTraceSeedRef.current = null;
@@ -1344,11 +1362,21 @@ export function SoftwareOverlay({
       });
 
       try {
+        const payloadWithSession = {
+          ...body,
+          sessionId:
+            typeof body.sessionId === "string" && body.sessionId.trim()
+              ? body.sessionId
+              : clientSessionIdRef.current,
+        };
         const resp = await fetch(targetUrl, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Crackpilot-Session-Id": clientSessionIdRef.current,
+          },
           signal: controller.signal,
-          body: JSON.stringify(body),
+          body: JSON.stringify(payloadWithSession),
         });
 
         const headerRegion = resp.headers.get("x-crackpilot-region");
@@ -1394,8 +1422,14 @@ export function SoftwareOverlay({
                 error?: string;
                 quota?: AccountQuotaSnapshot;
                 cooldownRemainingSec?: number;
+                throttled?: boolean;
               };
               if (parsed.quota) applyQuotaSnapshot(parsed.quota);
+              if (resp.status === 429 && parsed.throttled) {
+                throw new Error(
+                  parsed.error || "Please pause briefly between rapid questions."
+                );
+              }
               if (resp.status === 429 && parsed.cooldownRemainingSec) {
                 setDemoRefillCountdownSec(
                   Math.max(1, Math.ceil(parsed.cooldownRemainingSec))
@@ -1553,7 +1587,7 @@ export function SoftwareOverlay({
                   firstTokenRecorded = true;
                   measuredLatency = Math.max(
                     1,
-                    Math.round(performance.now() - requestStartedAt)
+                    Math.round(performance.now() - latencyAnchorPerf)
                   );
                   updatePipelineTrace(traceId, {
                     ttftMs: measuredLatency,
@@ -1697,6 +1731,10 @@ export function SoftwareOverlay({
             q.id === qaId ? { ...q, isStreaming: false, error: msg } : q
           )
         );
+      } finally {
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
       }
     },
     [ensureActiveSessionRecord, persistActiveSessionRecord, pushPipelineTrace, updatePipelineTrace]
@@ -1865,6 +1903,7 @@ export function SoftwareOverlay({
         "/api/incoming-question",
         {
           token: tokenStateRef.current?.token,
+          sessionId: clientSessionIdRef.current,
           question: cleaned,
           fastMode,
           role: cur.role,
@@ -2370,7 +2409,8 @@ export function SoftwareOverlay({
       filterReason: gate.reason || "allowed",
     };
 
-    // Valid complete interview question: create ONE clean Q&A card and stream AI answer immediately
+    // Valid complete interview question: stamp end-of-speech for true E2E latency and stream AI answer immediately
+    speechEndedAtPerfRef.current = performance.now();
     void askQuestion(gate.cleanedText, pending.fastMode, false, targetCardId);
   }, [askQuestion, persistActiveSessionRecord, pushPipelineTrace]);
 
@@ -2414,7 +2454,7 @@ export function SoftwareOverlay({
 
       const curProfile = profileRef.current;
       const qs = new URLSearchParams({
-        language: "en-IN",
+        language: "en",
         role: curProfile.role || "",
         skills: (curProfile.skills || "").slice(0, 300),
       }).toString();
@@ -2564,10 +2604,22 @@ export function SoftwareOverlay({
     }
   }, [handleAnswerNow]);
 
-  // Real-Time Continuous Deepgram Nova-3 WebSocket PCM Streaming
+  // Pre-warm /api/incoming-question on speech start (throttled every 8s) so TLS + Groq + serverless are warm before speech ends
+  const warmIncomingQuestionEndpoint = useCallback(() => {
+    if (!hasConfiguredBackend()) return;
+    const now = Date.now();
+    if (now - lastWarmPingAtRef.current < 8000) return;
+    lastWarmPingAtRef.current = now;
+    void fetch(apiUrl("/api/incoming-question"), {
+      method: "GET",
+      cache: "no-store",
+    }).catch(() => {});
+  }, []);
+
+  // Real-Time Continuous Deepgram Nova-2 WebSocket PCM Streaming
   // Captures native hardware audio (44.1kHz/48kHz), cleanly downmixes + resamples to exact 16,000 Hz
-  // 16-bit mono Linear16 PCM, deduplicates all finalized vs interim text, and accumulates continuous
-  // questions up to 5 full minutes (300s) before triggering an answer after 1.6s true silence.
+  // 16-bit mono Linear16 PCM, deduplicates all finalized vs interim text, and streams 100ms chunks
+  // with 250ms endpointing, 650ms utterance_end, and 4.5s max-utterance auto-flush.
   const attachAudioMeter = useCallback(
     (
       audioStreamsInput: MediaStream | MediaStream[],
@@ -2715,7 +2767,7 @@ export function SoftwareOverlay({
             const rec = new SpeechRecCtor();
             rec.continuous = true;
             rec.interimResults = true;
-            rec.lang = "en-IN";
+            rec.lang = "en-US";
 
             rec.onresult = (event) => {
               if (dgWsActiveRef.current) return;
@@ -3020,6 +3072,7 @@ export function SoftwareOverlay({
                   syncLivePreviewCard(result.displayText);
                   if (dgUtteranceStartedAtRef.current === 0) {
                     dgUtteranceStartedAtRef.current = Date.now();
+                    warmIncomingQuestionEndpoint();
                   }
                   const wsSttMs = Math.max(
                     1,
@@ -3297,8 +3350,40 @@ export function SoftwareOverlay({
             return;
           }
           if (ws && ws.readyState === WebSocket.OPEN) {
-            // Stream continuous 16kHz Linear16 PCM straight to Deepgram's neural VAD
-            // without aggressive RMS noise-gate syllable chopping ("Py-" / "No-").
+            if (enableMicNoiseGate) {
+              // Apply raised energy noise gate (-46/-52 dBFS) on microphone capture so distant
+              // room/household voices are dropped while clear close-mic speech streams immediately.
+              const gateDecision = noiseGateRef.current.processFrame(
+                monoInput,
+                nowLevelMs,
+                liveLevel.rms
+              );
+              if (!gateDecision.shouldStreamToStt) {
+                return;
+              }
+              if (gateDecision.preRollFrames.length > 0) {
+                warmIncomingQuestionEndpoint();
+                for (const preFrame of gateDecision.preRollFrames) {
+                  const prePcm16 = downsampleFloat32ToInt16(
+                    preFrame,
+                    ctx.sampleRate,
+                    16000
+                  );
+                  sendPcm16ToDeepgram(ws, prePcm16);
+                }
+              }
+              if (gateDecision.sendDigitalSilence) {
+                const silenceLen = Math.max(
+                  1,
+                  Math.floor(monoInput.length / (ctx.sampleRate / 16000))
+                );
+                sendPcm16ToDeepgram(ws, new Int16Array(silenceLen));
+                return;
+              }
+            } else if (liveLevel.rms > 0.011) {
+              warmIncomingQuestionEndpoint();
+            }
+
             const pcm16 = downsampleFloat32ToInt16(
               monoInput,
               ctx.sampleRate,
@@ -3398,7 +3483,12 @@ export function SoftwareOverlay({
         console.warn("[Crackpilot Audio] Web Audio live stream init warning:", err);
       }
     },
-    [commitPendingAnswerIfReady, syncLivePreviewCard, transcribeWavBlob]
+    [
+      commitPendingAnswerIfReady,
+      syncLivePreviewCard,
+      transcribeWavBlob,
+      warmIncomingQuestionEndpoint,
+    ]
   );
 
   // Capture purely from Physical Microphone with echoCancellation, noiseSuppression, and autoGainControl

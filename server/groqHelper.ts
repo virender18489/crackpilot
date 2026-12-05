@@ -2,6 +2,13 @@ import {
   HUMAN_STYLE_TEMPERATURE,
   createHumanResponseStreamCleaner,
 } from "../src/lib/humanStyle.ts";
+import { ensureKeepAliveHttpPool } from "../api/utils/hotPathCache.ts";
+import {
+  getGroqKeyPool,
+  isRetryableUpstreamError,
+} from "../api/utils/keyPool.ts";
+
+ensureKeepAliveHttpPool();
 
 export const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
 export const GROQ_CHAT_COMPLETIONS_URL =
@@ -20,6 +27,8 @@ const NON_CHAT_MODEL_PATTERN =
   /whisper|guard|tts|playai|embed|rerank|moderation|safeguard|prompt-guard|orpheus|distil-whisper|allam|compound-beta|speech/i;
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const GROQ_CONNECT_TIMEOUT_MS = 3500;
+const GROQ_KEY_COOLDOWN_MS = 15_000;
 
 interface GroqModelCacheEntry {
   keyFingerprint: string;
@@ -54,11 +63,12 @@ export async function getGroqCandidateModels(
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), GROQ_CONNECT_TIMEOUT_MS);
     const resp = await fetch(GROQ_MODELS_URL, {
       method: "GET",
       headers: {
         Authorization: `Bearer ${apiKey}`,
+        Connection: "keep-alive",
       },
       signal: controller.signal,
     }).finally(() => clearTimeout(timer));
@@ -121,9 +131,10 @@ let warmupInFlight: Promise<void> | null = null;
 /**
  * Non-blocking pre-warm for Groq TLS + active model cache so Question #1
  * hits the fastest active model immediately with zero 404 probe penalty.
+ * Supports both an explicit apiKey and automatic multi-key pool acquisition.
  */
-export function warmGroqConnection(apiKey: string): Promise<void> {
-  const cleanKey = (apiKey || "").trim();
+export function warmGroqConnection(apiKey?: string): Promise<void> {
+  const cleanKey = (apiKey || "").trim() || getGroqKeyPool().acquire()?.key || "";
   if (!cleanKey) return Promise.resolve();
   const keyFp = fingerprintKey(cleanKey);
   if (
@@ -154,7 +165,7 @@ export async function resolveActiveGroqChatModel(
 }
 
 export interface StreamGroqChatParams {
-  apiKey: string;
+  apiKey?: string;
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   temperature?: number;
   topP?: number;
@@ -186,11 +197,32 @@ export function createQuoteStripEmitter(emit: (chunk: string) => void): {
 export async function streamGroqChatCompletion(
   params: StreamGroqChatParams
 ): Promise<{ model: string; emittedChars: number }> {
+  const pool = getGroqKeyPool();
+  const poolOrdered = pool.getOrderedKeys();
+  const keyCandidates: Array<{ key: string; id: string }> = [];
+  const seenKeys = new Set<string>();
+
+  for (const item of poolOrdered) {
+    if (!seenKeys.has(item.key)) {
+      seenKeys.add(item.key);
+      keyCandidates.push(item);
+    }
+  }
+  const explicitKey = (params.apiKey || "").trim();
+  if (explicitKey && !seenKeys.has(explicitKey)) {
+    seenKeys.add(explicitKey);
+    keyCandidates.unshift({ key: explicitKey, id: "groq#explicit" });
+  }
+
+  if (keyCandidates.length === 0) {
+    throw new Error("No Groq API key configured.");
+  }
+
   const now = Date.now();
-  const keyFp = fingerprintKey(params.apiKey);
+  const firstKeyFp = fingerprintKey(keyCandidates[0].key);
   const warmCached =
     modelCache &&
-    modelCache.keyFingerprint === keyFp &&
+    modelCache.keyFingerprint === firstKeyFp &&
     now - modelCache.fetchedAt < CACHE_TTL_MS &&
     modelCache.candidates.length > 0
       ? modelCache.candidates.filter((m) => (deadModelsUntil.get(m) || 0) <= now)
@@ -203,7 +235,9 @@ export async function streamGroqChatCompletion(
       ? warmCached
       : PREFERRED_GROQ_MODELS.filter((m) => (deadModelsUntil.get(m) || 0) <= now);
   const rawModelsToTry: string[] =
-    fastOrder.length > 0 ? [...fastOrder] : await getGroqCandidateModels(params.apiKey);
+    fastOrder.length > 0
+      ? [...fastOrder]
+      : await getGroqCandidateModels(keyCandidates[0].key);
   const modelsToTry: string[] = params.preferFastModel
     ? [...rawModelsToTry].sort((a, b) => {
         const rank = (m: string) =>
@@ -218,146 +252,221 @@ export async function streamGroqChatCompletion(
 
   let lastError: Error = new Error("Groq chat completion unavailable.");
 
-  for (let i = 0; i < Math.min(modelsToTry.length, 3); i++) {
-    const model = modelsToTry[i];
-    const isGptOssReasoning = /^openai\/gpt-oss/i.test(model);
-    const isQwenReasoning = /^qwen\/qwen3/i.test(model);
-    const requestedMaxTokens = params.maxTokens ?? 280;
-    const requestPayload: Record<string, unknown> = {
-      model,
-      stream: true,
-      temperature: params.temperature ?? HUMAN_STYLE_TEMPERATURE,
-      top_p: params.topP ?? 0.9,
-      frequency_penalty: params.frequencyPenalty ?? 0.45,
-      presence_penalty: params.presencePenalty ?? 0.3,
-      max_tokens: isGptOssReasoning
-        ? Math.max(requestedMaxTokens, 650)
-        : requestedMaxTokens,
-      messages: params.messages,
-    };
-    if (isGptOssReasoning) {
-      requestPayload.reasoning_effort = "low";
-    } else if (isQwenReasoning) {
-      requestPayload.reasoning_effort = "none";
-    }
+  // Try healthy keys in round-robin order with instant <50ms failover on 429/502/503/timeout.
+  const maxKeyAttempts = Math.min(keyCandidates.length, 4);
+  for (let keyIdx = 0; keyIdx < maxKeyAttempts; keyIdx++) {
+    const activeKeyEntry = keyCandidates[keyIdx];
+    let shouldRotateKey = false;
 
-    const connectController = new AbortController();
-    const connectTimer = setTimeout(() => connectController.abort(), 3500);
-    const onExternalAbort = () => connectController.abort();
-    if (params.signal) {
-      if (params.signal.aborted) {
+    for (let i = 0; i < Math.min(modelsToTry.length, 3); i++) {
+      const model = modelsToTry[i];
+      const isGptOssReasoning = /^openai\/gpt-oss/i.test(model);
+      const isQwenReasoning = /^qwen\/qwen3/i.test(model);
+      const requestedMaxTokens = params.maxTokens ?? 280;
+      const requestPayload: Record<string, unknown> = {
+        model,
+        stream: true,
+        temperature: params.temperature ?? HUMAN_STYLE_TEMPERATURE,
+        top_p: params.topP ?? 0.9,
+        frequency_penalty: params.frequencyPenalty ?? 0.45,
+        presence_penalty: params.presencePenalty ?? 0.3,
+        max_tokens: isGptOssReasoning
+          ? Math.max(requestedMaxTokens, 650)
+          : requestedMaxTokens,
+        messages: params.messages,
+      };
+      if (isGptOssReasoning) {
+        requestPayload.reasoning_effort = "low";
+      } else if (isQwenReasoning) {
+        requestPayload.reasoning_effort = "none";
+      }
+
+      const connectController = new AbortController();
+      let connectTimedOut = false;
+      const connectTimer = setTimeout(() => {
+        connectTimedOut = true;
+        connectController.abort();
+      }, GROQ_CONNECT_TIMEOUT_MS);
+      const onExternalAbort = () => connectController.abort();
+      if (params.signal) {
+        if (params.signal.aborted) {
+          clearTimeout(connectTimer);
+          throw new DOMException("Aborted", "AbortError");
+        }
+        params.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+
+      let upstream: Response;
+      try {
+        upstream = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${activeKeyEntry.key}`,
+            "Content-Type": "application/json",
+            Connection: "keep-alive",
+          },
+          signal: connectController.signal,
+          body: JSON.stringify(requestPayload),
+        });
+      } catch (fetchErr) {
         clearTimeout(connectTimer);
-        throw new DOMException("Aborted", "AbortError");
-      }
-      params.signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-
-    let upstream: Response;
-    try {
-      upstream = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${params.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        signal: connectController.signal,
-        body: JSON.stringify(requestPayload),
-      });
-    } finally {
-      clearTimeout(connectTimer);
-      params.signal?.removeEventListener("abort", onExternalAbort);
-    }
-
-    if (!upstream.ok || !upstream.body) {
-      const errBody = await upstream.text().catch(() => "");
-      lastError = new Error(
-        `Groq upstream status ${upstream.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`
-      );
-      if (upstream.status === 404 || /model_not_found|decommissioned/i.test(errBody)) {
-        deadModelsUntil.set(model, Date.now() + DEAD_MODEL_TTL_MS);
-        invalidateGroqModelCache();
-        continue;
-      }
-      // For 400/401/403/429/5xx, immediately abort Groq so caller falls back to Gemini without delay
-      throw lastError;
-    }
-
-    const reader = upstream.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let metaSent = false;
-    let emittedChars = 0;
-    const quoteStripper = createQuoteStripEmitter((cleanText) => {
-      if (!metaSent) {
-        metaSent = true;
-        params.onMeta?.(model);
-      }
-      emittedChars += cleanText.length;
-      params.onDelta(cleanText);
-    });
-
-    while (true) {
-      if (params.signal?.aborted) {
-        try {
-          await reader.cancel();
-        } catch {
-          // Ignore cancel errors
+        params.signal?.removeEventListener("abort", onExternalAbort);
+        if (params.signal?.aborted && !connectTimedOut) {
+          throw fetchErr;
         }
-        throw new DOMException("Aborted", "AbortError");
+        const reason = connectTimedOut
+          ? `timeout_${GROQ_CONNECT_TIMEOUT_MS}ms`
+          : "network_error";
+        pool.markUnhealthy(activeKeyEntry.key, reason, GROQ_KEY_COOLDOWN_MS);
+        lastError = new Error(
+          `Groq ${activeKeyEntry.id} ${reason}: ${fetchErr instanceof Error ? fetchErr.message : String(fetchErr)}`
+        );
+        shouldRotateKey = true;
+        break;
+      } finally {
+        clearTimeout(connectTimer);
+        params.signal?.removeEventListener("abort", onExternalAbort);
       }
-      let readResult: ReadableStreamReadResult<Uint8Array>;
-      if (emittedChars === 0) {
-        let firstChunkTimer: ReturnType<typeof setTimeout> | null = null;
-        try {
-          readResult = await Promise.race([
-            reader.read(),
-            new Promise<never>((_, reject) => {
-              firstChunkTimer = setTimeout(() => {
-                try {
-                  void reader.cancel();
-                } catch {}
-                reject(new Error(`Groq model ${model} stalled before first token (>2400ms).`));
-              }, 2400);
-            }),
-          ]);
-        } finally {
-          if (firstChunkTimer !== null) clearTimeout(firstChunkTimer);
-        }
-      } else {
-        readResult = await reader.read();
-      }
-      const { done, value } = readResult;
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
 
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr || dataStr === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(dataStr) as {
-            choices?: Array<{ delta?: { content?: string } }>;
-          };
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
-            quoteStripper.push(delta);
+      if (!upstream.ok || !upstream.body) {
+        const errBody = await upstream.text().catch(() => "");
+        lastError = new Error(
+          `Groq ${activeKeyEntry.id} upstream status ${upstream.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`
+        );
+        if (upstream.status === 404 || /model_not_found|decommissioned/i.test(errBody)) {
+          deadModelsUntil.set(model, Date.now() + DEAD_MODEL_TTL_MS);
+          invalidateGroqModelCache();
+          continue;
+        }
+        if (
+          upstream.status === 429 ||
+          upstream.status === 502 ||
+          upstream.status === 503 ||
+          upstream.status === 504 ||
+          isRetryableUpstreamError(lastError, upstream.status)
+        ) {
+          pool.markUnhealthy(
+            activeKeyEntry.key,
+            `http_${upstream.status}`,
+            GROQ_KEY_COOLDOWN_MS
+          );
+          // If we have another healthy key in the pool, fail over immediately (<50ms).
+          if (keyIdx + 1 < maxKeyAttempts) {
+            shouldRotateKey = true;
+            break;
           }
-        } catch {
-          // Ignore incomplete SSE fragments
+          // Single key hit 429 on this model -> try next fallback model immediately before giving up
+          if (i + 1 < Math.min(modelsToTry.length, 3)) {
+            continue;
+          }
+        }
+        throw lastError;
+      }
+
+      pool.markHealthy(activeKeyEntry.key);
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let metaSent = false;
+      let emittedChars = 0;
+      const quoteStripper = createQuoteStripEmitter((cleanText) => {
+        if (!metaSent) {
+          metaSent = true;
+          params.onMeta?.(model);
+        }
+        emittedChars += cleanText.length;
+        params.onDelta(cleanText);
+      });
+
+      while (true) {
+        if (params.signal?.aborted) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors
+          }
+          throw new DOMException("Aborted", "AbortError");
+        }
+        let readResult: ReadableStreamReadResult<Uint8Array>;
+        if (emittedChars === 0) {
+          let firstChunkTimer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            readResult = await Promise.race([
+              reader.read(),
+              new Promise<never>((_, reject) => {
+                firstChunkTimer = setTimeout(() => {
+                  try {
+                    void reader.cancel();
+                  } catch {}
+                  reject(
+                    new Error(
+                      `Groq ${activeKeyEntry.id} model ${model} stalled before first token (>2400ms).`
+                    )
+                  );
+                }, 2400);
+              }),
+            ]);
+          } catch (stallErr) {
+            pool.markUnhealthy(
+              activeKeyEntry.key,
+              "first_token_stall",
+              GROQ_KEY_COOLDOWN_MS
+            );
+            lastError =
+              stallErr instanceof Error ? stallErr : new Error(String(stallErr));
+            if (keyIdx + 1 < maxKeyAttempts) {
+              shouldRotateKey = true;
+              break;
+            }
+            throw lastError;
+          } finally {
+            if (firstChunkTimer !== null) clearTimeout(firstChunkTimer);
+          }
+        } else {
+          readResult = await reader.read();
+        }
+        const { done, value } = readResult;
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const dataStr = trimmed.slice(5).trim();
+          if (!dataStr || dataStr === "[DONE]") continue;
+          try {
+            const parsed = JSON.parse(dataStr) as {
+              choices?: Array<{ delta?: { content?: string } }>;
+            };
+            const delta = parsed.choices?.[0]?.delta?.content;
+            if (delta) {
+              quoteStripper.push(delta);
+            }
+          } catch {
+            // Ignore incomplete SSE fragments
+          }
         }
       }
+
+      if (shouldRotateKey) {
+        break;
+      }
+
+      quoteStripper.flush();
+
+      if (emittedChars > 0) {
+        return { model, emittedChars };
+      }
+
+      lastError = new Error(`Groq model ${model} returned an empty stream.`);
     }
 
-    quoteStripper.flush();
-
-    if (emittedChars > 0) {
-      return { model, emittedChars };
+    if (!shouldRotateKey) {
+      break;
     }
-
-    lastError = new Error(`Groq model ${model} returned an empty stream.`);
   }
 
   throw lastError;

@@ -3,6 +3,10 @@ import { warmGroqConnection } from "../server/groqHelper.ts";
 import { applySecurityHeaders } from "../server/securityOps.ts";
 import { isFirebaseConfigured, pingFirestore } from "./_firebase.ts";
 import answerHandler from "./answer.ts";
+import { ensureKeepAliveHttpPool } from "./utils/hotPathCache.ts";
+import { getGroqKeyPool } from "./utils/keyPool.ts";
+
+ensureKeepAliveHttpPool();
 
 export default async function handler(
   req: IncomingMessage,
@@ -20,13 +24,9 @@ export default async function handler(
   }
 
   if (req.method === "GET") {
-    const groqKey = (process.env.GROQ_API_KEY || "")
-      .trim()
-      .replace(/^['"]|['"]$/g, "");
+    const groqPool = getGroqKeyPool();
     await Promise.all([
-      groqKey && !/your_|placeholder/i.test(groqKey)
-        ? warmGroqConnection(groqKey)
-        : Promise.resolve(),
+      groqPool.hasKeys() ? warmGroqConnection() : Promise.resolve(),
       isFirebaseConfigured() ? pingFirestore().catch(() => null) : Promise.resolve(),
     ]);
     res.statusCode = 200;
@@ -39,7 +39,8 @@ export default async function handler(
         region: process.env.VERCEL_REGION || "local",
         streaming: true,
         ready: true,
-        warmed: true,
+        warmed: groqPool.hasKeys(),
+        poolKeys: groqPool.size(),
       })
     );
     return;

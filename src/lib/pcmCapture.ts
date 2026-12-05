@@ -13,7 +13,7 @@ export interface PcmCaptureSession {
 }
 
 const TARGET_SAMPLE_RATE = 16000;
-const SPEECH_RMS_THRESHOLD = 0.0045;
+const SPEECH_RMS_THRESHOLD = 0.011;
 const SILENCE_HOLD_MS = 280;
 
 /**

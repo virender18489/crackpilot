@@ -6,7 +6,13 @@
  * - Deduplicates repeated sentences/words ("What is React? What is React?")
  * - Resolves phonetic STT mishearings using the candidate's active Target Profile
  *   BEFORE displaying the question in the Q card AND BEFORE calling the LLM.
+ * - Never mutates casual/household chatter into unrelated technical terms.
  */
+
+import {
+  isCasualBackgroundChatter,
+  isOffTopicHouseholdQuestion,
+} from "./questionFilter.ts";
 
 export interface PhoneticProfileContext {
   role?: string;
@@ -105,8 +111,8 @@ const IT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:event\s+look)\b/gi, "event loop"],
   [/\b(?:jawascript|java\s+script|jawa\s+script)\b/gi, "JavaScript"],
   [/\b(?:type\s+script|typscript)\b/gi, "TypeScript"],
-  [/\b(?:react\s+js|re\s+act(?:\s+js)?)\b/gi, "React.js"],
-  [/\b(?:next\s+knee|next\s+ne|next\s+js|next\s+j\s+s|next\s+chase|next\s+yes)\b/gi, "Next.js"],
+  [/\b(?:react\s+js)\b/gi, "React.js"],
+  [/\b(?:next\s+knee|next\s+ne|next\s+js|next\s+j\s+s)\b/gi, "Next.js"],
   [/\b(?:node\s+js|node\s+j\s+s|know\s+js)\b/gi, "Node.js"],
   [/\b(?:virtual\s+dumb|virtual\s+dome|virtual\s+doom|virtual\s+damn|virtual\s+dawn)\b/gi, "Virtual DOM"],
   [/\b(?:real\s+dumb|lingual\s+dome|real\s+dome|real\s+doom|reel\s+dom|reel\s+dome|real\s+damn)\b/gi, "Real DOM"],
@@ -471,6 +477,9 @@ export function extractCleanInterviewQuestion(
   return text;
 }
 
+const GENUINE_INTERVIEW_SIGNAL_RE =
+  /\b(?:what|how|why|when|where|which|explain|describe|define|compare|difference|differentiate|implement|write|create|build|design|optimize|debug|tell\s+me|walk\s+me|can\s+you|could\s+you|do\s+you|have\s+you|vs\.?|versus|component|hook|state|props|react|node|next|javascript|typescript|python|java|sql|api|rest|dom|css|html|database|server|cloud|docker|kubernetes|aws|azure|system|architecture|algorithm|array|string|promise|async|defer|closure|redux|graphql|cache|security)\b/i;
+
 export function sanitizePhoneticQuestion(
   rawQuestion: string,
   profile?: PhoneticProfileContext
@@ -478,30 +487,55 @@ export function sanitizePhoneticQuestion(
   let cleaned = stripTrailingNoiseWords(deduplicateTranscriptText(rawQuestion || ""));
   if (!cleaned) return "";
 
+  // Never mutate casual room/household/Hindi chatter into unrelated technical terms!
+  if (
+    isCasualBackgroundChatter(cleaned) ||
+    isOffTopicHouseholdQuestion(cleaned, profile)
+  ) {
+    return cleaned;
+  }
+
   cleaned = extractCleanInterviewQuestion(cleaned, profile);
+
+  // Only run domain phonetic repairs when the utterance actually looks like a genuine
+  // interview/domain question (prevents garbled random speech from becoming tech jargon).
+  if (!GENUINE_INTERVIEW_SIGNAL_RE.test(cleaned)) {
+    return cleaned;
+  }
 
   const domainKind = detectProfileDomainKind(profile);
 
-  // Always apply universal business/acronym phonetic fixes + context-aware profile/resume repair
-  for (const [pattern, replacement] of BUSINESS_NON_IT_PHONETIC_REPLACEMENTS) {
-    cleaned = cleaned.replace(pattern, replacement);
+  // Apply business/non-IT acronym repairs when profile is Non-IT or general
+  if (domainKind !== "it") {
+    for (const [pattern, replacement] of BUSINESS_NON_IT_PHONETIC_REPLACEMENTS) {
+      cleaned = cleaned.replace(pattern, replacement);
+    }
   }
   cleaned = applyContextAwareProfilePhoneticRepair(cleaned, profile);
 
-  // Apply IT/Frontend/Engineering phonetic fixes when profile is IT or unspecified
-  if (domainKind !== "non_it") {
+  // Apply IT/Frontend/Engineering phonetic fixes ONLY when profile is IT (or general with clear IT signal)
+  const hasExplicitItContext =
+    domainKind === "it" ||
+    /\b(?:react|javascript|typescript|node|next|dom|hook|use\s+state|use\s+effect|sql|rest|api|html|css|async|defer|let|var|const|redux|kubernetes|webpack|microservice)\b/i.test(
+      cleaned
+    );
+  if (domainKind !== "non_it" && hasExplicitItContext) {
     for (const [pattern, replacement] of IT_PHONETIC_REPLACEMENTS) {
       cleaned = cleaned.replace(pattern, replacement);
     }
-    // Deepgram/Whisper frequently mishears "API" as "SPI" in Web/Cloud/Software interviews;
-    // repair "SPI" -> "API" unless explicit embedded/hardware/project-controls context is present.
+    // Only repair "rest spi" -> "REST API" or "spi" -> "API" when web/API context is present
+    // and embedded/hardware/project-controls context is NOT present.
     const combinedContext = `${profile?.role || ""} ${profile?.skills || ""} ${cleaned}`;
     const hasSpiDomainContext =
       EMBEDDED_CONTEXT_RE.test(combinedContext) ||
       /\b(?:primavera|earned\s+value|evm|schedule\s+performance|project\s+controls|cpi)\b/i.test(
         combinedContext
       );
-    if (!hasSpiDomainContext) {
+    const hasWebApiContext =
+      /\b(?:rest|http|endpoint|backend|frontend|json|graphql|fetch|axios|request|response|server|web|microservice)\b/i.test(
+        combinedContext
+      );
+    if (!hasSpiDomainContext && hasWebApiContext) {
       cleaned = cleaned
         .replace(/\b(?:rest\s+spi)\b/gi, "REST API")
         .replace(/\bspi(?!\s+(?:protocol|bus|interface|communication))\b/gi, "API");

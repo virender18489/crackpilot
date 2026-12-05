@@ -20,21 +20,21 @@ import {
 } from "./questionFilter.ts";
 
 export const DEEPGRAM_ENDPOINTING_MS = 250;
-export const DEEPGRAM_UTTERANCE_END_MS = 700;
+export const DEEPGRAM_UTTERANCE_END_MS = 650;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
-export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 700;
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 650;
 export const QUESTION_MARK_DISPATCH_MS = 160; // Instant dispatch if finalized chunk ends with '?'
 export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 220; // Fast dispatch after any >=2-word is_final chunk
 export const INSTANT_FINAL_DISPATCH_MS = FAST_COMPLETE_QUESTION_TRIGGER_MS;
-export const MAX_UTTERANCE_DISPATCH_MS = 1500; // Hard 1.5s max-buffer cap from first spoken word
-export const MIN_DEEPGRAM_CONFIDENCE = 0.22;
+export const MAX_UTTERANCE_DISPATCH_MS = 4500; // Hard 4.5s max-utterance auto-flush so continuous room noise never stalls recognition
+export const MIN_DEEPGRAM_CONFIDENCE = 0.42;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
-/** Permissive microphone gate thresholds so normal conversational voice is captured on the very first attempt without clipping. */
-export const DEFAULT_MIC_GATE_OPEN_DB = -72;
-export const DEFAULT_MIC_GATE_CLOSE_DB = -76;
-export const DEFAULT_MIC_GATE_HOLD_MS = 400;
-export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 700;
+/** Raised microphone energy gate thresholds so distant room/household voices are ignored while clear speaker audio captures immediately. */
+export const DEFAULT_MIC_GATE_OPEN_DB = -46;
+export const DEFAULT_MIC_GATE_CLOSE_DB = -52;
+export const DEFAULT_MIC_GATE_HOLD_MS = 350;
+export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 650;
 
 export interface NoiseGateDecision {
   /** Whether the gate is currently open for active close speech. */

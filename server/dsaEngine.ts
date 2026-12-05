@@ -16,9 +16,17 @@ import {
 import {
   HUMAN_STYLE_PROMPT,
   HUMAN_STYLE_TEMPERATURE,
+  OUT_OF_SCOPE_FALLBACK_MESSAGE,
   cleanHumanResponse,
 } from "../src/lib/humanStyle.ts";
 import { discoverGeminiVisionModels } from "./visionHelper.ts";
+import { ensureKeepAliveHttpPool } from "../api/utils/hotPathCache.ts";
+import {
+  getGeminiKeyPool,
+  isRetryableUpstreamError,
+} from "../api/utils/keyPool.ts";
+
+ensureKeepAliveHttpPool();
 
 export {
   DEFAULT_ANSWER_STYLE,
@@ -312,7 +320,7 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
       : "Detailed Explanation (In-Depth Human Answer)";
 
   const contextNotes: string[] = [
-    "ANSWER THE ACTUAL QUESTION DIRECTLY: Focus 100% on what the speaker actually asked (even if it is general knowledge, history, non-IT, or off-domain). Never force unrelated frameworks from the profile into an unrelated question, and never mention transcription or audio issues.",
+    `STRICT FIRST-PERSON CANDIDATE VOICE & INTERVIEW GUARDRAIL: Speak 100% as the job candidate in first person ("I", "I use", "I can use", "I usually implement", "In my experience"). NEVER use second-person advisory phrasing ("You can use...", "You should...", "You need to...", "If you want to..."). If the input is household chatter, personal talk, vegetables, electricity, weather, casual gossip, or garbled non-interview noise, DO NOT invent a tech answer — output ONLY this exact sentence: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`,
     langRule,
   ];
 
@@ -324,19 +332,19 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
     contextNotes.push(CODE_CREATION_TWO_PART_RULES);
   } else if (threeWayComparison) {
     contextNotes.push(
-      "Delivery style: Contrast all three clearly in 2 to 3 natural spoken sentences. Vary your opening—skip robotic templates, buzzwords, or filler."
+      'Delivery style: Contrast all three clearly in 2 to 3 natural first-person spoken sentences ("I use...", "I choose..."). Skip robotic templates, buzzwords, or filler.'
     );
   } else if (comparisonMode) {
     contextNotes.push(
-      "Delivery style: Highlight the practical difference in 2 to 3 natural spoken sentences. Vary your opening naturally—no textbook formulas or robotic filler."
+      'Delivery style: Highlight the practical difference in 2 to 3 natural first-person spoken sentences ("I use...", "In my projects..."). Zero textbook formulas, second-person phrasing, or robotic filler.'
     );
   } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
     contextNotes.push(
-      "Delivery style: Reply in 2 to 3 crisp, natural spoken sentences (about 35 to 60 words). Vary your phrasing naturally—never repeat a robotic 'X is a... I use it to...' template or use AI filler."
+      'Delivery style: Reply in 2 to 3 crisp, confident first-person spoken sentences (about 35 to 60 words). Never use "you can use" / "you should" or robotic AI openers.'
     );
   } else {
     contextNotes.push(
-      "Delivery style: Reply in 3 natural spoken sentences (about 50 to 80 words) with one concrete real-world detail. Vary your phrasing naturally with zero robotic filler or buzzwords."
+      'Delivery style: Reply in 3 natural first-person spoken sentences (about 50 to 75 words) with one concrete real-world detail from my experience. Zero second-person phrasing, robotic filler, or buzzwords.'
     );
   }
 
@@ -443,11 +451,7 @@ export function buildDsaAnalysisSummaryMarkdown(data: DsaTeleprompterData): stri
   return lines.filter(Boolean).join("\n\n");
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured on the server.");
-  }
+function createGeminiClientForKey(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -457,6 +461,15 @@ function getGeminiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function getGeminiClient(): GoogleGenAI {
+  const acquired = getGeminiKeyPool().acquire();
+  const apiKey = acquired?.key || process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  }
+  return createGeminiClientForKey(apiKey);
 }
 
 const GEMINI_FALLBACK_MODELS = [
@@ -510,8 +523,11 @@ function adaptConfigForModel<
   return withoutThinking as T;
 }
 
-async function resolveActiveGeminiModels(): Promise<string[]> {
-  const rawKey = (process.env.GEMINI_API_KEY || "").trim().replace(/^['"]|['"]$/g, "");
+async function resolveActiveGeminiModels(apiKey?: string): Promise<string[]> {
+  const poolKey = apiKey || getGeminiKeyPool().acquire()?.key || "";
+  const rawKey = (poolKey || process.env.GEMINI_API_KEY || "")
+    .trim()
+    .replace(/^['"]|['"]$/g, "");
   if (!rawKey) return [...GEMINI_FALLBACK_MODELS];
   const discovered = await discoverGeminiVisionModels(rawKey);
   return discovered.length > 0 ? discovered : [...GEMINI_FALLBACK_MODELS];
@@ -520,26 +536,44 @@ async function resolveActiveGeminiModels(): Promise<string[]> {
 export async function generateContentResilient(
   params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">
 ) {
-  const ai = getGeminiClient();
-  const candidates = await resolveActiveGeminiModels();
+  const pool = getGeminiKeyPool();
+  const keyList = pool.getOrderedKeys().slice(0, 4);
+  if (keyList.length === 0) {
+    // Triggers clear missing-key error
+    getGeminiClient();
+  }
+  const candidates = await resolveActiveGeminiModels(keyList[0]?.key);
   let lastErr: unknown;
-  for (const model of candidates) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+
+  for (const keyEntry of keyList) {
+    const ai = createGeminiClientForKey(keyEntry.key);
+    let rotateKey = false;
+
+    for (const model of candidates) {
       try {
         const config = adaptConfigForModel(model, params.config);
-        return await ai.models.generateContent({
+        const result = await ai.models.generateContent({
           ...params,
           model,
           config,
         });
+        pool.markHealthy(keyEntry.key);
+        return result;
       } catch (err) {
         lastErr = err;
         if (!isFallbackEligibleError(err)) throw err;
-        if (shouldSkipModelImmediately(err)) break;
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        if (isRetryableUpstreamError(err) && keyList.length > 1) {
+          pool.markUnhealthy(keyEntry.key, "gemini_retryable_error", 15_000);
+          rotateKey = true;
+          break;
+        }
+        if (shouldSkipModelImmediately(err)) continue;
       }
     }
+
+    if (!rotateKey) break;
   }
+
   throw lastErr instanceof Error
     ? lastErr
     : new Error("Gemini API temporarily unavailable.");
@@ -551,23 +585,42 @@ export async function generateContentStreamResilient(
   model: string;
   stream: Awaited<ReturnType<GoogleGenAI["models"]["generateContentStream"]>>;
 }> {
-  const ai = getGeminiClient();
-  const candidates = await resolveActiveGeminiModels();
-  let lastErr: unknown;
-  for (const model of candidates) {
-    try {
-      const config = adaptConfigForModel(model, params.config);
-      const stream = await ai.models.generateContentStream({
-        ...params,
-        model,
-        config,
-      });
-      return { model, stream };
-    } catch (err) {
-      lastErr = err;
-      if (!isFallbackEligibleError(err)) throw err;
-    }
+  const pool = getGeminiKeyPool();
+  const keyList = pool.getOrderedKeys().slice(0, 4);
+  if (keyList.length === 0) {
+    getGeminiClient();
   }
+  const candidates = await resolveActiveGeminiModels(keyList[0]?.key);
+  let lastErr: unknown;
+
+  for (const keyEntry of keyList) {
+    const ai = createGeminiClientForKey(keyEntry.key);
+    let rotateKey = false;
+
+    for (const model of candidates) {
+      try {
+        const config = adaptConfigForModel(model, params.config);
+        const stream = await ai.models.generateContentStream({
+          ...params,
+          model,
+          config,
+        });
+        pool.markHealthy(keyEntry.key);
+        return { model, stream };
+      } catch (err) {
+        lastErr = err;
+        if (!isFallbackEligibleError(err)) throw err;
+        if (isRetryableUpstreamError(err) && keyList.length > 1) {
+          pool.markUnhealthy(keyEntry.key, "gemini_stream_retryable_error", 15_000);
+          rotateKey = true;
+          break;
+        }
+      }
+    }
+
+    if (!rotateKey) break;
+  }
+
   throw lastErr instanceof Error
     ? lastErr
     : new Error("Gemini streaming API temporarily unavailable.");

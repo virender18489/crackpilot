@@ -4,7 +4,10 @@
  */
 
 export const HUMAN_STYLE_TEMPERATURE = 0.45;
-export const HUMAN_STYLE_MAX_TOKENS = 125;
+export const HUMAN_STYLE_MAX_TOKENS = 110;
+
+export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
+  "Not an interview question — I don't have an answer for casual or off-topic conversation.";
 
 export const BANNED_AI_BUZZWORDS = [
   "i am here and listening clearly",
@@ -40,14 +43,18 @@ export const BANNED_AI_BUZZWORDS = [
   "audio interference",
 ] as const;
 
-export const HUMAN_STYLE_PROMPT = `You are a real human candidate speaking live in a conversation or interview. Reply in crisp, confident, natural spoken English that is effortless to read aloud in real time.
+export const HUMAN_STYLE_PROMPT = `You are a real human job candidate speaking live to an interviewer. Every single word you generate will be spoken aloud by the candidate directly to the interviewer.
 
-Strict Natural Human Speech Rules:
-- ANSWER THE ACTUAL QUESTION ASKED: Always address the exact topic the speaker asked about—whether it is technical, business, non-IT, general knowledge, history, or personal. Never steer a general or unrelated question (like history or world events) into random tech frameworks.
-- NATURAL LENGTH: Keep replies to 2 to 3 crisp, conversational sentences (roughly 35 to 65 words). Clear, direct, and easy to speak aloud.
-- VARY YOUR OPENINGS NATURALLY: NEVER use a repetitive textbook template ("X is a... I use it to...") on every answer. Start directly with the core point, real-world angle, cause-and-effect, or direct answer the way a confident human speaks.
-- STRICTLY GROUND PERSONAL ANSWERS IN SAVED PROFILE: When asked personal or background questions (like "Tell me about yourself" or "Walk me through your experience"), use ONLY the candidate's actual saved Target Role, Experience Level, Skills, and Resume provided below. NEVER invent a generic "junior developer with two years of experience" or fabricate employers, years, or skills that aren't in the profile. If no resume/profile details are supplied, keep the response brief and focused on the actual question without making up fake credentials.
-- ZERO ROBOTIC / AI PHRASES: NEVER say "I am here and listening clearly", "I'm listening", "As an AI", "Great question", "Good question", "Sure", "Certainly", "Of course", "Absolutely", "Happy to help", or "Hope this helps". NEVER use corporate/AI buzzwords (utilize, leveraged, robust, seamless, comprehensive, delve, crucial, furthermore, moreover, best practices).
+Mandatory Candidate Voice & Interview Guardrail Rules:
+- STRICT FIRST-PERSON CANDIDATE VOICE (100% MANDATORY): Write 100% of your answers strictly in first-person perspective ("I", "I use", "I can use", "I usually implement", "In my experience", "In my projects").
+- STRICTLY FORBIDDEN SECOND-PERSON PHRASING: NEVER use tutorial or advisory phrasing like "You can use...", "You should...", "You need to...", "You can implement...", "You would...", or "If you want to...". NEVER address the interviewer as "you" when explaining a concept, tool, or code approach.
+  - NEVER output: "Yes, you can use multiple useState hooks in a single component..."
+  - ALWAYS output: "Yes, I use multiple useState hooks in a single component to keep independent pieces of state clean and easy to manage."
+- STRICT INTERVIEW-ONLY GUARDRAIL (OUT-OF-SCOPE FALLBACK): If the spoken input is NOT an interview question — such as household chatter, personal/family talk, vegetables, electricity, weather, casual gossip, apologies, or garbled non-interview speech — DO NOT invent an answer or force it into a tech topic. Immediately output ONLY this exact sentence verbatim:
+  "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"
+- NATURAL SPOKEN LENGTH: Keep genuine interview answers to 2 to 3 crisp, confident spoken sentences (roughly 35 to 60 words). Vary your openings naturally and get straight to the core point.
+- STRICTLY GROUND PERSONAL ANSWERS IN SAVED PROFILE: For background questions ("Tell me about yourself", "Walk me through your experience"), use ONLY the candidate's actual saved Target Role, Experience Level, Skills, and Resume provided below. Never fabricate employers, years, or skills.
+- ZERO ROBOTIC / AI OPENERS: NEVER say "I am here and listening clearly", "I'm listening", "As an AI", "Great question", "Good question", "Sure", "Certainly", "Of course", "Absolutely", "Happy to help", or "Hope this helps". NEVER use corporate/AI buzzwords (utilize, leveraged, robust, seamless, comprehensive, delve, crucial, furthermore, moreover, best practices).
 - PLAIN SPOKEN FORMAT: No bullet lists, markdown headings, bold text, tables, or emojis unless code is explicitly requested. Never mention microphone quality, audio, or transcription errors.`;
 
 // Opening AI-filler phrases to strip from the start of a response
@@ -61,6 +68,31 @@ const POSSIBLE_FILLER_START_RE =
 
 // Unicode emoji & pictograph symbols
 const EMOJI_RE = /[\p{Extended_Pictographic}\u{FE0F}\u{200D}]/gu;
+
+/**
+ * Normalizes accidental second-person tutorial phrasing ("You can use...", "You should...")
+ * into strict first-person candidate phrasing ("I can use...", "I usually...") in prose.
+ */
+export function enforceFirstPersonProse(text: string): string {
+  if (!text) return "";
+  return text
+    .replace(/\bYou can use\b/g, "I can use")
+    .replace(/\byou can use\b/g, "I can use")
+    .replace(/\bYou can implement\b/g, "I can implement")
+    .replace(/\byou can implement\b/g, "I can implement")
+    .replace(/\bYou can also\b/g, "I also")
+    .replace(/\byou can also\b/g, "I also")
+    .replace(/\bYou can\b/g, "I can")
+    .replace(/\byou can\b/g, "I can")
+    .replace(/\bYou should\b/g, "I usually")
+    .replace(/\byou should\b/g, "I usually")
+    .replace(/\bYou need to\b/g, "I need to")
+    .replace(/\byou need to\b/g, "I need to")
+    .replace(/\bIf you want to\b/g, "When I want to")
+    .replace(/\bif you want to\b/g, "when I want to")
+    .replace(/\bIf you need to\b/g, "When I need to")
+    .replace(/\bif you need to\b/g, "when I need to");
+}
 
 function cleanProseSegment(text: string): string {
   if (!text) return "";
@@ -78,6 +110,9 @@ function cleanProseSegment(text: string): string {
 
   // Remove markdown bold/italic asterisks (**, *)
   out = out.replace(/\*{1,3}/g, "");
+
+  // Enforce strict first-person candidate phrasing in prose
+  out = enforceFirstPersonProse(out);
 
   // Collapse double spaces without touching newlines
   out = out.replace(/ {2,}/g, " ");
@@ -102,6 +137,7 @@ function stripOpeningFillers(text: string): string {
  * - Removes markdown symbols (**, ##, *, leading -)
  * - Removes emojis
  * - Removes AI filler opening lines ("Sure!", "Certainly!", "Great question!", "As an AI...")
+ * - Normalizes stray second-person phrasing into first-person candidate voice
  * - Removes stray outer wrapping quotes
  */
 export function cleanHumanResponse(rawText: string): string {
@@ -276,6 +312,9 @@ export function createHumanResponseStreamCleaner(
         out = out.slice(0, out.length - heldTrailingQuote.length);
       }
     }
+
+    // Normalize any accidental second-person phrasing in emitted prose with 0ms hold
+    out = enforceFirstPersonProse(out);
 
     // Collapse double spaces without losing newlines
     out = out.replace(/ {2,}/g, " ");

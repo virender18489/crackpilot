@@ -6,6 +6,15 @@ import {
   transcribeWithGroqWhisperEnglish,
   type SttProfileContext,
 } from "../server/sttConfig.ts";
+import { ensureKeepAliveHttpPool } from "./utils/hotPathCache.ts";
+import {
+  getDeepgramKeyPool,
+  getGeminiKeyPool,
+  getGroqKeyPool,
+  getOpenAIKeyPool,
+} from "./utils/keyPool.ts";
+
+ensureKeepAliveHttpPool();
 
 interface TranscribeMeta extends SttProfileContext {
   language?: string;
@@ -19,12 +28,6 @@ interface TranscribeJsonBody extends TranscribeMeta {
 
 const MAX_AUDIO_BYTES = 12 * 1024 * 1024; // 12 MB safety cap
 const MIN_WAV_BYTES = 44 + 12800; // 44-byte header + >=0.4s @ 16kHz 16-bit mono
-
-function readCleanKey(name: string): string {
-  const raw = (process.env[name] || "").trim().replace(/^['"]|['"]$/g, "");
-  if (!raw || /your_|placeholder/i.test(raw)) return "";
-  return raw;
-}
 
 async function readRawBuffer(req: IncomingMessage): Promise<Buffer> {
   const existing = (req as IncomingMessage & { body?: unknown }).body;
@@ -251,12 +254,17 @@ export default async function handler(
     return;
   }
 
-  const deepgramKey = readCleanKey("DEEPGRAM_API_KEY");
-  const groqKey = readCleanKey("GROQ_API_KEY");
-  const openaiKey = readCleanKey("OPENAI_API_KEY");
-  const geminiKey = readCleanKey("GEMINI_API_KEY");
+  const deepgramPool = getDeepgramKeyPool();
+  const groqPool = getGroqKeyPool();
+  const openaiPool = getOpenAIKeyPool();
+  const geminiPool = getGeminiKeyPool();
 
-  if (!deepgramKey && !groqKey && !openaiKey && !geminiKey) {
+  if (
+    !deepgramPool.hasKeys() &&
+    !groqPool.hasKeys() &&
+    !openaiPool.hasKeys() &&
+    !geminiPool.hasKeys()
+  ) {
     res.statusCode = 503;
     res.end(
       JSON.stringify({
@@ -269,21 +277,20 @@ export default async function handler(
 
   const errors: string[] = [];
 
-  // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + dynamic role/skills/resume/JD keyterms)
-  if (deepgramKey) {
+  // Tier 1: Deepgram (multi-key round-robin + instant 429/502/503/timeout failover)
+  if (deepgramPool.hasKeys()) {
     try {
-      const { text, language: matchedLang } = await transcribeWithDeepgramEnglish(
-        audioBuffer,
-        cleanMime,
-        deepgramKey,
-        meta
+      const { text, language: matchedLang } = await deepgramPool.executeWithFailover(
+        ({ key }) =>
+          transcribeWithDeepgramEnglish(audioBuffer, cleanMime, key, meta),
+        { timeoutMs: 3500, cooldownMs: 15_000 }
       );
       res.statusCode = 200;
       res.end(
         JSON.stringify({
           text,
           engine: "deepgram",
-          model: "nova-3",
+          model: "nova-2",
           language: matchedLang,
         })
       );
@@ -295,14 +302,13 @@ export default async function handler(
     }
   }
 
-  // Tier 2: Automatic fallback to Groq Whisper (whisper-large-v3-turbo, locked English + dynamic tech prompt)
-  if (groqKey) {
+  // Tier 2: Automatic fallback to Groq Whisper (multi-key failover)
+  if (groqPool.hasKeys()) {
     try {
-      const text = await transcribeWithGroqWhisperEnglish(
-        audioBuffer,
-        cleanMime,
-        groqKey,
-        meta
+      const text = await groqPool.executeWithFailover(
+        ({ key }) =>
+          transcribeWithGroqWhisperEnglish(audioBuffer, cleanMime, key, meta),
+        { timeoutMs: 3500, cooldownMs: 15_000 }
       );
       res.statusCode = 200;
       res.end(
@@ -321,14 +327,13 @@ export default async function handler(
     }
   }
 
-  // Tier 3: OpenAI Whisper fallback (locked English + dynamic tech prompt)
-  if (openaiKey && openaiKey.startsWith("sk-")) {
+  // Tier 3: OpenAI Whisper fallback (multi-key failover)
+  if (openaiPool.hasKeys()) {
     try {
-      const text = await transcribeWithOpenAIWhisper(
-        audioBuffer,
-        cleanMime,
-        openaiKey,
-        meta
+      const text = await openaiPool.executeWithFailover(
+        ({ key }) =>
+          transcribeWithOpenAIWhisper(audioBuffer, cleanMime, key, meta),
+        { timeoutMs: 3500, cooldownMs: 15_000 }
       );
       res.statusCode = 200;
       res.end(
@@ -342,14 +347,13 @@ export default async function handler(
     }
   }
 
-  // Tier 4: Gemini transcription fallback (strictly English)
-  if (geminiKey) {
+  // Tier 4: Gemini transcription fallback (multi-key failover)
+  if (geminiPool.hasKeys()) {
     try {
-      const text = await transcribeWithGeminiFallback(
-        audioBuffer,
-        cleanMime,
-        meta,
-        geminiKey
+      const text = await geminiPool.executeWithFailover(
+        ({ key }) =>
+          transcribeWithGeminiFallback(audioBuffer, cleanMime, meta, key),
+        { timeoutMs: 4500, cooldownMs: 15_000 }
       );
       res.statusCode = 200;
       res.end(

@@ -251,7 +251,7 @@ export function attachLiveQaWebSocketServer(
 
       ws.on("error", () => {
         clearUpstreamKeepAlive();
-        if (!triedFallbackLang && lang === "en-IN" && !closedByClient) {
+        if (!triedFallbackLang && !closedByClient) {
           triedFallbackLang = true;
           connectUpstream("en");
         }
@@ -259,12 +259,7 @@ export function attachLiveQaWebSocketServer(
 
       ws.on("close", (code) => {
         clearUpstreamKeepAlive();
-        if (
-          !triedFallbackLang &&
-          lang === "en-IN" &&
-          !closedByClient &&
-          code !== 1000
-        ) {
+        if (!triedFallbackLang && !closedByClient && code !== 1000) {
           triedFallbackLang = true;
           connectUpstream("en");
           return;
@@ -275,7 +270,7 @@ export function attachLiveQaWebSocketServer(
       });
     };
 
-    connectUpstream("en-IN");
+    connectUpstream("en");
 
     clientWs.on("message", (data, isBinary) => {
       if (upstream && upstream.readyState === WebSocket.OPEN) {
@@ -498,7 +493,7 @@ export function attachLiveQaWebSocketServer(
       };
 
       const liveProfile = contextProvider?.getProfile();
-      const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en-IN", true, {
+      const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en", true, {
         role: liveProfile?.role,
         skills: liveProfile?.skills,
         resumeText: liveProfile?.resumeText,

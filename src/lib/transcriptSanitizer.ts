@@ -8,8 +8,8 @@
 const CLIENT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/\b(?:jawascript|java\s+script|jawa\s+script)\b/gi, "JavaScript"],
   [/\b(?:type\s+script|typscript)\b/gi, "TypeScript"],
-  [/\b(?:react\s+js|re\s+act(?:\s+js)?)\b/gi, "React.js"],
-  [/\b(?:next\s+knee|next\s+ne|next\s+js|next\s+j\s+s|next\s+chase|next\s+yes)\b/gi, "Next.js"],
+  [/\b(?:react\s+js)\b/gi, "React.js"],
+  [/\b(?:next\s+knee|next\s+ne|next\s+js|next\s+j\s+s)\b/gi, "Next.js"],
   [/\b(?:node\s+js|node\s+j\s+s|know\s+js)\b/gi, "Node.js"],
   [/\b(?:virtual\s+dome|virtual\s+doom|virtual\s+damn|virtual\s+dawn)\b/gi, "Virtual DOM"],
   [/\b(?:lingual\s+dome|real\s+dome|real\s+doom|reel\s+dom|reel\s+dome|real\s+damn)\b/gi, "Real DOM"],

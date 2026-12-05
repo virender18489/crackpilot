@@ -40,6 +40,7 @@ import { sanitizePhoneticQuestion } from "./server/phoneticSanitizer.ts";
 import {
   HUMAN_STYLE_MAX_TOKENS,
   HUMAN_STYLE_TEMPERATURE,
+  OUT_OF_SCOPE_FALLBACK_MESSAGE,
   createHumanResponseStreamCleaner,
 } from "./src/lib/humanStyle.ts";
 import {
@@ -80,7 +81,10 @@ import {
   handleAdminResetPasswordRequest,
   verifyAdminCredentialsWithFirestore,
 } from "./server/adminPasswordResetService.ts";
-import { shouldBackendIgnoreTranscript } from "./src/lib/questionFilter.ts";
+import {
+  isOffTopicHouseholdQuestion,
+  shouldBackendIgnoreTranscript,
+} from "./src/lib/questionFilter.ts";
 import type {
   ActiveProblemContext,
   AnswerStyle,
@@ -220,7 +224,27 @@ import {
   verifyFirestoreToken,
   authenticateOrRegisterFirestoreWorkspaceUser,
 } from "./api/_firebase.ts";
+import {
+  answerStreamCoalescer,
+  buildSemanticAnswerCacheKey,
+  checkSessionThrottle,
+  ensureKeepAliveHttpPool,
+  getCachedInterviewAnswer,
+  isPersonalOrUncacheableQuestion,
+  replayCachedAnswerAsSse,
+  runInBackground,
+  setCachedInterviewAnswer,
+} from "./api/utils/hotPathCache.ts";
+import {
+  getDeepgramKeyPool,
+  getGeminiKeyPool,
+  getGroqKeyPool,
+  getOpenAIKeyPool,
+  isRetryableUpstreamError,
+} from "./api/utils/keyPool.ts";
 import { runLivePipelineSmokeDiagnostics } from "./server/diagnosticsRunner.ts";
+
+ensureKeepAliveHttpPool();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4279,6 +4303,7 @@ async function startServer() {
 
     const {
       token,
+      sessionId,
       question,
       role,
       experience,
@@ -4296,6 +4321,7 @@ async function startServer() {
       force,
     } = req.body as {
       token?: string;
+      sessionId?: string;
       question?: string;
       role?: string;
       experience?: string;
@@ -4347,7 +4373,13 @@ async function startServer() {
     }
 
     const effectiveToken = (token || activeToken?.token || "").trim();
-    const dedupClientKey = effectiveToken || ip;
+    const headerSessionId = req.headers["x-crackpilot-session-id"];
+    const sessionKey =
+      (typeof sessionId === "string" && sessionId.trim()) ||
+      (typeof headerSessionId === "string" && headerSessionId.trim()) ||
+      effectiveToken ||
+      ip;
+    const dedupClientKey = effectiveToken || sessionKey || ip;
     if (!force && isDuplicateQuestionWithinWindow(dedupClientKey, cleanQuestion)) {
       res.status(200).json({
         ok: true,
@@ -4355,6 +4387,38 @@ async function startServer() {
         duplicate: true,
         reason: "duplicate_within_5s",
       });
+      return;
+    }
+    if (!force) {
+      const sessionGuard = checkSessionThrottle(sessionKey, 1200);
+      if (!sessionGuard.allowed) {
+        res.setHeader("Retry-After", String(sessionGuard.retryAfterSec));
+        res.status(429).json({
+          error: "Please pause briefly between rapid questions.",
+          retryAfterMs: sessionGuard.retryAfterMs,
+          throttled: true,
+        });
+        return;
+      }
+    }
+
+    // Stage 2 Strict Out-of-Scope Fallback (0 credits deducted, 0 LLM latency):
+    // If a longer non-interview household/personal/weather/gossip question reached the backend,
+    // immediately stream the exact out-of-scope message without invoking any LLM or deducting quota.
+    if (isOffTopicHouseholdQuestion(cleanQuestion, effectiveProfileCtx)) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders();
+      res.write(
+        `data: ${JSON.stringify({ meta: { engine: "guardrail", model: "interview-scope-guard" } })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({ chunk: OUT_OF_SCOPE_FALLBACK_MESSAGE, text: OUT_OF_SCOPE_FALLBACK_MESSAGE })}\n\n`
+      );
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
       return;
     }
     const isDemoAccount = Boolean(
@@ -4409,12 +4473,19 @@ async function startServer() {
     let headersOpened = false;
     let quotaAllowed = !useParallelFirestoreGate;
     let quotaDenied = false;
-    let commitUsagePromise: Promise<void> | null = null;
+    let clientClosed = false;
     const bufferedEvents: Array<Record<string, unknown>> = [];
     const llmAbortController = new AbortController();
 
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        llmAbortController.abort();
+      }
+    });
+
     const openSseHeaders = () => {
-      if (headersOpened) return;
+      if (headersOpened || clientClosed) return;
       headersOpened = true;
       const serverTimingParts = [`region;desc="${region}"`];
       if (gateMs !== null) {
@@ -4436,6 +4507,7 @@ async function startServer() {
     }
 
     const writeSsePayload = (payload: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
       let outboundPayload: Record<string, unknown> = payload;
       const meta = payload.meta as { engine?: string; model?: string } | undefined;
       if (meta?.engine) {
@@ -4490,13 +4562,15 @@ async function startServer() {
           const finalAnswer = accumulatedAnswer.trim();
           if (finalAnswer) {
             qaLogged = true;
-            void logFirestoreQa({
-              token: effectiveToken || "anonymous",
-              question: cleanQuestion,
-              answer: finalAnswer,
-              latencyMs: Date.now() - startedAt,
-              engine: loggedEngine,
-            });
+            runInBackground(() =>
+              logFirestoreQa({
+                token: effectiveToken || "anonymous",
+                question: cleanQuestion,
+                answer: finalAnswer,
+                latencyMs: Date.now() - startedAt,
+                engine: loggedEngine,
+              })
+            );
           }
         }
         outboundPayload = {
@@ -4538,7 +4612,8 @@ async function startServer() {
           }
           quotaAllowed = true;
           openSseHeaders();
-          commitUsagePromise = gate.commitIncrement();
+          // Non-blocking background write off the critical SSE response path
+          runInBackground(() => gate.commitIncrement());
           broadcastEvent({
             type: "quota_updated",
             tokenValue: effectiveToken,
@@ -4553,7 +4628,7 @@ async function startServer() {
       : null;
 
     const sendEvent = (payload: Record<string, unknown>) => {
-      if (quotaDenied) return;
+      if (quotaDenied || clientClosed) return;
       if (!quotaAllowed) {
         bufferedEvents.push(payload);
         return;
@@ -4566,18 +4641,17 @@ async function startServer() {
       if (quotaGatePromise) {
         const gate = await quotaGatePromise;
         if (!gate.allowed) {
-          if (!headersOpened) {
+          if (!headersOpened && !clientClosed) {
             res.status(gate.status).json({ error: gate.reason, quota: gate.quota });
-          } else {
+          } else if (!res.writableEnded) {
             res.end();
           }
           return;
         }
       }
-      if (commitUsagePromise) {
-        await commitUsagePromise;
+      if (!res.writableEnded) {
+        res.end();
       }
-      res.end();
     };
 
     // Priority 0: Knowledge Engine Custom Q&A Match (exact or paraphrased)
@@ -4676,21 +4750,21 @@ async function startServer() {
       normalizeAnswerStyle(answerStyle || activeProfile.answerStyle) ===
         "Detailed Explanation (In-Depth Human Answer)";
     const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Contrast all three directly in 2 to 3 natural spoken sentences. Vary your opening—skip textbook templates, AI filler, or robotic phrasing.`
-      : `Explain the practical difference in 2 to 3 natural spoken sentences. Vary your opening naturally—no textbook formulas, robotic filler, or AI buzzwords.`;
+      ? `Reply strictly in first-person candidate voice ("I", "I use", "I can use" — NEVER "you can use", "you should", or "you need to"). Contrast all three directly in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
+      : `Reply strictly in first-person candidate voice ("I", "I use", "I can use" — NEVER "you can use", "you should", or "you need to"). Explain the practical difference in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
 
     const standardFormatInstruction = isDetailedStyle
-      ? `Answer the exact question asked in 3 crisp, natural spoken sentences. Vary your sentence opening naturally, ground any personal details strictly in the saved profile/resume, and use zero AI filler or robotic phrasing.${langConstraintHint}`
-      : `Answer the exact question asked in 2 to 3 crisp, natural spoken sentences. Vary how you start—never use a rigid "X is a... I use it to..." template, never say "I am here and listening clearly", "As an AI", or "Great question", and ground personal answers strictly in the saved profile/resume.${langConstraintHint}`;
+      ? `Reply strictly in first-person candidate voice ("I", "I use", "I can use", "In my experience" — NEVER "you can use", "you should", "you need to", or "if you want to"). Answer in 3 crisp, natural spoken sentences, grounded in the saved profile/resume, with zero AI filler. If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
+      : `Reply strictly in first-person candidate voice ("I", "I use", "I can use", "I usually implement" — NEVER "you can use", "you should", "you need to", or "if you want to"). Answer in 2 to 3 crisp spoken sentences with zero robotic openers ("Great question", "As an AI", "I am here and listening clearly"). If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
-        ? `Recent coding discussion:\n${recentContext}\n\nInterviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
-        : `Interviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
+        ? `Recent coding discussion:\n${recentContext}\n\nInterviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly in first-person candidate voice ("I", "I use" — NEVER "you can use") with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
+        : `Interviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly in first-person candidate voice ("I", "I use" — NEVER "you can use") with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
       : isCodeReq
         ? recentContext
-          ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
-          : `Question:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
+          ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
+          : `Question:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
         : isComparisonReq
           ? recentContext
             ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
@@ -4706,233 +4780,341 @@ async function startServer() {
           ? 140
           : HUMAN_STYLE_MAX_TOKENS;
 
-    let streamedAnyChunk = false;
-    const groqKey = (process.env.GROQ_API_KEY || "")
-      .trim()
-      .replace(/^['"]|['"]$/g, "");
-    const validGroqKey =
-      groqKey && !/your_|placeholder/i.test(groqKey) ? groqKey : "";
+    const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
+      hasImage: false,
+      useDsaFollowUp: isDsaFollowUp,
+      hasHistory: recentContext.length > 0,
+    });
+    const semanticCacheKey = isCacheableGeneralQuestion
+      ? buildSemanticAnswerCacheKey({
+          question: cleanQuestion,
+          role: role || activeProfile.role,
+          answerStyle: answerStyle || activeProfile.answerStyle,
+          answerLanguage: answerLanguage || activeProfile.answerLanguage,
+          fastMode: Boolean(fastMode),
+        })
+      : "";
 
-    // Pipeline A: Groq with lowest-latency instant model & streaming
-    if (validGroqKey && !quotaDenied) {
-      try {
-        const { emittedChars } = await streamGroqChatCompletion({
-          apiKey: validGroqKey,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          temperature: HUMAN_STYLE_TEMPERATURE,
-          topP: 0.9,
-          frequencyPenalty: 0.25,
-          presencePenalty: 0.15,
-          maxTokens: targetMaxTokens,
-          preferFastModel: !isCodeReq && !isDsaFollowUp,
+    if (semanticCacheKey && !quotaDenied) {
+      const cached = getCachedInterviewAnswer(semanticCacheKey);
+      if (cached) {
+        replayCachedAnswerAsSse(cached, sendEvent);
+        await finishSseResponse();
+        return;
+      }
+    }
+
+    const groqPool = getGroqKeyPool();
+    const openaiPool = getOpenAIKeyPool();
+    const geminiPool = getGeminiKeyPool();
+
+    const runUpstreamPipeline = async (emit: {
+      onMeta: (meta: { engine: string; model: string }) => void;
+      onDelta: (chunk: string) => void;
+      signal: AbortSignal;
+    }): Promise<{ engine: string; model: string }> => {
+      let producedAny = false;
+      let resolvedEngine = "ai";
+      let resolvedModel = "";
+
+      // Pipeline A: Groq multi-key pool with instant 429/502/503/timeout failover
+      if (groqPool.hasKeys() && !emit.signal.aborted) {
+        try {
+          const { model, emittedChars } = await streamGroqChatCompletion({
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userPrompt },
+            ],
+            temperature: HUMAN_STYLE_TEMPERATURE,
+            topP: 0.9,
+            frequencyPenalty: 0.25,
+            presencePenalty: 0.15,
+            maxTokens: targetMaxTokens,
+            preferFastModel: !isCodeReq && !isDsaFollowUp,
+            signal: emit.signal,
+            onMeta: (m) => {
+              resolvedEngine = "groq";
+              resolvedModel = m;
+              emit.onMeta({ engine: "groq", model: m });
+            },
+            onDelta: (delta) => {
+              producedAny = true;
+              emit.onDelta(delta);
+            },
+          });
+          if (emittedChars > 0) {
+            return { engine: "groq", model };
+          }
+        } catch (groqErr) {
+          if (emit.signal.aborted) throw groqErr;
+          console.warn(
+            "[/api/answer] Groq pool failed, silently falling back to next provider:",
+            groqErr instanceof Error ? groqErr.message : String(groqErr)
+          );
+          if (producedAny) {
+            return { engine: resolvedEngine, model: resolvedModel };
+          }
+        }
+      }
+
+      // Priority 2: OpenAI multi-key pool
+      if (openaiPool.hasKeys() && !emit.signal.aborted) {
+        const openaiKeys = openaiPool.getOrderedKeys().slice(0, 4);
+        for (let idx = 0; idx < openaiKeys.length; idx++) {
+          const keyEntry = openaiKeys[idx];
+          try {
+            const connectController = new AbortController();
+            let timedOut = false;
+            const timer = setTimeout(() => {
+              timedOut = true;
+              connectController.abort();
+            }, 3500);
+            const onAbort = () => connectController.abort();
+            emit.signal.addEventListener("abort", onAbort, { once: true });
+
+            let openaiRes: Response;
+            try {
+              openaiRes = await fetch("https://api.openai.com/v1/chat/completions", {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${keyEntry.key}`,
+                  Connection: "keep-alive",
+                },
+                signal: connectController.signal,
+                body: JSON.stringify({
+                  model: "gpt-4o-mini",
+                  stream: true,
+                  temperature: HUMAN_STYLE_TEMPERATURE,
+                  top_p: 0.9,
+                  frequency_penalty: 0.35,
+                  presence_penalty: 0.2,
+                  max_tokens: targetMaxTokens,
+                  messages: [
+                    { role: "system", content: systemPrompt },
+                    { role: "user", content: userPrompt },
+                  ],
+                }),
+              });
+            } finally {
+              clearTimeout(timer);
+              emit.signal.removeEventListener("abort", onAbort);
+            }
+
+            if (!openaiRes.ok || !openaiRes.body) {
+              const errText = await openaiRes.text().catch(() => "");
+              const err = new Error(
+                `OpenAI ${keyEntry.id} Chat error (${openaiRes.status}): ${errText.slice(0, 140)}`
+              );
+              if (isRetryableUpstreamError(err, openaiRes.status)) {
+                openaiPool.markUnhealthy(keyEntry.key, `http_${openaiRes.status}`, 15_000);
+                if (idx + 1 < openaiKeys.length) continue;
+              }
+              throw err;
+            }
+
+            openaiPool.markHealthy(keyEntry.key);
+            const reader = openaiRes.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
+            let metaSent = false;
+            let emittedChars = 0;
+            const openaiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+              if (!metaSent) {
+                metaSent = true;
+                resolvedEngine = "openai";
+                resolvedModel = "gpt-4o-mini";
+                emit.onMeta({ engine: "openai", model: "gpt-4o-mini" });
+              }
+              emittedChars += cleanText.length;
+              producedAny = true;
+              emit.onDelta(cleanText);
+            });
+
+            while (true) {
+              if (emit.signal.aborted) {
+                try {
+                  await reader.cancel();
+                } catch {}
+                throw new DOMException("Aborted", "AbortError");
+              }
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split("\n");
+              buffer = lines.pop() || "";
+              for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed.startsWith("data:")) continue;
+                const dataStr = trimmed.slice(5).trim();
+                if (dataStr === "[DONE]") continue;
+                try {
+                  const parsed = JSON.parse(dataStr) as {
+                    choices?: Array<{ delta?: { content?: string } }>;
+                  };
+                  const delta = parsed.choices?.[0]?.delta?.content;
+                  if (delta) {
+                    openaiQuoteStripper.push(delta);
+                  }
+                } catch {
+                  // Ignore incomplete fragments
+                }
+              }
+            }
+
+            openaiQuoteStripper.flush();
+            if (emittedChars > 0) {
+              return { engine: "openai", model: "gpt-4o-mini" };
+            }
+          } catch (openaiErr) {
+            if (emit.signal.aborted && !producedAny) throw openaiErr;
+            console.warn(
+              "[/api/answer] OpenAI failed, silently falling back to Gemini:",
+              openaiErr instanceof Error ? openaiErr.message : String(openaiErr)
+            );
+            if (producedAny) {
+              return { engine: resolvedEngine, model: resolvedModel };
+            }
+            if (idx + 1 < openaiKeys.length) continue;
+          }
+        }
+      }
+
+      // Pipeline B (Mandatory Silent Fallback): Gemini multi-key pool
+      if (geminiPool.hasKeys() && !emit.signal.aborted) {
+        try {
+          const { model, stream } = await generateContentStreamResilient({
+            contents: userPrompt,
+            config: {
+              systemInstruction: systemPrompt,
+              temperature: HUMAN_STYLE_TEMPERATURE,
+              topP: 0.9,
+              maxOutputTokens: targetMaxTokens,
+              thinkingConfig: { thinkingBudget: 0 },
+            },
+          });
+          resolvedEngine = "gemini";
+          resolvedModel = model;
+          emit.onMeta({ engine: "gemini", model });
+          const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+            producedAny = true;
+            emit.onDelta(cleanText);
+          });
+
+          for await (const chunk of stream) {
+            if (emit.signal.aborted) break;
+            if (chunk.text) {
+              geminiQuoteStripper.push(chunk.text);
+            }
+          }
+          geminiQuoteStripper.flush();
+          if (producedAny) {
+            return { engine: "gemini", model };
+          }
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : "Failed to generate answer.";
+          console.error("[/api/answer] All answer providers failed:", message);
+        }
+      }
+
+      if (producedAny) {
+        return { engine: resolvedEngine, model: resolvedModel };
+      }
+
+      throw new Error(
+        "AI answer service is temporarily unavailable. Please verify your GROQ_API_KEY or GEMINI_API_KEY and try again."
+      );
+    };
+
+    let streamedAnyChunk = false;
+
+    try {
+      if (semanticCacheKey) {
+        const coalescedResult = await answerStreamCoalescer.subscribeOrRun(
+          semanticCacheKey,
+          runUpstreamPipeline,
+          {
+            signal: llmAbortController.signal,
+            onMeta: (meta) => sendEvent({ meta }),
+            onDelta: (delta) => {
+              streamedAnyChunk = true;
+              sendEvent({ chunk: delta, text: delta });
+            },
+          }
+        );
+
+        if (
+          !coalescedResult.coalesced &&
+          coalescedResult.answer.trim().length > 16 &&
+          coalescedResult.answer.trim() !== OUT_OF_SCOPE_FALLBACK_MESSAGE
+        ) {
+          setCachedInterviewAnswer(semanticCacheKey, {
+            answer: coalescedResult.answer,
+            engine: coalescedResult.engine,
+            model: coalescedResult.model,
+          });
+        }
+      } else {
+        await runUpstreamPipeline({
           signal: llmAbortController.signal,
-          onMeta: (model) => {
-            sendEvent({ meta: { engine: "groq", model } });
-          },
+          onMeta: (meta) => sendEvent({ meta }),
           onDelta: (delta) => {
             streamedAnyChunk = true;
             sendEvent({ chunk: delta, text: delta });
           },
         });
-        if (emittedChars > 0) {
-          sendEvent({ done: true });
-          await finishSseResponse();
-          return;
-        }
-      } catch (groqErr) {
-        if (quotaDenied) {
-          await finishSseResponse();
-          return;
-        }
-        console.warn(
-          "[/api/answer] Groq failed, silently falling back to next provider:",
-          groqErr instanceof Error ? groqErr.message : String(groqErr)
-        );
-        if (streamedAnyChunk) {
-          sendEvent({ done: true });
-          await finishSseResponse();
-          return;
-        }
       }
-    }
 
-    if (quotaDenied) {
+      if (quotaDenied || clientClosed) {
+        await finishSseResponse();
+        return;
+      }
+
+      sendEvent({ done: true });
       await finishSseResponse();
-      return;
-    }
-
-    // Priority 2: OpenAI (if configured)
-    if (hasOpenAIKey() && !quotaDenied) {
-      try {
-        const openaiRes = await fetch(
-          "https://api.openai.com/v1/chat/completions",
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-            },
-            body: JSON.stringify({
-              model: "gpt-4o-mini",
-              stream: true,
-              temperature: HUMAN_STYLE_TEMPERATURE,
-              top_p: 0.9,
-              frequency_penalty: 0.35,
-              presence_penalty: 0.2,
-              max_tokens: targetMaxTokens,
-              messages: [
-                { role: "system", content: systemPrompt },
-                { role: "user", content: userPrompt },
-              ],
-            }),
-          }
-        );
-
-        if (!openaiRes.ok || !openaiRes.body) {
-          const errText = await openaiRes.text().catch(() => "");
-          throw new Error(
-            `OpenAI Chat error (${openaiRes.status}): ${errText.slice(0, 140)}`
-          );
-        }
-
-        const reader = openaiRes.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let metaSent = false;
-        let emittedChars = 0;
-        const openaiQuoteStripper = createQuoteStripEmitter((cleanText) => {
-          if (!metaSent) {
-            metaSent = true;
-            sendEvent({ meta: { engine: "openai", model: "gpt-4o-mini" } });
-          }
-          emittedChars += cleanText.length;
-          streamedAnyChunk = true;
-          sendEvent({ chunk: cleanText, text: cleanText });
-        });
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith("data:")) continue;
-            const dataStr = trimmed.slice(5).trim();
-            if (dataStr === "[DONE]") continue;
-            try {
-              const parsed = JSON.parse(dataStr) as {
-                choices?: Array<{ delta?: { content?: string } }>;
-              };
-              const delta = parsed.choices?.[0]?.delta?.content;
-              if (delta) {
-                openaiQuoteStripper.push(delta);
-              }
-            } catch {
-              // Ignore incomplete fragments
-            }
-          }
-        }
-
-        openaiQuoteStripper.flush();
-
-        if (emittedChars > 0) {
-          sendEvent({ done: true });
-          await finishSseResponse();
-          return;
-        }
-      } catch (openaiErr) {
-        console.warn(
-          "[/api/answer] OpenAI failed, silently falling back to Gemini:",
-          openaiErr instanceof Error ? openaiErr.message : String(openaiErr)
-        );
-        if (streamedAnyChunk) {
-          sendEvent({ done: true });
-          await finishSseResponse();
-          return;
-        }
+    } catch (err) {
+      if (quotaDenied || clientClosed || (err instanceof Error && err.name === "AbortError")) {
+        await finishSseResponse();
+        return;
       }
-    }
-
-    // Pipeline B (Mandatory Silent Fallback): Gemini
-    if (!quotaDenied) {
-      try {
-        const { model, stream } = await generateContentStreamResilient({
-          contents: userPrompt,
-          config: {
-            systemInstruction: systemPrompt,
-            temperature: HUMAN_STYLE_TEMPERATURE,
-            topP: 0.9,
-            maxOutputTokens: targetMaxTokens,
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        });
-        sendEvent({ meta: { engine: "gemini", model } });
-        const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
-          streamedAnyChunk = true;
-          sendEvent({ chunk: cleanText, text: cleanText });
-        });
-
-        for await (const chunk of stream) {
-          if (quotaDenied) break;
-          if (chunk.text) {
-            geminiQuoteStripper.push(chunk.text);
-          }
-        }
-        geminiQuoteStripper.flush();
+      if (streamedAnyChunk) {
         sendEvent({ done: true });
         await finishSseResponse();
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : "Failed to generate answer.";
-        console.error("[/api/answer] All answer providers failed:", message);
-        if (streamedAnyChunk) {
-          sendEvent({ done: true });
-          await finishSseResponse();
-          return;
-        }
-        sendEvent({
-          error:
-            "AI answer service is temporarily unavailable. Please verify your GROQ_API_KEY or GEMINI_API_KEY and try again.",
-        });
-        await finishSseResponse();
+        return;
       }
-      return;
+      sendEvent({
+        error:
+          err instanceof Error
+            ? err.message
+            : "AI answer service is temporarily unavailable. Please try again.",
+      });
+      await finishSseResponse();
     }
-
-    await finishSseResponse();
   };
 
   app.post("/api/answer", handleStreamingInterviewAnswer);
   app.post("/api/incoming-question", handleStreamingInterviewAnswer);
   app.get("/api/incoming-question", async (_req, res) => {
-    const groqKey = (process.env.GROQ_API_KEY || "")
-      .trim()
-      .replace(/^['"]|['"]$/g, "");
-    if (groqKey && !/your_|placeholder/i.test(groqKey)) {
-      await warmGroqConnection(groqKey);
+    const groqPool = getGroqKeyPool();
+    if (groqPool.hasKeys()) {
+      await warmGroqConnection();
     }
     res.json({
       ok: true,
       endpoint: "/api/incoming-question",
       streaming: true,
       ready: true,
-      warmed: true,
+      warmed: groqPool.hasKeys(),
+      poolKeys: groqPool.size(),
     });
   });
 
-  // Live Deepgram Nova-3 WebSocket token / proxy discovery with dynamic role/skills/resume/JD keyterm boosting
+  // Live Deepgram WebSocket token / proxy discovery with dynamic role/skills/resume/JD keyterm boosting
   const handleDeepgramToken: express.RequestHandler = async (req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-    const dgKey = (process.env.DEEPGRAM_API_KEY || "")
-      .trim()
-      .replace(/^['"]|['"]$/g, "");
-    const validDgKey = dgKey && !/your_|placeholder/i.test(dgKey) ? dgKey : "";
-    if (!validDgKey) {
+    const deepgramPool = getDeepgramKeyPool();
+    if (!deepgramPool.hasKeys()) {
       res.json({ ok: false, mode: "fallback", reason: "DEEPGRAM_API_KEY not configured" });
       return;
     }
@@ -4961,10 +5143,18 @@ async function startServer() {
     };
 
     const keyterms = extractDynamicTechKeyterms(profileCtx);
-    const wsUrl = buildDeepgramLiveWsUrl("en-IN", true, profileCtx);
-    const fallbackWsUrl = buildDeepgramLiveWsUrl("en", true, profileCtx);
+    const wsUrl = buildDeepgramLiveWsUrl("en", true, profileCtx);
+    const fallbackWsUrl = buildDeepgramLiveWsUrl("en", false, profileCtx);
 
-    const grant = await requestDeepgramShortLivedToken(validDgKey, 60);
+    const orderedKeys = deepgramPool.getOrderedKeys();
+    let grant: { accessToken: string; expiresIn: number } | null = null;
+    for (const entry of orderedKeys.slice(0, 4)) {
+      grant = await requestDeepgramShortLivedToken(entry.key, 60);
+      if (grant) {
+        deepgramPool.markHealthy(entry.key);
+        break;
+      }
+    }
     if (grant) {
       res.json({
         ok: true,

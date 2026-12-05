@@ -5,12 +5,10 @@ import {
   requestDeepgramShortLivedToken,
   type SttProfileContext,
 } from "../server/sttConfig.ts";
+import { ensureKeepAliveHttpPool } from "./utils/hotPathCache.ts";
+import { getDeepgramKeyPool } from "./utils/keyPool.ts";
 
-function readCleanKey(name: string): string {
-  const raw = (process.env[name] || "").trim().replace(/^['"]|['"]$/g, "");
-  if (!raw || /your_|placeholder/i.test(raw)) return "";
-  return raw;
-}
+ensureKeepAliveHttpPool();
 
 async function readProfileContext(req: IncomingMessage): Promise<SttProfileContext> {
   const parsedUrl = new URL(
@@ -85,8 +83,8 @@ export default async function handler(
     return;
   }
 
-  const deepgramKey = readCleanKey("DEEPGRAM_API_KEY");
-  if (!deepgramKey) {
+  const deepgramPool = getDeepgramKeyPool();
+  if (!deepgramPool.hasKeys()) {
     res.statusCode = 200;
     res.end(
       JSON.stringify({
@@ -101,7 +99,16 @@ export default async function handler(
   const profileCtx = await readProfileContext(req);
   const keyterms = extractDynamicTechKeyterms(profileCtx);
 
-  const grant = await requestDeepgramShortLivedToken(deepgramKey, 60);
+  const orderedKeys = deepgramPool.getOrderedKeys();
+  let grant: { accessToken: string; expiresIn: number } | null = null;
+  for (const entry of orderedKeys.slice(0, 4)) {
+    grant = await requestDeepgramShortLivedToken(entry.key, 60);
+    if (grant) {
+      deepgramPool.markHealthy(entry.key);
+      break;
+    }
+  }
+
   if (grant) {
     res.statusCode = 200;
     res.end(
@@ -110,8 +117,8 @@ export default async function handler(
         mode: "bearer",
         token: grant.accessToken,
         expiresIn: grant.expiresIn,
-        wsUrl: buildDeepgramLiveWsUrl("en-IN", true, profileCtx),
-        fallbackWsUrl: buildDeepgramLiveWsUrl("en", true, profileCtx),
+        wsUrl: buildDeepgramLiveWsUrl("en", true, profileCtx),
+        fallbackWsUrl: buildDeepgramLiveWsUrl("en", false, profileCtx),
         keytermCount: keyterms.length,
         keyterms: keyterms.slice(0, 30),
       })

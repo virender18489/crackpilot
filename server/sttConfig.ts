@@ -935,7 +935,7 @@ function appendDeepgramNova2Keywords(
 }
 
 export function buildDeepgramListenUrl(
-  langCode: "en-IN" | "en" = "en-IN",
+  langCode: "en" | "en-IN" = "en",
   includeKeyterms = true,
   profile?: SttProfileContext
 ): string {
@@ -951,7 +951,7 @@ export function buildDeepgramListenUrl(
 }
 
 export function buildDeepgramLiveWsUrl(
-  langCode: "en-IN" | "en" = "en-IN",
+  langCode: "en" | "en-IN" = "en",
   includeKeyterms = true,
   profile?: SttProfileContext
 ): string {
@@ -1024,8 +1024,8 @@ export async function requestDeepgramShortLivedToken(
 }
 
 /**
- * Strictly English-locked Deepgram Nova-3 transcription with dynamic profile keyterm boosting.
- * Tries en-IN + keyterms first, automatically falling back to en + keyterms (never auto-detect).
+ * Strictly English-locked Deepgram Nova-2 transcription with dynamic profile keyterm boosting.
+ * Uses language="en" first so background Hindi chatter is not mis-transcribed as garbled English.
  */
 export async function transcribeWithDeepgramEnglish(
   audioBuffer: Buffer,
@@ -1033,8 +1033,7 @@ export async function transcribeWithDeepgramEnglish(
   apiKey: string,
   profile?: SttProfileContext
 ): Promise<{ text: string; language: string }> {
-  const attempts: Array<{ lang: "en-IN" | "en"; keyterms: boolean }> = [
-    { lang: "en-IN", keyterms: true },
+  const attempts: Array<{ lang: "en" | "en-IN"; keyterms: boolean }> = [
     { lang: "en", keyterms: true },
     { lang: "en", keyterms: false },
   ];

@@ -260,6 +260,48 @@ function persistStore(): void {
   }
 }
 
+let asyncPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let asyncPersistInFlight = false;
+let asyncPersistDirty = false;
+
+/**
+ * Non-blocking coalesced async disk writer for high-frequency hot-path usage increments
+ * so 10,000+ concurrent requests never block the Node event loop with fs.writeFileSync.
+ */
+function schedulePersistStore(): void {
+  if (!dbCache) return;
+  asyncPersistDirty = true;
+  if (asyncPersistTimer) return;
+  asyncPersistTimer = setTimeout(() => {
+    asyncPersistTimer = null;
+    void flushAsyncPersistStore();
+  }, 50);
+  asyncPersistTimer.unref?.();
+}
+
+async function flushAsyncPersistStore(): Promise<void> {
+  if (asyncPersistInFlight || !asyncPersistDirty || !dbCache) return;
+  asyncPersistInFlight = true;
+  try {
+    while (asyncPersistDirty && dbCache) {
+      asyncPersistDirty = false;
+      const snapshot = JSON.stringify(dbCache, null, 2);
+      const targetPath = resolveStorePath();
+      const targetDir = path.dirname(targetPath);
+      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      await fs.promises.writeFile(tmpPath, snapshot, { mode: 0o600 });
+      await fs.promises.rename(tmpPath, targetPath);
+    }
+  } catch (err) {
+    if (!process.env.VERCEL) {
+      console.error("[AdminStore] Async persist failed:", err);
+    }
+  } finally {
+    asyncPersistInFlight = false;
+  }
+}
+
 function getSigningSecret(): string {
   const envSecret = process.env.ADMIN_SESSION_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) return envSecret;
@@ -1459,7 +1501,7 @@ export function consumeAccountUsage(
       nowMs
     );
   }
-  persistStore();
+  schedulePersistStore();
   return buildQuotaSnapshot(acc, nowMs);
 }
 

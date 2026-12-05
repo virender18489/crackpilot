@@ -18,6 +18,7 @@ import type {
   InterviewSessionRecord,
   TargetProfile,
 } from "../src/types.ts";
+import { TtlLruCache, type CacheStats } from "./utils/hotPathCache.ts";
 
 export const USERS_COLLECTION = "users";
 export const QA_LOGS_COLLECTION = "qa_logs";
@@ -900,21 +901,46 @@ export async function verifyFirestoreToken(token: string): Promise<
   };
 }
 
-const VERIFIED_QUOTA_CACHE = new Map<
-  string,
-  {
-    fetchedAt: number;
-    docId: string;
-    account: AdminAccountRecord;
-    isActive: boolean;
-  }
->();
-const VERIFIED_QUOTA_CACHE_TTL_MS = 12_000;
+interface CachedFirestoreUserEntry {
+  fetchedAt: number;
+  docId: string;
+  account: AdminAccountRecord;
+  isActive: boolean;
+  targetProfile?: TargetProfile | null;
+}
+
+const VERIFIED_QUOTA_CACHE_TTL_MS = 60_000;
+const VERIFIED_QUOTA_CACHE = new TtlLruCache<string, CachedFirestoreUserEntry>({
+  maxEntries: 15_000,
+  ttlMs: VERIFIED_QUOTA_CACHE_TTL_MS,
+});
 
 /**
- * Verifies live Firestore quota in a single read (or 12s healthy-headroom cache)
- * and returns a deferred `commitIncrement` writer so `/api/answer` can run quota verification
- * + Groq streaming in parallel and persist usage before closing without blocking TTFW.
+ * Immediately invalidates the 60s hot-path Profile & Credit cache for a user token
+ * (called automatically on Save Target Profile, credit updates, or status changes).
+ */
+export function invalidateFirestoreUserCache(token: string): void {
+  const clean = (token || "").trim().toUpperCase();
+  if (!clean) return;
+  VERIFIED_QUOTA_CACHE.delete(clean);
+}
+
+export function getFirestoreUserCacheStats(): CacheStats {
+  return VERIFIED_QUOTA_CACHE.stats();
+}
+
+export function getCachedFirestoreTargetProfile(token: string): TargetProfile | null | undefined {
+  const clean = (token || "").trim().toUpperCase();
+  if (!clean) return undefined;
+  const cached = VERIFIED_QUOTA_CACHE.get(clean);
+  if (!cached) return undefined;
+  return cached.targetProfile ?? null;
+}
+
+/**
+ * Verifies live Firestore quota in a single read (or 60s bounded LRU healthy-headroom cache)
+ * and returns a deferred `commitIncrement` writer so `/api/incoming-question` can stream
+ * immediately and persist usage asynchronously without blocking TTFW.
  */
 export async function prepareFirestoreUsageGate(
   token: string,
@@ -958,7 +984,7 @@ export async function prepareFirestoreUsageGate(
 
   const nowMs = Date.now();
   const cacheKey = clean.toUpperCase();
-  const cached = action === "answer" ? VERIFIED_QUOTA_CACHE.get(cacheKey) : undefined;
+  const cached = action === "answer" ? VERIFIED_QUOTA_CACHE.get(cacheKey, nowMs) : undefined;
   let found:
     | {
         docId: string;
@@ -979,6 +1005,7 @@ export async function prepareFirestoreUsageGate(
       docId: cached.docId,
       account: { ...cached.account },
       isActive: cached.isActive,
+      targetProfile: cached.targetProfile ?? null,
     };
   } else {
     found = await getFirestoreUserRecord(clean);
@@ -1080,12 +1107,18 @@ export async function prepareFirestoreUsageGate(
   };
 
   if (updatedAccount.promptLimit - updatedAccount.promptsUsed > 3 && updatedAccount.remainingSeconds > 90) {
-    VERIFIED_QUOTA_CACHE.set(cacheKey, {
-      fetchedAt: nowMs,
-      docId: targetDocId,
-      account: updatedAccount,
-      isActive: found.isActive,
-    });
+    VERIFIED_QUOTA_CACHE.set(
+      cacheKey,
+      {
+        fetchedAt: nowMs,
+        docId: targetDocId,
+        account: updatedAccount,
+        isActive: found.isActive,
+        targetProfile: found.targetProfile ?? null,
+      },
+      VERIFIED_QUOTA_CACHE_TTL_MS,
+      nowMs
+    );
   } else {
     VERIFIED_QUOTA_CACHE.delete(cacheKey);
   }
@@ -1161,6 +1194,7 @@ export async function syncFirestoreRemainingSeconds(
     });
 
     if (!updatedAcc) return null;
+    invalidateFirestoreUserCache(clean);
     return buildFirestoreQuotaSnapshot(updatedAcc.account, updatedAcc.isActive);
   } catch (err) {
     console.error("[Crackpilot Firebase] syncFirestoreRemainingSeconds failed:", err);
@@ -1176,6 +1210,9 @@ export async function updateFirestoreTargetProfile(
   const clean = (token || "").trim();
   if (!firestore || !clean) return false;
 
+  // Immediately invalidate the 60s profile & credit cache before/after persistence
+  invalidateFirestoreUserCache(clean);
+
   try {
     await firestore
       .collection(USERS_COLLECTION)
@@ -1187,6 +1224,7 @@ export async function updateFirestoreTargetProfile(
         },
         { merge: true }
       );
+    invalidateFirestoreUserCache(clean);
     return true;
   } catch (err) {
     console.error("[Crackpilot Firebase] updateFirestoreTargetProfile failed:", err);

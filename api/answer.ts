@@ -23,8 +23,15 @@ import {
   normalizeImagePayload,
   streamScreenVisionSSE,
 } from "../server/visionHelper.ts";
-import { HUMAN_STYLE_MAX_TOKENS, HUMAN_STYLE_TEMPERATURE } from "../src/lib/humanStyle.ts";
-import { shouldBackendIgnoreTranscript } from "../src/lib/questionFilter.ts";
+import {
+  HUMAN_STYLE_MAX_TOKENS,
+  HUMAN_STYLE_TEMPERATURE,
+  OUT_OF_SCOPE_FALLBACK_MESSAGE,
+} from "../src/lib/humanStyle.ts";
+import {
+  isOffTopicHouseholdQuestion,
+  shouldBackendIgnoreTranscript,
+} from "../src/lib/questionFilter.ts";
 import type { ActiveProblemContext } from "../src/types.ts";
 import {
   appLog,
@@ -39,9 +46,29 @@ import {
   pingFirestore,
   prepareFirestoreUsageGate,
 } from "./_firebase.ts";
+import {
+  answerStreamCoalescer,
+  buildSemanticAnswerCacheKey,
+  checkSessionThrottle,
+  ensureKeepAliveHttpPool,
+  getCachedInterviewAnswer,
+  isPersonalOrUncacheableQuestion,
+  replayCachedAnswerAsSse,
+  runInBackground,
+  setCachedInterviewAnswer,
+} from "./utils/hotPathCache.ts";
+import {
+  getGeminiKeyPool,
+  getGroqKeyPool,
+  getOpenAIKeyPool,
+  isRetryableUpstreamError,
+} from "./utils/keyPool.ts";
+
+ensureKeepAliveHttpPool();
 
 interface AnswerBody {
   token?: string;
+  sessionId?: string;
   question?: string;
   image?: string;
   imageBase64?: string;
@@ -76,7 +103,7 @@ function isDuplicateQuestionWithinWindow(
     .trim();
   if (!normalized) return false;
 
-  if (recentQuestionTriggers.size > 400) {
+  if (recentQuestionTriggers.size > 4000) {
     for (const [k, ts] of recentQuestionTriggers.entries()) {
       if (nowMs - ts > DUPLICATE_QUESTION_WINDOW_MS * 2) {
         recentQuestionTriggers.delete(k);
@@ -91,12 +118,6 @@ function isDuplicateQuestionWithinWindow(
   }
   recentQuestionTriggers.set(dedupKey, nowMs);
   return false;
-}
-
-function readCleanKey(name: string): string {
-  const raw = (process.env[name] || "").trim().replace(/^['"]|['"]$/g, "");
-  if (!raw || /your_|placeholder/i.test(raw)) return "";
-  return raw;
 }
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
@@ -114,86 +135,148 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
 
 async function streamOpenAICompatible(params: {
   url: string;
-  apiKey: string;
   model: string;
   engineLabel: string;
   systemPrompt: string;
   userPrompt: string;
   maxTokens?: number;
-  sendEvent: (payload: Record<string, unknown>) => void;
+  signal?: AbortSignal;
+  onMeta: (meta: { engine: string; model: string }) => void;
+  onDelta: (chunk: string) => void;
 }): Promise<number> {
-  const upstream = await fetch(params.url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${params.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: params.model,
-      stream: true,
-      temperature: HUMAN_STYLE_TEMPERATURE,
-      top_p: 0.9,
-      frequency_penalty: 0.35,
-      presence_penalty: 0.2,
-      max_tokens: params.maxTokens ?? HUMAN_STYLE_MAX_TOKENS,
-      messages: [
-        { role: "system", content: params.systemPrompt },
-        { role: "user", content: params.userPrompt },
-      ],
-    }),
-  });
-
-  if (!upstream.ok || !upstream.body) {
-    const errText = await upstream.text().catch(() => "");
-    throw new Error(
-      `${params.engineLabel} upstream status ${upstream.status}: ${errText.slice(0, 140)}`
-    );
+  const pool = getOpenAIKeyPool();
+  const keys = pool.getOrderedKeys().slice(0, 4);
+  if (keys.length === 0) {
+    throw new Error("OpenAI API key not configured.");
   }
 
-  const reader = upstream.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let metaSent = false;
-  let emittedChars = 0;
-  const quoteStripper = createQuoteStripEmitter((cleanText) => {
-    if (!metaSent) {
-      metaSent = true;
-      params.sendEvent({
-        meta: { engine: params.engineLabel.toLowerCase(), model: params.model },
-      });
+  let lastErr: Error = new Error("OpenAI upstream unavailable.");
+
+  for (let idx = 0; idx < keys.length; idx++) {
+    const keyEntry = keys[idx];
+    const connectController = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      connectController.abort();
+    }, 3500);
+    const onAbort = () => connectController.abort();
+    if (params.signal) {
+      if (params.signal.aborted) {
+        clearTimeout(timer);
+        throw new DOMException("Aborted", "AbortError");
+      }
+      params.signal.addEventListener("abort", onAbort, { once: true });
     }
-    emittedChars += cleanText.length;
-    params.sendEvent({ chunk: cleanText, text: cleanText });
-  });
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split("\n");
-    buf = lines.pop() || "";
+    let upstream: Response;
+    try {
+      upstream = await fetch(params.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${keyEntry.key}`,
+          "Content-Type": "application/json",
+          Connection: "keep-alive",
+        },
+        signal: connectController.signal,
+        body: JSON.stringify({
+          model: params.model,
+          stream: true,
+          temperature: HUMAN_STYLE_TEMPERATURE,
+          top_p: 0.9,
+          frequency_penalty: 0.35,
+          presence_penalty: 0.2,
+          max_tokens: params.maxTokens ?? HUMAN_STYLE_MAX_TOKENS,
+          messages: [
+            { role: "system", content: params.systemPrompt },
+            { role: "user", content: params.userPrompt },
+          ],
+        }),
+      });
+    } catch (fetchErr) {
+      clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onAbort);
+      if (params.signal?.aborted && !timedOut) throw fetchErr;
+      pool.markUnhealthy(
+        keyEntry.key,
+        timedOut ? "timeout_3500ms" : "network_error",
+        15_000
+      );
+      lastErr = fetchErr instanceof Error ? fetchErr : new Error(String(fetchErr));
+      if (idx + 1 < keys.length) continue;
+      throw lastErr;
+    } finally {
+      clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onAbort);
+    }
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const raw = trimmed.slice(5).trim();
-      if (!raw || raw === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(raw) as {
-          choices?: Array<{ delta?: { content?: string } }>;
-        };
-        const text = parsed.choices?.[0]?.delta?.content;
-        if (text) {
-          quoteStripper.push(text);
+    if (!upstream.ok || !upstream.body) {
+      const errText = await upstream.text().catch(() => "");
+      lastErr = new Error(
+        `${params.engineLabel} ${keyEntry.id} upstream status ${upstream.status}: ${errText.slice(0, 140)}`
+      );
+      if (isRetryableUpstreamError(lastErr, upstream.status)) {
+        pool.markUnhealthy(keyEntry.key, `http_${upstream.status}`, 15_000);
+        if (idx + 1 < keys.length) continue;
+      }
+      throw lastErr;
+    }
+
+    pool.markHealthy(keyEntry.key);
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let metaSent = false;
+    let emittedChars = 0;
+    const quoteStripper = createQuoteStripEmitter((cleanText) => {
+      if (!metaSent) {
+        metaSent = true;
+        params.onMeta({
+          engine: params.engineLabel.toLowerCase(),
+          model: params.model,
+        });
+      }
+      emittedChars += cleanText.length;
+      params.onDelta(cleanText);
+    });
+
+    while (true) {
+      if (params.signal?.aborted) {
+        try {
+          await reader.cancel();
+        } catch {}
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(raw) as {
+            choices?: Array<{ delta?: { content?: string } }>;
+          };
+          const text = parsed.choices?.[0]?.delta?.content;
+          if (text) {
+            quoteStripper.push(text);
+          }
+        } catch {
+          // Ignore partial SSE JSON chunk
         }
-      } catch {
-        // Ignore partial SSE JSON chunk
       }
     }
+
+    quoteStripper.flush();
+    return emittedChars;
   }
 
-  quoteStripper.flush();
-  return emittedChars;
+  throw lastErr;
 }
 
 export default async function handler(
@@ -203,7 +286,10 @@ export default async function handler(
   applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type,Authorization,X-Crackpilot-Session-Id"
+  );
 
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
@@ -212,14 +298,20 @@ export default async function handler(
   }
 
   if (req.method === "GET") {
-    const groqKey = readCleanKey("GROQ_API_KEY");
+    const groqPool = getGroqKeyPool();
     await Promise.all([
-      groqKey ? warmGroqConnection(groqKey) : Promise.resolve(),
+      groqPool.hasKeys() ? warmGroqConnection() : Promise.resolve(),
       isFirebaseConfigured() ? pingFirestore().catch(() => null) : Promise.resolve(),
     ]);
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ ok: true, warmed: Boolean(groqKey) }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        warmed: groqPool.hasKeys(),
+        poolKeys: groqPool.size(),
+      })
+    );
     return;
   }
 
@@ -231,7 +323,7 @@ export default async function handler(
   }
 
   const ip = getClientIpFromReq(req);
-  const rl = checkRateLimit({ key: `answer:${ip}`, limit: 60, windowMs: 60_000 });
+  const rl = checkRateLimit({ key: `answer:${ip}`, limit: 120, windowMs: 60_000 });
   if (!rl.allowed) {
     appLog("warn", "security", "Answer API rate limit exceeded", { ip });
     res.statusCode = 429;
@@ -272,6 +364,12 @@ export default async function handler(
     ? sanitizePhoneticQuestion(rawQuestion, profileCtx)
     : "";
   const effectiveToken = typeof body.token === "string" ? body.token.trim() : "";
+  const headerSessionId = req.headers["x-crackpilot-session-id"];
+  const sessionKey =
+    (typeof body.sessionId === "string" && body.sessionId.trim()) ||
+    (typeof headerSessionId === "string" && headerSessionId.trim()) ||
+    effectiveToken ||
+    ip;
 
   if (!normalizedImage) {
     const backendGate = shouldBackendIgnoreTranscript(cleanQuestion, profileCtx);
@@ -290,7 +388,7 @@ export default async function handler(
 
     // Block duplicate triggers of the same question within 5 seconds (unless explicitly forced)
     if (!body.force) {
-      const dedupClientKey = effectiveToken || ip;
+      const dedupClientKey = effectiveToken || sessionKey || ip;
       if (isDuplicateQuestionWithinWindow(dedupClientKey, cleanQuestion)) {
         res.statusCode = 200;
         res.setHeader("Content-Type", "application/json");
@@ -304,6 +402,41 @@ export default async function handler(
         );
         return;
       }
+
+      // Fair per-session sliding-window guard (max 1 non-forced request per 1.2s per session)
+      const sessionGuard = checkSessionThrottle(sessionKey, 1200);
+      if (!sessionGuard.allowed) {
+        res.statusCode = 429;
+        res.setHeader("Retry-After", String(sessionGuard.retryAfterSec));
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: "Please pause briefly between rapid questions.",
+            retryAfterMs: sessionGuard.retryAfterMs,
+            throttled: true,
+          })
+        );
+        return;
+      }
+    }
+
+    // Stage 2 Strict Out-of-Scope Fallback (0 credits deducted, 0 LLM latency):
+    // If a longer non-interview household/personal/weather/gossip question reached the backend,
+    // immediately stream the exact out-of-scope message without invoking any LLM or deducting quota.
+    if (isOffTopicHouseholdQuestion(cleanQuestion, profileCtx)) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.write(
+        `data: ${JSON.stringify({ meta: { engine: "guardrail", model: "interview-scope-guard" } })}\n\n`
+      );
+      res.write(
+        `data: ${JSON.stringify({ chunk: OUT_OF_SCOPE_FALLBACK_MESSAGE, text: OUT_OF_SCOPE_FALLBACK_MESSAGE })}\n\n`
+      );
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
+      return;
     }
   }
   const requiresFirestoreGate = Boolean(
@@ -340,12 +473,19 @@ export default async function handler(
   let headersOpened = false;
   let quotaAllowed = !requiresFirestoreGate || Boolean(normalizedImage);
   let quotaDenied = false;
-  let commitUsagePromise: Promise<void> | null = null;
+  let clientClosed = false;
   const bufferedEvents: Array<Record<string, unknown>> = [];
   const llmAbortController = new AbortController();
 
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      llmAbortController.abort();
+    }
+  });
+
   const openSseHeaders = () => {
-    if (headersOpened) return;
+    if (headersOpened || clientClosed) return;
     headersOpened = true;
     const serverTimingParts = [`region;desc="${region}"`];
     if (gateMs !== null) {
@@ -374,16 +514,19 @@ export default async function handler(
     const finalQuestion = cleanQuestion || rawQuestion || "[Screen Capture]";
     if (!finalAnswer) return;
     qaLogged = true;
-    void logFirestoreQa({
-      token: effectiveToken || "anonymous",
-      question: finalQuestion,
-      answer: finalAnswer,
-      latencyMs: Date.now() - startedAt,
-      engine: loggedEngine,
-    });
+    runInBackground(() =>
+      logFirestoreQa({
+        token: effectiveToken || "anonymous",
+        question: finalQuestion,
+        answer: finalAnswer,
+        latencyMs: Date.now() - startedAt,
+        engine: loggedEngine,
+      })
+    );
   };
 
   const writeSsePayload = (payload: Record<string, unknown>) => {
+    if (clientClosed || res.writableEnded) return;
     let outboundPayload: Record<string, unknown> = payload;
     const meta = payload.meta as { engine?: string; model?: string } | undefined;
     if (meta?.engine) {
@@ -474,7 +617,8 @@ export default async function handler(
         }
         quotaAllowed = true;
         openSseHeaders();
-        commitUsagePromise = gate.commitIncrement();
+        // Fire-and-forget async usage write off the critical streaming path (uses waitUntil on Vercel)
+        runInBackground(() => gate.commitIncrement());
         while (bufferedEvents.length > 0) {
           const next = bufferedEvents.shift();
           if (next) writeSsePayload(next);
@@ -484,7 +628,7 @@ export default async function handler(
     : null;
 
   const sendEvent = (payload: Record<string, unknown>) => {
-    if (quotaDenied) return;
+    if (quotaDenied || clientClosed) return;
     if (!quotaAllowed) {
       bufferedEvents.push(payload);
       return;
@@ -497,7 +641,7 @@ export default async function handler(
     if (quotaGatePromise) {
       const gate = await quotaGatePromise;
       if (!gate.allowed) {
-        if (!headersOpened) {
+        if (!headersOpened && !clientClosed) {
           res.statusCode = gate.status;
           res.setHeader("Content-Type", "application/json");
           res.end(
@@ -506,16 +650,15 @@ export default async function handler(
               quota: gate.quota,
             })
           );
-        } else {
+        } else if (!res.writableEnded) {
           res.end();
         }
         return;
       }
     }
-    if (commitUsagePromise) {
-      await commitUsagePromise;
+    if (!res.writableEnded) {
+      res.end();
     }
-    res.end();
   };
 
   // MULTIMODAL VISION ROUTE: Never send screenshot payloads to a text-only LLM
@@ -559,6 +702,43 @@ export default async function handler(
   const useDsaFollowUp = Boolean(body.dsaModeEnabled && body.activeProblemContext);
   const isCodeReq = !useDsaFollowUp && isCodeCreationRequest(cleanQuestion);
 
+  const recentContext =
+    Array.isArray(body.history) && body.history.length > 0
+      ? body.history
+          .slice(-2)
+          .map(
+            (item, idx) =>
+              `Previous Q${idx + 1}: ${item.question}\nPrevious A${idx + 1}: ${String(item.answer || "").slice(0, 220)}`
+          )
+          .join("\n\n")
+      : "";
+
+  // Semantic Answer LRU Cache (10-minute TTL, max 2,000 entries) — strictly bypassed
+  // for personal/resume/profile questions, DSA follow-ups, and multi-turn history.
+  const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
+    hasImage: false,
+    useDsaFollowUp,
+    hasHistory: recentContext.length > 0,
+  });
+  const semanticCacheKey = isCacheableGeneralQuestion
+    ? buildSemanticAnswerCacheKey({
+        question: cleanQuestion,
+        role,
+        answerStyle: body.answerStyle,
+        answerLanguage: lang,
+        fastMode: Boolean(body.fastMode),
+      })
+    : "";
+
+  if (semanticCacheKey && !quotaDenied) {
+    const cached = getCachedInterviewAnswer(semanticCacheKey);
+    if (cached) {
+      replayCachedAnswerAsSse(cached, sendEvent);
+      await finishSseResponse();
+      return;
+    }
+  }
+
   const systemPrompt =
     useDsaFollowUp && body.activeProblemContext
       ? buildDsaFollowUpSystemPrompt({
@@ -580,17 +760,6 @@ export default async function handler(
           question: cleanQuestion,
         });
 
-  const recentContext =
-    Array.isArray(body.history) && body.history.length > 0
-      ? body.history
-          .slice(-2)
-          .map(
-            (item, idx) =>
-              `Previous Q${idx + 1}: ${item.question}\nPrevious A${idx + 1}: ${String(item.answer || "").slice(0, 220)}`
-          )
-          .join("\n\n")
-      : "";
-
   const isComparisonReq = !useDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
   const isThreeWayComparisonReq =
     isComparisonReq && isThreeWayComparisonQuestion(cleanQuestion);
@@ -603,17 +772,17 @@ export default async function handler(
     !body.fastMode &&
     body.answerStyle === "Detailed Explanation (In-Depth Human Answer)";
   const comparisonFormatInstruction = isThreeWayComparisonReq
-    ? `Contrast all three directly in 2 to 3 natural spoken sentences. Vary your opening—skip textbook templates, AI filler, or robotic phrasing.`
-    : `Explain the practical difference in 2 to 3 natural spoken sentences. Vary your opening naturally—no textbook formulas, robotic filler, or AI buzzwords.`;
+    ? `Reply strictly in first-person candidate voice ("I", "I use", "I can use" — NEVER "you can use", "you should", or "you need to"). Contrast all three directly in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
+    : `Reply strictly in first-person candidate voice ("I", "I use", "I can use" — NEVER "you can use", "you should", or "you need to"). Explain the practical difference in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
 
   const standardFormatInstruction = isDetailedStyle
-    ? `Answer the exact question asked in 3 crisp, natural spoken sentences. Vary your sentence opening naturally, ground any personal details strictly in the saved profile/resume, and use zero AI filler or robotic phrasing.${langConstraintHint}`
-    : `Answer the exact question asked in 2 to 3 crisp, natural spoken sentences. Vary how you start—never use a rigid "X is a... I use it to..." template, never say "I am here and listening clearly", "As an AI", or "Great question", and ground personal answers strictly in the saved profile/resume.${langConstraintHint}`;
+    ? `Reply strictly in first-person candidate voice ("I", "I use", "I can use", "In my experience" — NEVER "you can use", "you should", "you need to", or "if you want to"). Answer in 3 crisp, natural spoken sentences, grounded in the saved profile/resume, with zero AI filler. If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
+    : `Reply strictly in first-person candidate voice ("I", "I use", "I can use", "I usually implement" — NEVER "you can use", "you should", "you need to", or "if you want to"). Answer in 2 to 3 crisp spoken sentences with zero robotic openers ("Great question", "As an AI", "I am here and listening clearly"). If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
 
   const userPrompt = isCodeReq
     ? recentContext
-      ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
-      : `Question:\n"${cleanQuestion}"\n\nRespond strictly in two parts: (1) 2 short natural spoken sentences explaining how it works (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
+      ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
+      : `Question:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
     : isComparisonReq
       ? recentContext
         ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
@@ -629,144 +798,208 @@ export default async function handler(
         ? 140
         : HUMAN_STYLE_MAX_TOKENS;
 
-  const groqKey = readCleanKey("GROQ_API_KEY");
-  const openaiKey = readCleanKey("OPENAI_API_KEY");
-  const geminiKey = readCleanKey("GEMINI_API_KEY");
+  const groqPool = getGroqKeyPool();
+  const openaiPool = getOpenAIKeyPool();
+  const geminiPool = getGeminiKeyPool();
+
+  const runUpstreamPipeline = async (emit: {
+    onMeta: (meta: { engine: string; model: string }) => void;
+    onDelta: (chunk: string) => void;
+    signal: AbortSignal;
+  }): Promise<{ engine: string; model: string }> => {
+    let producedAny = false;
+    let resolvedEngine = "ai";
+    let resolvedModel = "";
+
+    // Pipeline A (Priority 1): Groq multi-key pool with instant 429/502/503/timeout failover
+    if (groqPool.hasKeys() && !emit.signal.aborted) {
+      try {
+        const { model, emittedChars } = await streamGroqChatCompletion({
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          temperature: HUMAN_STYLE_TEMPERATURE,
+          topP: 0.9,
+          frequencyPenalty: 0.25,
+          presencePenalty: 0.15,
+          maxTokens: targetMaxTokens,
+          preferFastModel: !isCodeReq && !useDsaFollowUp,
+          signal: emit.signal,
+          onMeta: (m) => {
+            resolvedEngine = "groq";
+            resolvedModel = m;
+            emit.onMeta({ engine: "groq", model: m });
+          },
+          onDelta: (delta) => {
+            producedAny = true;
+            emit.onDelta(delta);
+          },
+        });
+        if (emittedChars > 0) {
+          return { engine: "groq", model };
+        }
+      } catch (groqErr) {
+        if (emit.signal.aborted) throw groqErr;
+        console.warn(
+          "[/api/answer] Groq pool failed, silently falling back to next provider:",
+          groqErr instanceof Error ? groqErr.message : String(groqErr)
+        );
+        if (producedAny) {
+          return { engine: resolvedEngine, model: resolvedModel };
+        }
+      }
+    }
+
+    // Priority 2: OpenAI multi-key pool
+    if (openaiPool.hasKeys() && !emit.signal.aborted) {
+      try {
+        const emittedChars = await streamOpenAICompatible({
+          url: "https://api.openai.com/v1/chat/completions",
+          model: "gpt-4o-mini",
+          engineLabel: "OpenAI",
+          systemPrompt,
+          userPrompt,
+          maxTokens: targetMaxTokens,
+          signal: emit.signal,
+          onMeta: (meta) => {
+            resolvedEngine = meta.engine;
+            resolvedModel = meta.model;
+            emit.onMeta(meta);
+          },
+          onDelta: (delta) => {
+            producedAny = true;
+            emit.onDelta(delta);
+          },
+        });
+        if (emittedChars > 0) {
+          return { engine: "openai", model: "gpt-4o-mini" };
+        }
+      } catch (openaiErr) {
+        if (emit.signal.aborted) throw openaiErr;
+        console.warn(
+          "[/api/answer] OpenAI pool failed, silently falling back to Gemini:",
+          openaiErr instanceof Error ? openaiErr.message : String(openaiErr)
+        );
+        if (producedAny) {
+          return { engine: resolvedEngine, model: resolvedModel };
+        }
+      }
+    }
+
+    // Pipeline B (Mandatory Silent Fallback): Gemini multi-key pool
+    if (geminiPool.hasKeys() && !emit.signal.aborted) {
+      try {
+        const { model, stream } = await generateContentStreamResilient({
+          contents: userPrompt,
+          config: {
+            systemInstruction: systemPrompt,
+            temperature: HUMAN_STYLE_TEMPERATURE,
+            topP: 0.9,
+            maxOutputTokens: targetMaxTokens,
+            thinkingConfig: { thinkingBudget: 0 },
+          },
+        });
+        resolvedEngine = "gemini";
+        resolvedModel = model;
+        emit.onMeta({ engine: "gemini", model });
+        const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
+          producedAny = true;
+          emit.onDelta(cleanText);
+        });
+        for await (const chunk of stream) {
+          if (emit.signal.aborted) break;
+          if (chunk.text) {
+            geminiQuoteStripper.push(chunk.text);
+          }
+        }
+        geminiQuoteStripper.flush();
+        if (producedAny) {
+          return { engine: "gemini", model };
+        }
+      } catch (geminiErr) {
+        console.error(
+          "[/api/answer] Gemini fallback failed:",
+          geminiErr instanceof Error ? geminiErr.message : String(geminiErr)
+        );
+      }
+    }
+
+    if (producedAny) {
+      return { engine: resolvedEngine, model: resolvedModel };
+    }
+
+    throw new Error(
+      !groqPool.hasKeys() && !openaiPool.hasKeys() && !geminiPool.hasKeys()
+        ? "No AI provider key is configured on the server. Add GROQ_API_KEY or GEMINI_API_KEY and try again."
+        : "AI answer service is temporarily busy. Please resend your question."
+    );
+  };
 
   let streamedAnyChunk = false;
 
-  // Pipeline A (Priority 1): Groq with lowest-latency instant model & streaming
-  if (groqKey && !quotaDenied) {
-    try {
-      const { emittedChars } = await streamGroqChatCompletion({
-        apiKey: groqKey,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt },
-        ],
-        temperature: HUMAN_STYLE_TEMPERATURE,
-        topP: 0.9,
-        frequencyPenalty: 0.25,
-        presencePenalty: 0.15,
-        maxTokens: targetMaxTokens,
-        preferFastModel: !isCodeReq && !useDsaFollowUp,
+  try {
+    if (semanticCacheKey) {
+      // Singleflight Coalescing: simultaneous identical general questions share ONE upstream LLM stream
+      // and broadcast tokens live to every waiting client simultaneously.
+      const coalescedResult = await answerStreamCoalescer.subscribeOrRun(
+        semanticCacheKey,
+        runUpstreamPipeline,
+        {
+          signal: llmAbortController.signal,
+          onMeta: (meta) => sendEvent({ meta }),
+          onDelta: (delta) => {
+            streamedAnyChunk = true;
+            sendEvent({ chunk: delta, text: delta });
+          },
+        }
+      );
+
+      if (
+        !coalescedResult.coalesced &&
+        coalescedResult.answer.trim().length > 16 &&
+        coalescedResult.answer.trim() !== OUT_OF_SCOPE_FALLBACK_MESSAGE
+      ) {
+        setCachedInterviewAnswer(semanticCacheKey, {
+          answer: coalescedResult.answer,
+          engine: coalescedResult.engine,
+          model: coalescedResult.model,
+        });
+      }
+    } else {
+      await runUpstreamPipeline({
         signal: llmAbortController.signal,
-        onMeta: (model) => {
-          sendEvent({ meta: { engine: "groq", model } });
-        },
+        onMeta: (meta) => sendEvent({ meta }),
         onDelta: (delta) => {
           streamedAnyChunk = true;
           sendEvent({ chunk: delta, text: delta });
         },
       });
-
-      if (emittedChars > 0) {
-        sendEvent({ done: true });
-        await finishSseResponse();
-        return;
-      }
-    } catch (groqErr) {
-      if (quotaDenied) {
-        await finishSseResponse();
-        return;
-      }
-      console.warn(
-        "[/api/answer] Groq failed, silently falling back to next provider:",
-        groqErr instanceof Error ? groqErr.message : String(groqErr)
-      );
-      if (streamedAnyChunk) {
-        sendEvent({ done: true });
-        await finishSseResponse();
-        return;
-      }
     }
-  }
 
-  if (quotaDenied) {
+    if (quotaDenied || clientClosed) {
+      await finishSseResponse();
+      return;
+    }
+
+    sendEvent({ done: true });
     await finishSseResponse();
-    return;
-  }
-
-  // Priority 2: OpenAI (if configured)
-  if (openaiKey && openaiKey.startsWith("sk-") && !quotaDenied) {
-    try {
-      const emittedChars = await streamOpenAICompatible({
-        url: "https://api.openai.com/v1/chat/completions",
-        apiKey: openaiKey,
-        model: "gpt-4o-mini",
-        engineLabel: "OpenAI",
-        systemPrompt,
-        userPrompt,
-        maxTokens: targetMaxTokens,
-        sendEvent: (payload) => {
-          if (payload.chunk) streamedAnyChunk = true;
-          sendEvent(payload);
-        },
-      });
-      if (emittedChars > 0) {
-        sendEvent({ done: true });
-        await finishSseResponse();
-        return;
-      }
-    } catch (openaiErr) {
-      console.warn(
-        "[/api/answer] OpenAI failed, silently falling back to Gemini:",
-        openaiErr instanceof Error ? openaiErr.message : String(openaiErr)
-      );
-      if (streamedAnyChunk) {
-        sendEvent({ done: true });
-        await finishSseResponse();
-        return;
-      }
+  } catch (err) {
+    if (quotaDenied || clientClosed || (err instanceof Error && err.name === "AbortError")) {
+      await finishSseResponse();
+      return;
     }
-  }
-
-  // Pipeline B (Mandatory Silent Fallback): Gemini
-  if (geminiKey && !quotaDenied) {
-    try {
-      const { model, stream } = await generateContentStreamResilient({
-        contents: userPrompt,
-        config: {
-          systemInstruction: systemPrompt,
-          temperature: HUMAN_STYLE_TEMPERATURE,
-          topP: 0.9,
-          maxOutputTokens: targetMaxTokens,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      });
-      sendEvent({ meta: { engine: "gemini", model } });
-      const geminiQuoteStripper = createQuoteStripEmitter((cleanText) => {
-        streamedAnyChunk = true;
-        sendEvent({ chunk: cleanText, text: cleanText });
-      });
-      for await (const chunk of stream) {
-        if (quotaDenied) break;
-        if (chunk.text) {
-          geminiQuoteStripper.push(chunk.text);
-        }
-      }
-      geminiQuoteStripper.flush();
+    if (streamedAnyChunk) {
       sendEvent({ done: true });
       await finishSseResponse();
       return;
-    } catch (geminiErr) {
-      console.error(
-        "[/api/answer] Gemini fallback failed:",
-        geminiErr instanceof Error ? geminiErr.message : String(geminiErr)
-      );
     }
-  }
-
-  if (streamedAnyChunk) {
-    sendEvent({ done: true });
+    sendEvent({
+      error:
+        err instanceof Error
+          ? err.message
+          : "AI answer service is temporarily busy. Please resend your question.",
+    });
     await finishSseResponse();
-    return;
   }
-
-  sendEvent({
-    error: !groqKey && !openaiKey && !geminiKey
-      ? "No AI provider key is configured on the server. Add GROQ_API_KEY or GEMINI_API_KEY and try again."
-      : "AI answer service is temporarily busy. Please resend your question.",
-  });
-  await finishSseResponse();
 }
