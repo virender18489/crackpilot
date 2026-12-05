@@ -17,6 +17,7 @@ import {
   HUMAN_STYLE_TEMPERATURE,
   cleanHumanResponse,
 } from "../src/lib/humanStyle.ts";
+import { ANSWER_SYSTEM_PROMPT } from "../shared/answerPrompt.ts";
 import { discoverGeminiVisionModels } from "./visionHelper.ts";
 import { ensureKeepAliveHttpPool } from "../api/utils/hotPathCache.ts";
 import {
@@ -280,73 +281,27 @@ export function inferTargetDomain(role?: string, skills?: string): string {
   return (role || "General Professional").trim();
 }
 
-const CODE_CREATION_TWO_PART_RULES = [
-  "STRICT TWO-PART CODING FORMAT (MANDATORY — FOLLOW 100%):",
-  "1. PART 1 — SHORT HUMAN-SPOKEN EXPLANATION (STRICTLY 2 SHORT NATURAL SENTENCES):",
-  "   - Explain how it works in plain, casual developer words with contractions (like `don't`, `here's`), naming the key built-in APIs or functions in backticks (e.g., `setTimeout`, `clearTimeout`).",
-  "   - STRICTLY RESPECT THE EXACT LANGUAGE ASKED IN THE QUESTION: If the question says 'in JavaScript', write 100% plain Vanilla JavaScript—NEVER pull in React, `useState`, or `useEffect` unless the question asks for React.",
-  "   - STRICTLY FORBIDDEN: Zero AI filler ('Sure!', 'Certainly!', 'Great question'), zero bullet lists, and zero brochure closing lines.",
-  "2. PART 2 — CLEAN, MINIMAL, RUNNABLE CODE BLOCK (DIRECTLY BELOW THE 2 SENTENCES):",
-  "   - Output ONE clean, complete fenced code block tagged with the exact language identifier (e.g., ```javascript, ```python, ```sql, ```jsx, ```typescript).",
-  "   - STOP IMMEDIATELY after the closing ``` fence. NEVER add any extra sentences, notes, usage tips, or summary lines AFTER the code block.",
-].join("\n");
-
 export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): string {
-  const role = (params.role || "").trim();
-  const experience = (params.experience || "").trim();
-  const skills = (params.skills || "").trim();
-  const resumeText = (params.resumeText || "").trim();
-  const jdText = (params.jdText || "").trim();
-  const answerLanguage = params.answerLanguage || "English";
-  const codeCreationMode = isCodeCreationRequest(params.question);
-  const explicitLang = detectExplicitRequestedLanguage(params.question);
+  const skills = (params.skills || "").replace(/\s+/g, " ").trim().slice(0, 200);
+  const resumeText = (params.resumeText || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  const jdText = (params.jdText || "").replace(/\s+/g, " ").trim().slice(0, 300);
 
-  const extraSections: string[] = [];
-  if (answerLanguage === "Hindi") {
-    extraSections.push(
-      "Reply in simple, everyday spoken Hindi (Devanagari script) using normal daily words, keeping technical terms and code in English."
-    );
-  } else if (answerLanguage === "Hinglish") {
-    extraSections.push(
-      "Reply in Roman-script Hinglish using casual everyday Hindi and English words."
-    );
-  }
+  const backgroundParts = [
+    skills ? `Skills: ${skills}` : "",
+    resumeText ? `Resume: ${resumeText}` : "",
+    jdText ? `JD: ${jdText}` : "",
+  ].filter(Boolean);
 
-  if (explicitLang) {
-    extraSections.push(explicitLang.directive);
-  }
-
-  if (codeCreationMode) {
-    extraSections.push(CODE_CREATION_TWO_PART_RULES);
-  }
-
-  const profileLines: string[] = [];
-  if (explicitLang?.isPlainLanguage) {
-    profileLines.push(
-      `Active Question Language Constraint: ${explicitLang.label} ONLY.`
-    );
-    if (experience) {
-      profileLines.push(`Experience Level: ${experience}`);
-    }
-  } else {
-    if (role) profileLines.push(`Target Role: ${role}`);
-    if (experience) profileLines.push(`Experience Level: ${experience}`);
-    if (skills) profileLines.push(`Core Skills: ${skills}`);
-    if (resumeText) {
-      const resumeCap = params.fastMode ? 900 : 2000;
-      profileLines.push(`Candidate Resume:\n${resumeText.slice(0, resumeCap)}`);
-    }
-    if (jdText) {
-      const jdCap = params.fastMode ? 600 : 1200;
-      profileLines.push(`Target Job Description:\n${jdText.slice(0, jdCap)}`);
-    }
+  if (backgroundParts.length === 0) {
+    return ANSWER_SYSTEM_PROMPT;
   }
 
   return [
-    HUMAN_STYLE_PROMPT,
-    ...extraSections,
-    ...(profileLines.length ? [profileLines.join("\n")] : []),
-  ].join("\n\n");
+    ANSWER_SYSTEM_PROMPT,
+    "",
+    "Background about me. Use it only if the question is about my own experience. Never copy its wording.",
+    ...backgroundParts,
+  ].join("\n");
 }
 
 export function buildDsaFollowUpSystemPrompt(params: {

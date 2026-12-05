@@ -4,13 +4,16 @@
  * and response post-processor.
  */
 
-import { PROMPT_VERSION } from "../../shared/answerPrompt.ts";
+import {
+  ANSWER_SYSTEM_PROMPT,
+  PROMPT_VERSION,
+} from "../../shared/answerPrompt.ts";
 
-export { PROMPT_VERSION };
-export const API_BUILD_VERSION = "1.0.12";
+export { ANSWER_SYSTEM_PROMPT, PROMPT_VERSION };
+export const API_BUILD_VERSION = "1.0.13";
 export const HUMAN_STYLE_TEMPERATURE = 0.7;
-export const HUMAN_STYLE_MAX_TOKENS = 220;
-export const HUMAN_STYLE_COMPARISON_MAX_TOKENS = 320;
+export const HUMAN_STYLE_MAX_TOKENS = 260;
+export const HUMAN_STYLE_COMPARISON_MAX_TOKENS = 360;
 
 export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
   "Not an interview question — I don't have an answer for casual or off-topic conversation.";
@@ -38,11 +41,15 @@ export const BANNED_AI_BUZZWORDS = [
   "leveraged",
   "leverage",
   "high-level",
+  "interpreted",
   "efficiently",
   "large-scale",
   "ensure",
   "utilize",
   "facilitate",
+  "architectural",
+  "paradigm",
+  "manipulate the dom",
   "versatile",
   "robust",
   "seamless",
@@ -57,35 +64,7 @@ export const BANNED_AI_BUZZWORDS = [
   "audio interference",
 ] as const;
 
-export const HUMAN_STYLE_PROMPT = `You are helping a developer answer an interview question out loud.
-
-Step 1: On the first line, write the question as the speaker most likely meant it, fixing any speech-to-text errors silently from context:
-QUESTION: <the cleaned-up question>
-
-Leave one blank line after that.
-
-Step 2: Write what the developer would say out loud, in first person ("I", never "you should" or "we"), like a normal person talking on a call.
-
-Rules:
-- Answer the problem asked. Never define the tech or topic unless they asked what it is.
-- Talk through what you'd actually do, step by step, in plain words.
-- Short simple sentences. Everyday words.
-- No openers ("Great question", "Sure"), no closing lines, no bullet lists.
-- Don't start with "X is a..." unless they directly asked what X is.
-- Never use: high-level, dynamic, efficiently, large-scale, robust, seamless, leverage, utilize, comprehensive, ensure, crucial, facilitate.
-- The text comes from speech-to-text so words may be misheard or split awkwardly. Use full context to understand it. Never mention speech-to-text or transcription mistakes.
-
-Format for "difference between" / "X vs Y" / comparison questions:
-Use a bold title on its own line for each item, followed by 2 to 3 plain sentences in first person on the next line, separated by a blank line. Example:
-
-**Node.js**
-Node.js lets me run JavaScript outside the browser, usually on a server. I use it to build APIs, talk to databases, and handle backend logic.
-
-**Next.js**
-Next.js is a React framework for building web apps. I use it for pages, routing, and rendering React on the server so the site loads faster.
-
-Format for all other non-code questions:
-Write 4 to 5 plain sentences with no headings or bold labels.`;
+export const HUMAN_STYLE_PROMPT = ANSWER_SYSTEM_PROMPT;
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =
@@ -167,8 +146,8 @@ function stripOpeningFillers(text: string): string {
 }
 
 /**
- * Post-processes any full AI response (preserving fenced ``` code blocks verbatim):
- * - Removes markdown symbols (**, ##, *, leading -)
+ * Post-processes any full AI response (preserving fenced ``` code blocks, **bold** titles, and blank lines):
+ * - Removes markdown heading hashes (##) and bullet markers (- / *) without touching **bold**
  * - Removes emojis
  * - Removes AI filler opening lines ("Sure!", "Certainly!", "Great question!", "As an AI...")
  * - Normalizes stray second-person phrasing into first-person candidate voice
@@ -197,7 +176,7 @@ export function cleanHumanResponse(rawText: string): string {
     joined = joined.replace(/["”]+\s*$/, "");
   }
 
-  // Normalize excessive blank lines
+  // Keep blank lines intact while collapsing 3+ consecutive newlines down to 1 blank line
   joined = joined.replace(/\n{3,}/g, "\n\n").trim();
 
   return joined;
@@ -205,8 +184,8 @@ export function cleanHumanResponse(rawText: string): string {
 
 /**
  * Low-latency streaming cleaner for SSE/WebSocket token streams.
- * Preserves fenced ``` code blocks while stripping markdown symbols (**, ##, *, -),
- * emojis, outer wrapping quotes, and robotic opening filler phrases in real time.
+ * Preserves fenced ``` code blocks, **bold** headings, and blank lines while stripping
+ * markdown heading hashes (##), single-star/dash bullets, emojis, and opening filler phrases.
  */
 export function createHumanResponseStreamCleaner(
   emit: (chunk: string) => void

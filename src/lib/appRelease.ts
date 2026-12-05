@@ -27,11 +27,11 @@ export function getBundledAppVersion(): string {
   } catch {
     // Server/test runtimes may not define Vite __APP_VERSION__
   }
-  return "1.0.12";
+  return "1.0.13";
 }
 
 /**
- * Parses a semantic version string (e.g. "v1.0.12" -> [1, 0, 12]).
+ * Parses a semantic version string (e.g. "v1.0.13" -> [1, 0, 13]).
  * Returns null if the string cannot be parsed cleanly.
  */
 export function parseSemver(version?: string | null): [number, number, number] | null {

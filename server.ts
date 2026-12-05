@@ -528,7 +528,10 @@ async function transcribeWithOpenAI(
   if (language && language !== "auto") {
     formData.append("language", language);
   }
-  formData.append("prompt", buildDynamicWhisperPrompt(profileCtx).slice(0, 800));
+  const whisperPrompt = buildDynamicWhisperPrompt(profileCtx).slice(0, 800);
+  if (whisperPrompt) {
+    formData.append("prompt", whisperPrompt);
+  }
 
   const resp = await fetch("https://api.openai.com/v1/audio/transcriptions", {
     method: "POST",
@@ -5794,7 +5797,7 @@ async function startServer() {
     const firestore = await clearFirestoreStoredAnswersIfPromptChanged(
       PROMPT_VERSION,
       true
-    ).catch(() => ({ cleared: false, deletedDocs: 0, previousPromptVersion: null }));
+    ).catch(() => ({ cleared: false, deletedDocs: 0, previousVersion: null }));
     res.json({
       ok: true,
       promptVersion: PROMPT_VERSION,
