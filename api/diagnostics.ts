@@ -52,7 +52,7 @@ export default async function handler(
     const firestore = await clearFirestoreStoredAnswersIfPromptChanged(
       PROMPT_VERSION,
       true
-    ).catch(() => ({ cleared: false, deletedDocs: 0, previousPromptVersion: null }));
+    ).catch(() => ({ cleared: false, deletedDocs: 0, previousVersion: null }));
     res.statusCode = 200;
     res.end(
       JSON.stringify({

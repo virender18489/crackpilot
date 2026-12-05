@@ -8,9 +8,9 @@ const APP_VERSION = (() => {
     const parsed = JSON.parse(raw);
     return typeof parsed.version === "string" && parsed.version.trim()
       ? parsed.version.trim()
-      : "1.0.12";
+      : "1.0.13";
   } catch {
-    return "1.0.12";
+    return "1.0.13";
   }
 })();
 

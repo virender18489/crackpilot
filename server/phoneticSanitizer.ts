@@ -1,6 +1,5 @@
 /**
- * Server re-export of the shared domain-aware phonetic & trailing-noise cleaner
- * so client overlay Q-cards and backend LLM/STT endpoints stay 100% in sync.
+ * Server re-export of the minimal zero-rewrite transcript cleaner.
  */
 export {
   deduplicateTranscriptText,

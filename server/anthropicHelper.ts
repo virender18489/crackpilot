@@ -9,7 +9,7 @@ import { getAnthropicKeyPool } from "../api/utils/keyPool.ts";
 ensureKeepAliveHttpPool();
 
 export const ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages";
-export const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";
+export const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5";
 export const ANTHROPIC_VERSION = "2023-06-01";
 export const ANTHROPIC_FIRST_TOKEN_TIMEOUT_MS = 2500;
 

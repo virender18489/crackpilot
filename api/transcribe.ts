@@ -81,7 +81,10 @@ async function transcribeWithOpenAIWhisper(
   );
   form.append("model", "whisper-1");
   form.append("language", "en");
-  form.append("prompt", buildDynamicWhisperPrompt(meta).slice(0, 800));
+  const whisperPrompt = buildDynamicWhisperPrompt(meta).slice(0, 800);
+  if (whisperPrompt) {
+    form.append("prompt", whisperPrompt);
+  }
 
   const whisperRes = await fetch(
     "https://api.openai.com/v1/audio/transcriptions",

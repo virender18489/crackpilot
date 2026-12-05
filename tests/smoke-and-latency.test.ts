@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
+import { PROMPT_VERSION } from "../shared/answerPrompt.ts";
 
 const PORT = Number(process.env.SMOKE_PORT || 3199);
 const BASE_URL = process.env.TEST_API_BASE_URL || `http://127.0.0.1:${PORT}`;
@@ -148,6 +149,7 @@ async function main() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         question: "What is your greatest strength in backend engineering?",
+        useSavedAnswers: true,
         knowledgeEntries: [
           {
             id: "smoke-k1",
@@ -156,6 +158,7 @@ async function main() {
               "My biggest strength is isolating slow queries and streaming bugs quickly under production load.",
             category: "Behavioral / HR",
             active: true,
+            promptVersion: PROMPT_VERSION,
           },
         ],
       }),

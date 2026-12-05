@@ -10,7 +10,7 @@ declare global {
   }
 }
 
-console.log("CrackPilot build 1.0.12 - STT fix");
+console.log("CrackPilot build 1.0.13 - STT fix");
 clearStoredAnswersOnPromptVersionChange();
 
 const rootEl = document.getElementById("root");

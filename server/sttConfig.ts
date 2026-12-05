@@ -12,10 +12,10 @@ export interface SttProfileContext {
 }
 
 export function buildDynamicWhisperPrompt(_profile?: SttProfileContext): string {
-  return "Live spoken interview conversation in clear, natural English.";
+  return "";
 }
 
-export const GROQ_WHISPER_TECH_PROMPT = buildDynamicWhisperPrompt();
+export const GROQ_WHISPER_TECH_PROMPT = "";
 
 function getFileExtension(mimeType: string): string {
   if (mimeType.includes("wav")) return "wav";
@@ -144,7 +144,7 @@ export async function transcribeWithDeepgramEnglish(
         dgJson.results?.channels?.[0]?.alternatives?.[0]?.transcript || ""
       ).trim();
       return {
-        text: sanitizePhoneticQuestion(rawText, profile),
+        text: sanitizePhoneticQuestion(rawText),
         language: attempt.lang,
         model: attempt.model,
       };
@@ -175,7 +175,7 @@ export async function transcribeWithGroqWhisperEnglish(
   audioBuffer: Buffer,
   mimeType: string,
   apiKey: string,
-  profile?: SttProfileContext
+  _profile?: SttProfileContext
 ): Promise<string> {
   const ext = getFileExtension(mimeType);
   const form = new FormData();
@@ -186,7 +186,10 @@ export async function transcribeWithGroqWhisperEnglish(
   );
   form.append("model", "whisper-large-v3-turbo");
   form.append("language", "en");
-  form.append("prompt", buildDynamicWhisperPrompt(profile));
+  const whisperPrompt = buildDynamicWhisperPrompt();
+  if (whisperPrompt) {
+    form.append("prompt", whisperPrompt);
+  }
   form.append("response_format", "json");
   form.append("temperature", "0");
 
@@ -209,5 +212,5 @@ export async function transcribeWithGroqWhisperEnglish(
   }
 
   const groqJson = (await groqRes.json()) as { text?: string };
-  return sanitizePhoneticQuestion(groqJson.text || "", profile);
+  return sanitizePhoneticQuestion(groqJson.text || "");
 }
