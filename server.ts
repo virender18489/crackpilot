@@ -5859,7 +5859,7 @@ async function startServer() {
           .toLowerCase()
           .includes("https");
       res.setHeader("Set-Cookie", buildWorkspaceClearCookieHeader(isHttps));
-      res.json({ ok: true, deleted: true, ...result });
+      res.json({ ...result, ok: true, deleted: true });
     } catch (err) {
       res.status(500).json({
         ok: false,

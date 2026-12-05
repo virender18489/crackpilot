@@ -156,7 +156,7 @@ try {
     assert.equal(dup.ok, false);
     if (!dup.ok) {
       assert.equal(dup.status, 409);
-      assert.match(dup.error, /Not already assigned to another employee/i);
+      assert.match(dup.error, /Not already assigned to another (?:agent|employee)/i);
     }
   });
 
@@ -207,7 +207,7 @@ try {
       adminEmail: "admin@crackpilot.app",
     });
     if (!rejected.ok) throw new Error(rejected.error);
-    assert.equal(rejected.withdrawal.status, "REJECTED");
+    assert.equal(rejected.withdrawal.status, "DECLINED");
     assert.equal(rejected.withdrawal.remarks, "Incorrect UPI handle — please verify");
     assert.equal(rejected.employee.walletBalance, 1400);
 

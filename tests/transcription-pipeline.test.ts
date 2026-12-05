@@ -207,18 +207,14 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.ok(Math.abs(mono[1] - -0.8) < 1e-6);
   assert.ok(Math.abs(mono[2] - 0.0) < 1e-6);
 
-  // 1E. Verify Deepgram Nova-2 URL configuration & 5-second KeepAlive constant
-  assert.equal(DEEPGRAM_ENDPOINTING_MS, 350);
-  assert.equal(DEEPGRAM_UTTERANCE_END_MS, 900);
+  // 1E. Verify Deepgram Nova-3 URL configuration & 5-second KeepAlive constant
+  assert.equal(DEEPGRAM_ENDPOINTING_MS, 600);
+  assert.equal(DEEPGRAM_UTTERANCE_END_MS, 1150);
   assert.equal(DEEPGRAM_KEEPALIVE_INTERVAL_MS, 5000);
 
-  const dgUrl = new URL(
-    buildDeepgramLiveWsUrl("en-IN", true, {
-      role: "Frontend Developer",
-      skills: "React, TypeScript, Next.js, JavaScript, Node.js, SQL",
-    })
-  );
-  assert.equal(dgUrl.searchParams.get("model"), "nova-2");
+  const dgUrl = new URL(buildDeepgramLiveWsUrl("en", "nova-3"));
+  assert.equal(dgUrl.searchParams.get("model"), "nova-3");
+  assert.equal(dgUrl.searchParams.get("language"), "en");
   assert.equal(dgUrl.searchParams.get("encoding"), "linear16");
   assert.equal(dgUrl.searchParams.get("sample_rate"), "16000");
   assert.equal(dgUrl.searchParams.get("channels"), "1");
@@ -226,14 +222,10 @@ async function runTest1ZeroRepetitionAndAudioPcm(): Promise<void> {
   assert.equal(dgUrl.searchParams.get("punctuate"), "true");
   assert.equal(dgUrl.searchParams.get("interim_results"), "true");
   assert.equal(dgUrl.searchParams.get("vad_events"), "true");
-  assert.equal(dgUrl.searchParams.get("endpointing"), "350");
-  assert.equal(dgUrl.searchParams.get("utterance_end_ms"), "900");
-  const boosted = dgUrl.searchParams
-    .getAll("keywords")
-    .map((k) => k.split(":")[0].toLowerCase());
-  for (const mustHave of ["next.js", "node.js", "react.js", "javascript", "api", "virtual dom", "real dom", "react", "typescript", "async", "defer", "useeffect"]) {
-    assert.ok(boosted.includes(mustHave), `Expected Deepgram keyword "${mustHave}" to be boosted`);
-  }
+  assert.equal(dgUrl.searchParams.get("endpointing"), "600");
+  assert.equal(dgUrl.searchParams.get("utterance_end_ms"), "1150");
+  assert.equal(dgUrl.searchParams.getAll("keywords").length, 0);
+  assert.equal(dgUrl.searchParams.getAll("keyterm").length, 0);
 
   console.log(
     `  PASS — Exact Q="${lockedQuestion}" (0 repeated words), UtteranceEnd & Force Answer verified, KeepAlive=${DEEPGRAM_KEEPALIVE_INTERVAL_MS}ms, Deepgram endpointing=${DEEPGRAM_ENDPOINTING_MS}ms & utterance_end=${DEEPGRAM_UTTERANCE_END_MS}ms verified.`

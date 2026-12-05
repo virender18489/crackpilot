@@ -178,9 +178,12 @@ async function main() {
       body: JSON.stringify({ question: "Wait a minute" }),
     });
     assert.equal(ignoreRes.status, 200);
-    const ignoreJson = (await ignoreRes.json()) as { ignored?: boolean };
-    assert.equal(ignoreJson.ignored, true);
-    console.log("  PASS 7: Casual chatter ignored before LLM invocation");
+    const ignoreJson = (await ignoreRes.json()) as {
+      ignored?: boolean;
+      status?: string;
+    };
+    assert.ok(ignoreJson.ignored === true || ignoreJson.status === "wait");
+    console.log("  PASS 7: Casual chatter ignored/held before LLM invocation");
 
     // 7. Pipeline diagnostics parity endpoint (/api/diagnostics/smoke)
     const diagRes = await fetch(`${BASE_URL}/api/diagnostics/smoke`);

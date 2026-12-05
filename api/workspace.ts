@@ -1651,7 +1651,11 @@ export default async function handler(
     }
 
     if (method === "POST") {
-      const rl = checkRateLimit(`reviews:${ip}`, 15, 60_000);
+      const rl = checkRateLimit({
+        key: `reviews:${ip}`,
+        limit: 15,
+        windowMs: 60_000,
+      });
       if (!rl.allowed) {
         res.statusCode = 429;
         res.end(
@@ -1731,7 +1735,11 @@ export default async function handler(
     }
 
     if (method === "POST") {
-      const rl = checkRateLimit(`demo:${ip}`, 10, 60_000);
+      const rl = checkRateLimit({
+        key: `demo:${ip}`,
+        limit: 10,
+        windowMs: 60_000,
+      });
       if (!rl.allowed) {
         res.statusCode = 429;
         res.end(
@@ -1777,7 +1785,11 @@ export default async function handler(
   // Cascading Account Deletion (/api/account/delete)
   // =========================================================================
   if (route === "account/delete" && (method === "POST" || method === "DELETE")) {
-    const rl = checkRateLimit(`acct-del:${ip}`, 5, 60_000);
+    const rl = checkRateLimit({
+      key: `acct-del:${ip}`,
+      limit: 5,
+      windowMs: 60_000,
+    });
     if (!rl.allowed) {
       res.statusCode = 429;
       res.end(
@@ -1822,13 +1834,13 @@ export default async function handler(
         "Set-Cookie",
         buildWorkspaceClearCookieHeader(isHttpsRequest(req))
       );
-      appLog("warn", "account_deleted", {
+      appLog("warn", "security", "Account deleted", {
         email: caller.email,
         deletedCollections: result.deletedCollections,
         firebaseAuthDeleted: result.firebaseAuthDeleted,
       });
       res.statusCode = 200;
-      res.end(JSON.stringify({ ok: true, deleted: true, ...result }));
+      res.end(JSON.stringify({ ...result, ok: true, deleted: true }));
     } catch (err) {
       res.statusCode = 500;
       res.end(
