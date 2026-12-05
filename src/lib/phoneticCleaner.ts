@@ -169,6 +169,39 @@ const LEADING_DOMESTIC_NOISE_RE =
 const INTERROGATIVE_START_RE =
   /^(?:what|how|why|when|where|who|which|can|could|would|do|does|did|is|are|was|were|difference\s+between|what\s+is\s+the\s+difference)\b/i;
 
+const HANGING_CLAUSE_WORD_RE =
+  /\b(?:to|a|an|the|of|in|on|for|with|about|between|use|using|explain|describe|define|is|are|was|were|do|does|did|what|how|why|when|where|which|who|and|or)\s*$/i;
+
+const KEEP_CAP_PROPER_RE =
+  /^(?:I|I'[a-z]+|[A-Z]{2,}[A-Z0-9]*|Python|Java|JavaScript|TypeScript|React|Angular|Vue|Next\.?js|Node\.?js|Django|Flask|FastAPI|Spring|Docker|Kubernetes|Linux|Windows|macOS|Excel|Salesforce|HubSpot|ServiceNow|Oracle|Google|Amazon|Microsoft|Meta|Apple|GitHub|Git|Postgres|PostgreSQL|MySQL|MongoDB|Redis|Kafka|GraphQL|Tableau|Snowflake|Databricks|Spark|PySpark|Jira|Figma)$/;
+
+/**
+ * Joins premature mid-sentence `?` / `.` splits (e.g. "Why do we use? Decorators?" -> "Why do we use decorators?")
+ * without changing any actual spoken words.
+ */
+function repairSplitMidSentencePunctuation(input: string): string {
+  const parts = input.split(/(?<=[.?])\s+/).filter(Boolean);
+  if (parts.length <= 1) return input;
+
+  let merged = parts[0];
+  for (let i = 1; i < parts.length; i++) {
+    const nextPart = parts[i];
+    const prevStripped = merged.replace(/[.?]+$/, "").trim();
+    const prevWordCount = prevStripped.split(/\s+/).filter(Boolean).length;
+    if (prevWordCount < 5 || HANGING_CLAUSE_WORD_RE.test(prevStripped)) {
+      let adjustedNext = nextPart;
+      const firstWord = nextPart.match(/^([A-Z][a-z]+)([\s,?!.:;-]|$)/);
+      if (firstWord && !KEEP_CAP_PROPER_RE.test(firstWord[1])) {
+        adjustedNext = nextPart.charAt(0).toLowerCase() + nextPart.slice(1);
+      }
+      merged = `${prevStripped} ${adjustedNext}`.replace(/\s+/g, " ").trim();
+    } else {
+      merged = `${merged} ${nextPart}`.replace(/\s+/g, " ").trim();
+    }
+  }
+  return merged;
+}
+
 /**
  * Strips stray leading room/call-check noise while preserving EVERY spoken word
  * in the actual question completely faithfully (zero word distortion).
@@ -181,6 +214,8 @@ export function extractCleanInterviewQuestion(
   const finalizePunctuation = opts?.finalizePunctuation !== false;
   let text = (rawText || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
+
+  text = repairSplitMidSentencePunctuation(text);
 
   // Strip stray leading domestic/call-check chatter only when clearly separated before a question starter
   const matches: Array<{ index: number; phrase: string }> = [];

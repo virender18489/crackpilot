@@ -1,32 +1,10 @@
 /**
- * Client-side transcript sanitizer for live interview speech recognition.
- * - Strips accidental duplicate sentences/phrases ("What is React? What is React?" -> "What is React?")
+ * Client-side zero-mutation transcript sanitizer for live interview speech recognition.
+ * - Strips accidental duplicate sentences/phrases ("What is X? What is X?" -> "What is X?")
  * - Collapses consecutive repeated words/phrases ("Difference difference..." -> "Difference...")
- * - Silently fixes Indian-English / regional phonetic slips ("next knee" -> "Next.js", "jawascript" -> "JavaScript")
- * - Rejects 1-word noise fragments (< 2 words or < 8 chars) so accidental background clicks never create cards
+ * - NEVER mutates, substitutes, or rewrites spoken words into unrelated technical terms
+ * - Rejects 1-2 word noise fragments/mumbles so accidental background audio never triggers cards
  */
-const CLIENT_PHONETIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/\b(?:jawascript|java\s+script|jawa\s+script)\b/gi, "JavaScript"],
-  [/\b(?:type\s+script|typscript)\b/gi, "TypeScript"],
-  [/\b(?:react\s+js)\b/gi, "React.js"],
-  [/\b(?:next\s+knee|next\s+ne|next\s+js|next\s+j\s+s)\b/gi, "Next.js"],
-  [/\b(?:node\s+js|node\s+j\s+s|know\s+js)\b/gi, "Node.js"],
-  [/\b(?:virtual\s+dome|virtual\s+doom|virtual\s+damn|virtual\s+dawn)\b/gi, "Virtual DOM"],
-  [/\b(?:lingual\s+dome|real\s+dome|real\s+doom|reel\s+dom|reel\s+dome|real\s+damn)\b/gi, "Real DOM"],
-  [/\b(?:multi\s+conscious|multiple\s+conscious|multi\s+context|multi\s+contexts)\b/gi, "multiple contexts"],
-  [/\b(?:use\s+context|used\s+context)\b/gi, "useContext"],
-  [/\b(?:use\s+affect|use\s+effect|used\s+effect)\b/gi, "useEffect"],
-  [/\b(?:use\s+estate|use\s+state|used\s+state)\b/gi, "useState"],
-  [/\b(?:use\s+memo|used\s+memo)\b/gi, "useMemo"],
-  [/\b(?:use\s+call\s*back|used\s+callback)\b/gi, "useCallback"],
-  [/\b(?:use\s+ref|use\s+rough)\b/gi, "useRef"],
-  [/\b(?:red\s+ducks|reedux|red\s+uks)\b/gi, "Redux"],
-  [/\b(?:hoist\s+thing|hoist\s+ing)\b/gi, "Hoisting"],
-  [/\b(?:micro\s+services|micro\s+service)\b/gi, "Microservices"],
-  [/\b(?:a\s+p\s+i)\b/gi, "API"],
-  [/\b(?:h\s+t\s+m\s+l)\b/gi, "HTML"],
-  [/\b(?:c\s+s\s+s)\b/gi, "CSS"],
-];
 
 function normalizeKey(str: string): string {
   return str
@@ -39,7 +17,7 @@ export function deduplicateSpokenText(input: string): string {
   let text = (input || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
 
-  // Deduplicate repeated sentences (e.g. "What is React? What is React?")
+  // Deduplicate repeated sentences (e.g. "What is Python? What is Python?")
   const sentenceParts = text
     .split(/(?<=[.?!])\s+/)
     .map((s) => s.trim())
@@ -95,16 +73,12 @@ export function deduplicateSpokenText(input: string): string {
 }
 
 export function sanitizeSpokenTranscript(raw: string): string {
-  let cleaned = deduplicateSpokenText(raw || "");
-  if (!cleaned) return "";
-  for (const [pattern, replacement] of CLIENT_PHONETIC_REPLACEMENTS) {
-    cleaned = cleaned.replace(pattern, replacement);
-  }
-  return deduplicateSpokenText(cleaned);
+  return deduplicateSpokenText(raw || "");
 }
 
 /**
- * Rejects 1-word noise fragments (< 2 words or < 8 chars) so accidental noise never creates blank cards.
+ * Rejects short noise fragments/mumbles (< 3 meaningful words or < 8 chars) so accidental
+ * background speech never creates wasted cards.
  */
 export function isMeaningfulSpokenQuestion(raw: string): boolean {
   const cleaned = sanitizeSpokenTranscript(raw);
@@ -113,5 +87,5 @@ export function isMeaningfulSpokenQuestion(raw: string): boolean {
     .split(/\s+/)
     .map((w) => w.replace(/[^a-zA-Z0-9.#+]/g, ""))
     .filter((w) => w.length > 0);
-  return words.length >= 2;
+  return words.length >= 3;
 }

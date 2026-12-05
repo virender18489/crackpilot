@@ -5,8 +5,6 @@ import {
   detectExplicitRequestedLanguage,
   generateContentStreamResilient,
   isCodeCreationRequest,
-  isComparisonQuestion,
-  isThreeWayComparisonQuestion,
   normalizeProgrammingLanguage,
 } from "../server/dsaEngine.ts";
 import {
@@ -765,36 +763,18 @@ export default async function handler(
           question: cleanQuestion,
         });
 
-  const isComparisonReq = !useDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
-  const isThreeWayComparisonReq =
-    isComparisonReq && isThreeWayComparisonQuestion(cleanQuestion);
   const explicitLang = !useDsaFollowUp ? detectExplicitRequestedLanguage(cleanQuestion) : null;
   const langConstraintHint = explicitLang
     ? ` ${explicitLang.directive} Use \`\`\`${explicitLang.fenceTag} for the code block.`
     : "";
 
-  const isDetailedStyle =
-    !body.fastMode &&
-    body.answerStyle === "Detailed Explanation (In-Depth Human Answer)";
-  const comparisonFormatInstruction = isThreeWayComparisonReq
-    ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and contrast all three directly in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
-    : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and explain the practical difference in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
-
-  const standardFormatInstruction = isDetailedStyle
-    ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question" or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 3 crisp, natural spoken sentences grounded in the saved profile when available. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
-    : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question", "Certainly", or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 2 to 3 crisp, easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
-
   const userPrompt = isCodeReq
     ? recentContext
-      ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
-      : `Question:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
-    : isComparisonReq
-      ? recentContext
-        ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
-        : `Question:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
-      : recentContext
-        ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`
-        : `Question:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
+      ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"${langConstraintHint ? `\n\n${langConstraintHint.trim()}` : ""}`
+      : `Question:\n"${cleanQuestion}"${langConstraintHint ? `\n\n${langConstraintHint.trim()}` : ""}`
+    : recentContext
+      ? `Recent context:\n${recentContext}\n\nQuestion:\n${cleanQuestion}`
+      : cleanQuestion;
 
   const targetMaxTokens =
     isCodeReq || useDsaFollowUp ? 900 : HUMAN_STYLE_MAX_TOKENS;

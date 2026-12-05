@@ -18,24 +18,105 @@ import {
   isBackgroundNoiseFiller,
 } from "./questionFilter.ts";
 
-export const DEEPGRAM_ENDPOINTING_MS = 700;
-export const DEEPGRAM_UTTERANCE_END_MS = 1200;
+export const DEEPGRAM_ENDPOINTING_MS = 850;
+export const DEEPGRAM_UTTERANCE_END_MS = 1400;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
-export const SENTENCE_MERGE_BUFFER_MS = 1500; // 1.5s Universal Sentence Completeness Buffer
-export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = 1200;
-export const QUESTION_MARK_DISPATCH_MS = 450; // Fast dispatch once a complete sentence ends with '?'
-export const FAST_COMPLETE_QUESTION_TRIGGER_MS = 700; // Complete sentence dispatch after final segment
-export const INSTANT_FINAL_DISPATCH_MS = FAST_COMPLETE_QUESTION_TRIGGER_MS;
-export const MAX_UTTERANCE_DISPATCH_MS = 15000; // Generous 15s ceiling so full spoken questions are never cut mid-thought
+export const TURN_WAIT_WITH_QUESTION_MS = 1600;
+export const TURN_WAIT_NO_QUESTION_MS = 3800;
+export const SENTENCE_MERGE_BUFFER_MS = TURN_WAIT_WITH_QUESTION_MS;
+export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = TURN_WAIT_WITH_QUESTION_MS;
+export const QUESTION_MARK_DISPATCH_MS = TURN_WAIT_WITH_QUESTION_MS;
+export const FAST_COMPLETE_QUESTION_TRIGGER_MS = TURN_WAIT_WITH_QUESTION_MS;
+export const INSTANT_FINAL_DISPATCH_MS = TURN_WAIT_WITH_QUESTION_MS;
+export const MAX_UTTERANCE_DISPATCH_MS = 30000; // 30s safety cap
 export const MIN_DEEPGRAM_CONFIDENCE = 0.42;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
+const QUESTION_OR_REQUEST_RE =
+  /\b(?:how|what|why|which|when|where|explain|describe|solve|identify|tell\s+me|walk\s+me\s+through|can\s+you|could\s+you|would\s+you|difference|compare)\b/i;
+
+/**
+ * Returns true when the turn buffer contains a question or request
+ * (question/request keywords OR ends with "?").
+ */
+export function hasQuestionOrRequest(text: string): boolean {
+  const trimmed = (text || "").replace(/\s+/g, " ").trim();
+  if (!trimmed) return false;
+  if (trimmed.endsWith("?")) return true;
+  return QUESTION_OR_REQUEST_RE.test(trimmed);
+}
+
+/**
+ * Turn silence wait:
+ * - 1.6s if the buffer already has a question or request
+ * - 3.8s if the buffer is still setup with no question yet
+ */
+export function getTurnSilenceWaitMs(text: string): number {
+  return hasQuestionOrRequest(text)
+    ? TURN_WAIT_WITH_QUESTION_MS
+    : TURN_WAIT_NO_QUESTION_MS;
+}
+
+const PRESERVE_CAPITALIZED_WORD_RE =
+  /^(?:I|I'[a-z]+|[A-Z]{2,}[A-Z0-9]*|Python|Java|JavaScript|TypeScript|React|Angular|Vue|Next\.?js|Node\.?js|Django|Flask|FastAPI|Spring|Docker|Kubernetes|Linux|Windows|macOS|Excel|PowerPoint|Salesforce|HubSpot|ServiceNow|Oracle|Google|Amazon|Microsoft|Meta|Apple|LinkedIn|GitHub|Git|Postgres|PostgreSQL|MySQL|MongoDB|Redis|Kafka|GraphQL|Tailwind|Primavera|Tableau|Snowflake|Databricks|Spark|PySpark|Jira|Figma|Photoshop|WordPress)$/;
+
+const CONTINUATION_NEXT_WORD_RE =
+  /^(?:and|or|but|because|so|that|which|who|to|for|in|on|of|with|from|into|about|between|using|through)\b/i;
+
+/**
+ * Merges consecutive finalized/interim STT segments into one buffer.
+ * Removes "." or "?" in the middle ONLY where Deepgram broke one sentence into two,
+ * while preserving normal sentence periods in multi-sentence setups and the final "?".
+ */
+export function mergeTranscriptSegments(segments: readonly string[]): string {
+  const cleanParts = segments
+    .map((s) => (s || "").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (cleanParts.length === 0) return "";
+  if (cleanParts.length === 1) return cleanParts[0];
+
+  let merged = cleanParts[0];
+  for (let i = 1; i < cleanParts.length; i++) {
+    const nextSeg = cleanParts[i];
+    const hadMidPunct = /[.?]+$/.test(merged);
+    const prevStripped = merged.replace(/[.?]+$/, "").trim();
+    const prevLastClause = prevStripped.split(/[.!?]\s+/).pop()?.trim() || prevStripped;
+    const prevWordCount = prevLastClause.split(/\s+/).filter(Boolean).length;
+    const prevEndedIncomplete = hasTrailingIncompleteWord(prevStripped);
+    const nextStartsLower = /^[a-z]/.test(nextSeg);
+    const nextIsContinuation = CONTINUATION_NEXT_WORD_RE.test(nextSeg);
+
+    const brokeOneSentence =
+      hadMidPunct &&
+      (prevEndedIncomplete ||
+        prevWordCount < 4 ||
+        nextStartsLower ||
+        nextIsContinuation);
+
+    if (brokeOneSentence) {
+      let adjustedNext = nextSeg;
+      const firstTokenMatch = nextSeg.match(/^([A-Z][a-z]+)([\s,?!.:;-]|$)/);
+      if (
+        firstTokenMatch &&
+        !PRESERVE_CAPITALIZED_WORD_RE.test(firstTokenMatch[1])
+      ) {
+        adjustedNext = nextSeg.charAt(0).toLowerCase() + nextSeg.slice(1);
+      }
+      merged = `${prevStripped} ${adjustedNext}`.replace(/\s+/g, " ").trim();
+    } else {
+      merged = `${merged} ${nextSeg}`.replace(/\s+/g, " ").trim();
+    }
+  }
+
+  return merged;
+}
+
 /**
  * Universal, domain-agnostic check for whether a finalized speech buffer is still
- * mid-thought and should wait in the 1.5s sentence merge buffer before dispatch:
- * - Ends with a hanging preposition/conjunction/article/interrogative ("of", "between", "and", "the", "what", etc.)
+ * mid-thought and should wait in the 1.6s sentence merge buffer before dispatch:
+ * - Ends with a hanging word ("to", "a", "an", "the", "of", "in", "for", "with", "use", "what", "how", "why", "between", etc.)
  * - Trails off mid-clause (comma, semicolon, colon, dash, ellipsis)
- * - Has fewer than 3 meaningful words without clear standalone question intent
+ * - Has fewer than 4 meaningful words so the user has a full 1.6s to finish their thought
  */
 export function isIncompleteSentenceFragment(text: string): boolean {
   const trimmed = (text || "").replace(/\s+/g, " ").trim();
@@ -54,11 +135,9 @@ export function isIncompleteSentenceFragment(text: string): boolean {
     .map((w) => w.replace(/^[^\w]+|[^\w]+$/g, ""))
     .filter(Boolean);
 
-  if (meaningfulWords.length < 3) {
-    // Allow only a clear standalone 2-word explicit question ending with '?'
-    if (meaningfulWords.length === 2 && trimmed.endsWith("?")) {
-      return false;
-    }
+  // Hold phrases shorter than 4 words in the 1.6s merge buffer so mid-sentence pauses
+  // like "Why do we use?" wait cleanly for "decorators in Python"
+  if (meaningfulWords.length < 4) {
     return true;
   }
 
@@ -458,8 +537,8 @@ export class TranscriptAccumulator {
 
   /**
    * Renders the active Q string cleanly as:
-   *   [currentUtteranceBuffer, dedupedInterim].filter(Boolean).join(" ")
-   * Guaranteeing 0% repeated words or stuttering duplicates.
+   *   mergeTranscriptSegments([currentUtteranceBuffer, dedupedInterim])
+   * Guaranteeing 0% repeated words and zero premature mid-sentence `?`/`.` breaks.
    */
   public getDisplayText(): string {
     const committed = this.currentUtteranceBuffer;
@@ -468,18 +547,16 @@ export class TranscriptAccumulator {
       committed,
       this.interimText
     );
-    return [committed, dedupedInterim]
-      .filter(Boolean)
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim();
+    if (!dedupedInterim) return committed;
+    return mergeTranscriptSegments([committed, dedupedInterim]);
   }
 
   /**
    * Appends a finalized utterance segment (e.g., from Deepgram `is_final: true`,
    * fallback `/api/transcribe` chunk, or Web Speech final result) into
    * `currentUtteranceBuffer` with strict suffix/prefix overlap deduplication,
-   * and clears `interimText`.
+   * stripping premature trailing `?` or `.` from intermediate chunks so multi-chunk
+   * questions join as ONE clean sentence.
    */
   public commitFinalSegment(rawSegment: string, nowMs: number = Date.now()): string {
     const cleaned = rawSegment.replace(/\s+/g, " ").trim();
@@ -497,10 +574,9 @@ export class TranscriptAccumulator {
     );
     if (deduped) {
       this.committedSegments.push(deduped);
-      this.currentUtteranceBuffer = this.committedSegments
-        .join(" ")
-        .replace(/\s+/g, " ")
-        .trim();
+      this.currentUtteranceBuffer = mergeTranscriptSegments(
+        this.committedSegments
+      );
     }
     return this.getDisplayText();
   }
@@ -540,12 +616,13 @@ export class TranscriptAccumulator {
       const confidence =
         typeof alt?.confidence === "number" ? alt.confidence : 1;
       const isFinal = Boolean(msg.is_final);
-      const speechFinal = Boolean(msg.speech_final);
 
-      // Ignore low-confidence (< 0.72) background fragments & conversational noise fillers
-      // cleanly so they neither pollute `currentUtteranceBuffer` nor reset pending timers.
-      if (opts?.fastCompleteTrigger && transcript) {
-        if (confidence < MIN_DEEPGRAM_CONFIDENCE || isBackgroundNoiseFiller(transcript)) {
+      // Only skip isolated low-confidence noise or single-word fillers when the buffer is still empty
+      if (transcript && !this.hasContent()) {
+        if (
+          confidence < MIN_DEEPGRAM_CONFIDENCE ||
+          (opts?.fastCompleteTrigger && isBackgroundNoiseFiller(transcript))
+        ) {
           return {
             displayText: prevDisplay,
             didUpdate: false,
@@ -572,11 +649,11 @@ export class TranscriptAccumulator {
       const nextDisplay = this.getDisplayText();
       const didUpdate = Boolean(nextDisplay) && nextDisplay !== prevDisplay;
 
-      // Enforce 5-minute maximum single-question accumulation ceiling
+      // Safety cap: send if the buffer has been open for 30 seconds
       if (
         this.startedAtMs !== null &&
         this.hasContent() &&
-        nowMs - this.startedAtMs >= this.maxDurationMs
+        nowMs - this.startedAtMs >= MAX_UTTERANCE_DISPATCH_MS
       ) {
         return {
           displayText: nextDisplay,
@@ -586,57 +663,15 @@ export class TranscriptAccumulator {
         };
       }
 
-      const isIncomplete = isIncompleteSentenceFragment(nextDisplay);
-
-      // Complete-sentence dispatch: hold incomplete fragments (< 3 words or trailing hanging word/punctuation)
-      // in the 1.5s Universal Sentence Completeness Buffer so the next spoken segment merges cleanly.
-      if (opts?.fastCompleteTrigger && isFinal && this.hasContent()) {
-        if (isIncomplete) {
-          return {
-            displayText: nextDisplay,
-            didUpdate,
-            shouldFinalizeNow: false,
-            silenceTimerActionMs: SENTENCE_MERGE_BUFFER_MS,
-          };
-        }
-        this.speechFinalAtMs = nowMs;
+      // Every time new words arrive (final or interim), reset our silence timer:
+      // 1.6s if the buffer already has a question/request, 3.8s if still setup.
+      // Never finalize just because Deepgram fired is_final or speech_final.
+      if (transcript && this.hasContent()) {
         return {
           displayText: nextDisplay,
           didUpdate,
           shouldFinalizeNow: false,
-          silenceTimerActionMs: nextDisplay.trim().endsWith("?")
-            ? QUESTION_MARK_DISPATCH_MS
-            : INSTANT_FINAL_DISPATCH_MS,
-        };
-      }
-
-      if (speechFinal && this.hasContent()) {
-        this.speechFinalAtMs = nowMs;
-        if (isIncomplete) {
-          return {
-            displayText: nextDisplay,
-            didUpdate,
-            shouldFinalizeNow: false,
-            silenceTimerActionMs: SENTENCE_MERGE_BUFFER_MS,
-          };
-        }
-        if (opts?.fastCompleteTrigger) {
-          return {
-            displayText: nextDisplay,
-            didUpdate,
-            shouldFinalizeNow: false,
-            silenceTimerActionMs: nextDisplay.trim().endsWith("?")
-              ? QUESTION_MARK_DISPATCH_MS
-              : FAST_COMPLETE_QUESTION_TRIGGER_MS,
-          };
-        }
-      } else if (transcript) {
-        this.speechFinalAtMs = null;
-        return {
-          displayText: nextDisplay,
-          didUpdate,
-          shouldFinalizeNow: false,
-          silenceTimerActionMs: -1,
+          silenceTimerActionMs: getTurnSilenceWaitMs(nextDisplay),
         };
       }
 
@@ -644,26 +679,17 @@ export class TranscriptAccumulator {
         displayText: nextDisplay,
         didUpdate,
         shouldFinalizeNow: false,
-        silenceTimerActionMs: transcript ? -1 : 0,
+        silenceTimerActionMs: 0,
       };
     }
 
-    if (msg.type === "UtteranceEnd" && this.hasContent()) {
-      // Never finalize mid-sentence on UtteranceEnd when the buffered fragment is incomplete;
-      // hold in the 1.5s merge buffer so the continuation combines seamlessly.
-      if (isIncompleteSentenceFragment(prevDisplay)) {
-        return {
-          displayText: prevDisplay,
-          didUpdate: false,
-          shouldFinalizeNow: false,
-          silenceTimerActionMs: SENTENCE_MERGE_BUFFER_MS,
-        };
-      }
+    // Do NOT send on Deepgram UtteranceEnd — our own 3.8s / 1.6s silence timers decide when to send
+    if (msg.type === "UtteranceEnd") {
       return {
         displayText: prevDisplay,
         didUpdate: false,
-        shouldFinalizeNow: true,
-        silenceTimerActionMs: -1,
+        shouldFinalizeNow: false,
+        silenceTimerActionMs: 0,
       };
     }
 

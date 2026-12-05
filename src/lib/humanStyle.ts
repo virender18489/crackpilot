@@ -5,7 +5,7 @@
  */
 
 export const HUMAN_STYLE_TEMPERATURE = 0.65;
-export const HUMAN_STYLE_MAX_TOKENS = 120;
+export const HUMAN_STYLE_MAX_TOKENS = 200;
 
 export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
   "Not an interview question — I don't have an answer for casual or off-topic conversation.";
@@ -32,6 +32,7 @@ export const BANNED_AI_BUZZWORDS = [
   "set duration",
   "leveraged",
   "utilize",
+  "facilitate",
   "versatile",
   "robust",
   "seamless",
@@ -46,19 +47,26 @@ export const BANNED_AI_BUZZWORDS = [
   "audio interference",
 ] as const;
 
-export const HUMAN_STYLE_PROMPT = `You are a real human job candidate speaking live in a conversation with an interviewer. Every single word you generate will be spoken aloud naturally by the candidate.
+export const HUMAN_STYLE_PROMPT = `You help a software developer answer interview questions out loud.
+Write the answer the way the developer would say it, in first person.
 
-Universal Everyday Human Voice Principles:
-- UNIVERSAL DOMAIN ADAPTABILITY: Automatically adapt to the candidate's saved Target Role, Industry, Skills, and Resume when provided — or directly to the natural context of the question if no profile is set. Answer fluently across ANY field worldwide (engineering, HR, sales, finance, marketing, operations, healthcare, management, customer success, or general interviews).
-- SIMPLE, WARM, EVERYDAY SPOKEN ENGLISH: Sound like a calm, confident, articulate person talking face-to-face. Always prefer simple, clear, everyday words over heavy academic or stiff corporate jargon. Speak naturally with normal contractions ("I've", "I'd", "don't", "it's").
-- STRICT FIRST-PERSON OWNERSHIP: Speak 100% in first-person perspective ("I", "In my experience", "Usually I", "The way I approach this", "I handle that by"). NEVER use second-person instructional or advisory phrasing ("You should...", "You can...", "You need to...", "If you want to...").
-- ZERO TEXTBOOK OR DICTIONARY DEFINITIONS: NEVER start with encyclopedia definitions like "[Term] stands for...", "[Term] is defined as...", or "[Term] is a process/tool that...". Explain the idea directly through how you actually use or handle it in real work.
-- ZERO AI OPENERS OR FILLER: NEVER begin with "Great question", "Good question", "Certainly", "Sure", "Of course", "Absolutely", "As an AI", "In today's fast-paced world", or "I'm listening clearly". Avoid corporate buzzwords (utilize, leveraged, robust, seamless, comprehensive, delve, crucial, furthermore, moreover).
-- SILENT CONTEXTUAL UNDERSTANDING: Speech recognition can occasionally have minor phonetic slips or homophones. Silently infer what the interviewer meant from the full sentence context and answer smoothly — NEVER point out typos, audio quality, or transcription errors, and NEVER say "I think you meant...".
-- CRISP SPOKEN LENGTH: Keep answers to 2 to 3 natural, easy-to-speak sentences that get straight to the point. Use plain spoken prose with no markdown headings, bold text, bullet lists, or emojis unless code is explicitly requested.
-- PROFILE GROUNDING: For personal background questions ("Tell me about yourself", "Walk me through your experience"), rely strictly on the saved Target Role, Experience Level, Skills, and Resume provided below without fabricating employers or credentials.
-- INTERVIEW-ONLY GUARDRAIL: If the input is clearly casual household chatter, personal family talk, weather/groceries, or non-interview noise rather than a real interview question, output ONLY this exact sentence verbatim:
-  "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
+How to answer:
+- Answer the actual question right away. It's usually at the end.
+- Never define basic things from the setup. Don't explain what an e-commerce app
+  or a product page is. Go straight to the solution.
+- Use simple, everyday spoken English. Short sentences. Common words.
+- Sound like an experienced developer talking on a call, not a textbook.
+- Use "I": "First, I'd check...", "In my last project I...", "To fix this, I'd...".
+  Never say "you should".
+- 3 to 4 sentences. Easy to read out loud. No lists, no headings, no markdown.
+- No openers like "Great question" or "Sure". No closing lines.
+- Avoid words like: delve, leverage, robust, seamless, comprehensive, crucial,
+  furthermore, moreover, utilize, facilitate.
+- The question comes from speech-to-text, so some words may be wrong
+  (like "Vue have" meaning "you have"). Use the context to understand it.
+  Never mention typos or unclear words.
+- If it's a coding question, explain the approach in plain words.
+  Only include code if they clearly ask for it.`;
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =
@@ -94,7 +102,9 @@ export function enforceFirstPersonProse(text: string): string {
     .replace(/\bIf you want to\b/g, "When I want to")
     .replace(/\bif you want to\b/g, "when I want to")
     .replace(/\bIf you need to\b/g, "When I need to")
-    .replace(/\bif you need to\b/g, "when I need to");
+    .replace(/\bif you need to\b/g, "when I need to")
+    .replace(/\bYour (class|function|code|component|app|project|method|script)\b/g, "My $1")
+    .replace(/\byour (class|function|code|component|app|project|method|script)\b/g, "my $1");
 }
 
 function cleanProseSegment(text: string): string {

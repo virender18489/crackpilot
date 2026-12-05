@@ -228,7 +228,16 @@ export const QACardItem = React.memo(function QACardItem({
             style={{ fontSize: `${questionFontPx}px` }}
             className="font-semibold text-white leading-snug break-words"
           >
-            {item.question}
+            {item.engine === "Listening" && !item.answer && !item.isStreaming ? (
+              <>
+                <span className="mr-2 inline-flex items-center gap-1 rounded border border-[#b4f416]/40 bg-[#b4f416]/15 px-1.5 py-0.5 align-middle font-mono text-[10px] font-semibold text-[#d9ff66]">
+                  Listening...
+                </span>
+                <span>{item.question}</span>
+              </>
+            ) : (
+              item.question
+            )}
           </h2>
         </div>
 
@@ -295,6 +304,8 @@ export const QACardItem = React.memo(function QACardItem({
             />
           ) : item.isStreaming ? (
             <span className="inline-block h-4 w-1.5 animate-pulse rounded-sm bg-sky-400/80 align-middle" />
+          ) : item.engine === "Listening" ? (
+            <span className="text-xs text-[#d9ff66]/80">Listening...</span>
           ) : (
             <span className="text-xs text-slate-500/80">...</span>
           )}

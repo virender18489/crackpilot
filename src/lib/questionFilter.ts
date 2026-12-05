@@ -7,7 +7,7 @@
  * WITHOUT creating a Q&A card, calling the LLM, or deducting prompt credits.
  */
 
-export const INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS = 1500; // 1.5s Universal Sentence Completeness Buffer
+export const INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS = 1600; // 1.6s Universal Sentence Completeness Buffer
 export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
   "Not an interview question — I don't have an answer for casual or off-topic conversation.";
 
@@ -202,6 +202,10 @@ const COMPLETE_PHRASAL_ENDINGS = new Set([
 const CASUAL_EXACT_PHRASES = new Set([
   "ok",
   "okay",
+  "okie",
+  "okey",
+  "k",
+  "kk",
   "okay okay",
   "ok ok",
   "alright",
@@ -209,8 +213,11 @@ const CASUAL_EXACT_PHRASES = new Set([
   "sure",
   "yes",
   "yeah",
+  "yay",
+  "ya",
   "yep",
   "yup",
+  "yo",
   "no",
   "nope",
   "nah",
@@ -829,12 +836,19 @@ function normalizeForCasualMatch(text: string): string {
 
 const MIC_CHECK_FILLER_TOKENS = new Set([
   "qa",
+  "k",
+  "kk",
   "ok",
   "okay",
+  "okie",
+  "okey",
   "alright",
   "hello",
   "hi",
   "hey",
+  "yo",
+  "yay",
+  "ya",
   "testing",
   "test",
   "check",
@@ -865,6 +879,8 @@ export function isBackgroundNoiseFiller(rawText: string): boolean {
   if (!normalized) return true;
   const casualNorm = normalizeForCasualMatch(normalized);
   if (!casualNorm) return true;
+  // Single-letter accidental utterances ("K", "A", "B") are always background noise
+  if (casualNorm.length === 1) return true;
   if (CASUAL_EXACT_PHRASES.has(casualNorm)) return true;
   if (CASUAL_PATTERNS.some((re) => re.test(normalized) || re.test(casualNorm))) {
     return true;
@@ -874,6 +890,7 @@ export function isBackgroundNoiseFiller(rawText: string): boolean {
     words.length <= 6 &&
     words.every(
       (w) =>
+        w.length === 1 ||
         VERBAL_FILLERS.has(w) ||
         CASUAL_EXACT_PHRASES.has(w) ||
         MIC_CHECK_FILLER_TOKENS.has(w)
@@ -1108,8 +1125,10 @@ export function evaluateQuestionGate(
   const wordCount = meaningfulWords.length;
   const trailingIncomplete = hasTrailingIncompleteWord(cleanedText);
 
-  // 1. Always discard casual room chatter, mic checks, greetings, and household off-topic talk
+  // 1. Always discard fillers/mumbles ("okay", "yay", "hello", single letters like "K"),
+  //    mic checks, greetings, and household off-topic talk
   if (
+    isBackgroundNoiseFiller(cleanedText) ||
     isCasualBackgroundChatter(cleanedText) ||
     isOffTopicHouseholdQuestion(cleanedText, profile)
   ) {
@@ -1123,7 +1142,7 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 2. Trailing incomplete word / mid-clause punctuation check ("Difference between", "What is...", "Tell me about the")
+  // 2. Trailing incomplete word / mid-clause punctuation check ("Why do we use", "Difference between", "What is...")
   if (trailingIncomplete) {
     if (!isFinalAfterWait) {
       return {
@@ -1145,24 +1164,10 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 3. Universal < 3 words Sentence Completeness Buffer:
-  // Hold short 1–2 word fragments in the 1.5s merge buffer unless they carry clear standalone intent.
-  if (wordCount < 3) {
-    const hasStandaloneIntent =
-      wordCount === 2 &&
-      (cleanedText.includes("?") || SHORT_COMMAND_STARTERS.test(cleanedText));
-
-    if (hasStandaloneIntent) {
-      return {
-        action: "allow",
-        reason: "valid_short_technical_command",
-        cleanedText,
-        meaningfulWordCount: wordCount,
-        hasTrailingIncomplete: false,
-        extraWaitMs: 0,
-      };
-    }
-
+  // 3. Universal < 4 words Sentence Completeness Buffer (1.6 seconds):
+  // Hold any short phrase under 4 words on the first pause so the speaker can finish
+  // their sentence cleanly before triggering an answer.
+  if (wordCount < 4) {
     if (!isFinalAfterWait) {
       return {
         action: "wait_incomplete",
@@ -1174,18 +1179,34 @@ export function evaluateQuestionGate(
       };
     }
 
-    return {
-      action: "ignore",
-      reason: "too_short",
-      cleanedText,
-      meaningfulWordCount: wordCount,
-      hasTrailingIncomplete: false,
-      extraWaitMs: 0,
-    };
-  }
+    // After the 1.6s wait expires: reject fragmented chatter under 3 meaningful words
+    // unless it is an explicit 2-word interview command (e.g. "Explain decorators", "Define EBITDA").
+    if (wordCount < 3) {
+      const isExplicitShortCommand =
+        wordCount === 2 &&
+        SHORT_COMMAND_STARTERS.test(cleanedText) &&
+        meaningfulWords[1].length >= 2;
+      if (isExplicitShortCommand) {
+        return {
+          action: "allow",
+          reason: "valid_short_technical_command",
+          cleanedText,
+          meaningfulWordCount: wordCount,
+          hasTrailingIncomplete: false,
+          extraWaitMs: 0,
+        };
+      }
+      return {
+        action: "ignore",
+        reason: "too_short",
+        cleanedText,
+        meaningfulWordCount: wordCount,
+        hasTrailingIncomplete: false,
+        extraWaitMs: 0,
+      };
+    }
 
-  // 4. Complete 3-word prompts across ANY domain (e.g. "Explain sales funnel", "What is EBITDA?", "KPI vs OKR")
-  if (wordCount === 3) {
+    // Exactly 3 meaningful words after 1.6s wait: allow only if it carries real question/prompt intent
     const isExplicitComparison = /\S+\s+\b(?:vs\.?|versus)\b\s+\S+/i.test(cleanedText);
     const hasClearPromptIntent =
       cleanedText.includes("?") ||
@@ -1205,17 +1226,6 @@ export function evaluateQuestionGate(
       };
     }
 
-    if (!isFinalAfterWait) {
-      return {
-        action: "wait_incomplete",
-        reason: "too_short",
-        cleanedText,
-        meaningfulWordCount: wordCount,
-        hasTrailingIncomplete: false,
-        extraWaitMs: INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
-      };
-    }
-
     return {
       action: "ignore",
       reason: "no_interview_intent",
@@ -1226,7 +1236,7 @@ export function evaluateQuestionGate(
     };
   }
 
-  // 5. Universal >= 4 words interview question/prompt check (all domains worldwide)
+  // 4. Universal >= 4 words interview question/prompt check (all domains worldwide)
   if (!hasInterviewQuestionIntent(cleanedText, profile)) {
     return {
       action: "ignore",

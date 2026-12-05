@@ -2,7 +2,6 @@ import crypto from "crypto";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import type {
   ActiveProblemContext,
-  AnswerStyle,
   DsaAssessmentType,
   DsaTeleprompterData,
   OaQuestionKind,
@@ -16,7 +15,6 @@ import {
 import {
   HUMAN_STYLE_PROMPT,
   HUMAN_STYLE_TEMPERATURE,
-  OUT_OF_SCOPE_FALLBACK_MESSAGE,
   cleanHumanResponse,
 } from "../src/lib/humanStyle.ts";
 import { discoverGeminiVisionModels } from "./visionHelper.ts";
@@ -297,93 +295,58 @@ export function buildHumanInterviewSystemPrompt(params: HumanPromptParams): stri
   const role = (params.role || "").trim();
   const experience = (params.experience || "").trim();
   const skills = (params.skills || "").trim();
-  const targetDomain = role || skills ? inferTargetDomain(role, skills) : "";
   const resumeText = (params.resumeText || "").trim();
   const jdText = (params.jdText || "").trim();
   const answerLanguage = params.answerLanguage || "English";
-  const answerStyle: AnswerStyle = normalizeAnswerStyle(params.answerStyle);
   const codeCreationMode = isCodeCreationRequest(params.question);
-  const comparisonMode = !codeCreationMode && isComparisonQuestion(params.question);
-  const threeWayComparison = comparisonMode && isThreeWayComparisonQuestion(params.question);
   const explicitLang = detectExplicitRequestedLanguage(params.question);
 
-  const langRule =
-    answerLanguage === "Hindi"
-      ? "Language preference: Reply in simple, everyday spoken Hindi (Devanagari script) using normal daily words, never heavy or bookish pure Hindi. Keep technical terms and code in English."
-      : answerLanguage === "Hinglish"
-        ? "Language preference: Reply strictly in Roman-script Hinglish (never Devanagari) using casual everyday Hindi and English words."
-        : "Language preference: Match the exact language and script the speaker uses. If they use Roman-script Hinglish, reply in Roman-script Hinglish; if Devanagari Hindi, reply in everyday spoken Hindi; otherwise reply in natural conversational English.";
-
-  const selectedStyleName =
-    params.fastMode || answerStyle === "Point-to-Point (Direct Human Answer)"
-      ? "Point-to-Point (Direct Human Answer)"
-      : "Detailed Explanation (In-Depth Human Answer)";
-
-  const contextNotes: string[] = [
-    `UNIVERSAL SPOKEN CANDIDATE VOICE: Speak strictly in first person ("I", "In my experience", "Usually I", "The way I approach this") using simple, warm, everyday spoken English across whatever field or industry the question belongs to. NEVER use second-person advice ("You should...", "You can..."), textbook definitions ("[Term] stands for...", "[Term] is defined as..."), or AI filler ("Great question", "Certainly", "In today's fast-paced world"). Silently understand minor speech-to-text phonetic slips from context without mentioning typos or transcription errors. If the input is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`,
-    langRule,
-  ];
+  const extraSections: string[] = [];
+  if (answerLanguage === "Hindi") {
+    extraSections.push(
+      "Reply in simple, everyday spoken Hindi (Devanagari script) using normal daily words, keeping technical terms and code in English."
+    );
+  } else if (answerLanguage === "Hinglish") {
+    extraSections.push(
+      "Reply in Roman-script Hinglish using casual everyday Hindi and English words."
+    );
+  }
 
   if (explicitLang) {
-    contextNotes.push(explicitLang.directive);
+    extraSections.push(explicitLang.directive);
   }
 
   if (codeCreationMode) {
-    contextNotes.push(CODE_CREATION_TWO_PART_RULES);
-  } else if (threeWayComparison) {
-    contextNotes.push(
-      'Delivery style: Contrast all three clearly in 2 to 3 natural, everyday first-person spoken sentences ("Usually I...", "The way I approach this..."). Keep wording simple and conversational with zero textbook definitions or AI filler.'
-    );
-  } else if (comparisonMode) {
-    contextNotes.push(
-      'Delivery style: Explain the practical difference in 2 to 3 natural, everyday first-person spoken sentences ("In my experience...", "Usually I..."). Keep wording simple and conversational with zero textbook definitions, second-person phrasing, or AI filler.'
-    );
-  } else if (selectedStyleName === "Point-to-Point (Direct Human Answer)") {
-    contextNotes.push(
-      'Delivery style: Reply in 2 to 3 crisp, natural, easy-to-speak first-person sentences using plain everyday words. Zero textbook definitions, second-person advice, or AI openers.'
-    );
-  } else {
-    contextNotes.push(
-      'Delivery style: Reply in 3 natural, easy-to-speak first-person sentences grounded in real-world experience using plain everyday words. Zero textbook definitions, second-person advice, or AI openers.'
-    );
+    extraSections.push(CODE_CREATION_TWO_PART_RULES);
   }
 
   const profileLines: string[] = [];
   if (explicitLang?.isPlainLanguage) {
     profileLines.push(
-      `Active Question Language Constraint: ${explicitLang.label} ONLY (ignore unrelated frameworks from profile).`
+      `Active Question Language Constraint: ${explicitLang.label} ONLY.`
     );
     if (experience) {
       profileLines.push(`Experience Level: ${experience}`);
     }
   } else {
-    if (role) {
-      profileLines.push(`Saved Target Role: ${role}`);
-    }
-    if (targetDomain && targetDomain !== "General Professional") {
-      profileLines.push(`Target Domain: ${targetDomain}`);
-    }
-    if (experience) {
-      profileLines.push(`Saved Experience Level: ${experience}`);
-    }
-    if (skills) {
-      profileLines.push(`Saved Core Skills: ${skills}`);
-    }
+    if (role) profileLines.push(`Target Role: ${role}`);
+    if (experience) profileLines.push(`Experience Level: ${experience}`);
+    if (skills) profileLines.push(`Core Skills: ${skills}`);
     if (resumeText) {
       const resumeCap = params.fastMode ? 900 : 2000;
-      profileLines.push(
-        `Saved Candidate Resume (ground all personal/background answers strictly in this—never fabricate experience):\n${resumeText.slice(0, resumeCap)}`
-      );
+      profileLines.push(`Candidate Resume:\n${resumeText.slice(0, resumeCap)}`);
     }
     if (jdText) {
       const jdCap = params.fastMode ? 600 : 1200;
-      profileLines.push(
-        `Target Job Description:\n${jdText.slice(0, jdCap)}`
-      );
+      profileLines.push(`Target Job Description:\n${jdText.slice(0, jdCap)}`);
     }
   }
 
-  return [HUMAN_STYLE_PROMPT, ...contextNotes, ...(profileLines.length ? ["", ...profileLines] : [])].join("\n\n");
+  return [
+    HUMAN_STYLE_PROMPT,
+    ...extraSections,
+    ...(profileLines.length ? [profileLines.join("\n")] : []),
+  ].join("\n\n");
 }
 
 export function buildDsaFollowUpSystemPrompt(params: {

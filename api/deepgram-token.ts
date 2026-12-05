@@ -2,63 +2,11 @@ import type { IncomingMessage, ServerResponse } from "http";
 import {
   buildDeepgramLiveWsUrl,
   requestDeepgramShortLivedToken,
-  type SttProfileContext,
 } from "../server/sttConfig.ts";
 import { ensureKeepAliveHttpPool } from "./utils/hotPathCache.ts";
 import { getDeepgramKeyPool } from "./utils/keyPool.ts";
 
 ensureKeepAliveHttpPool();
-
-async function readProfileContext(req: IncomingMessage): Promise<SttProfileContext> {
-  const parsedUrl = new URL(
-    req.url || "/api/deepgram-token",
-    "https://crackpilot.vercel.app"
-  );
-  const queryProfile: SttProfileContext = {
-    role: parsedUrl.searchParams.get("role")?.trim() || undefined,
-    skills: parsedUrl.searchParams.get("skills")?.trim() || undefined,
-  };
-
-  if (req.method !== "POST") return queryProfile;
-
-  try {
-    const existing = (req as IncomingMessage & { body?: unknown }).body;
-    let body: Record<string, unknown> = {};
-    if (existing && typeof existing === "object" && !Buffer.isBuffer(existing)) {
-      body = existing as Record<string, unknown>;
-    } else {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      for await (const chunk of req) {
-        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-        total += buf.length;
-        if (total > 256 * 1024) break;
-        chunks.push(buf);
-      }
-      const raw = Buffer.concat(chunks).toString("utf8").trim();
-      if (raw) body = JSON.parse(raw) as Record<string, unknown>;
-    }
-
-    return {
-      role:
-        (typeof body.role === "string" && body.role.trim()) ||
-        queryProfile.role,
-      skills:
-        (typeof body.skills === "string" && body.skills.trim()) ||
-        queryProfile.skills,
-      resumeText:
-        typeof body.resumeText === "string" && body.resumeText.trim()
-          ? body.resumeText.trim()
-          : undefined,
-      jdText:
-        typeof body.jdText === "string" && body.jdText.trim()
-          ? body.jdText.trim()
-          : undefined,
-    };
-  } catch {
-    return queryProfile;
-  }
-}
 
 export default async function handler(
   req: IncomingMessage,
@@ -95,8 +43,6 @@ export default async function handler(
     return;
   }
 
-  const profileCtx = await readProfileContext(req);
-
   const orderedKeys = deepgramPool.getOrderedKeys();
   let grant: { accessToken: string; expiresIn: number } | null = null;
   for (const entry of orderedKeys.slice(0, 4)) {
@@ -115,10 +61,8 @@ export default async function handler(
         mode: "bearer",
         token: grant.accessToken,
         expiresIn: grant.expiresIn,
-        wsUrl: buildDeepgramLiveWsUrl("en", false, profileCtx, "nova-3"),
-        fallbackWsUrl: buildDeepgramLiveWsUrl("en", false, profileCtx, "nova-2"),
-        keytermCount: 0,
-        keyterms: [],
+        wsUrl: buildDeepgramLiveWsUrl("en-IN", "nova-3"),
+        fallbackWsUrl: buildDeepgramLiveWsUrl("en", "nova-2"),
       })
     );
     return;

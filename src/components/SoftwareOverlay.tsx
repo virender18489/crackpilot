@@ -80,22 +80,18 @@ import {
 } from "../lib/clientStore";
 import {
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
-  FAST_COMPLETE_QUESTION_TRIGGER_MS,
   MAX_UTTERANCE_DISPATCH_MS,
   MicrophoneNoiseGate,
-  QUESTION_MARK_DISPATCH_MS,
-  SENTENCE_MERGE_BUFFER_MS,
-  SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS,
   TranscriptAccumulator,
   computeRmsAndDb,
   downmixToMonoFloat32,
   downsampleFloat32ToInt16,
-  isIncompleteSentenceFragment,
+  getTurnSilenceWaitMs,
+  mergeTranscriptSegments,
 } from "../lib/transcriptionPipeline";
 import {
   INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
   evaluateQuestionGate,
-  hasTrailingIncompleteWord,
   isBackgroundNoiseFiller,
 } from "../lib/questionFilter";
 import { encodePcm16WavBlob } from "../lib/wavEncoder";
@@ -380,7 +376,11 @@ export function SoftwareOverlay({
   const chunkSeqRef = useRef<number>(0);
   const orderedChunkTextsRef = useRef<Map<number, string>>(new Map());
   const inFlightChunksRef = useRef<number>(0);
-  const pendingFinalizeRef = useRef<{ fastMode: boolean; forceFinalize?: boolean } | null>(null);
+  const pendingFinalizeRef = useRef<{
+    fastMode: boolean;
+    forceFinalize?: boolean;
+    manualForce?: boolean;
+  } | null>(null);
   const incompleteWaitExtendedRef = useRef<boolean>(false);
   const noiseGateRef = useRef<MicrophoneNoiseGate>(new MicrophoneNoiseGate());
   const activeQuestionEpochRef = useRef<number>(0);
@@ -2278,12 +2278,10 @@ export function SoftwareOverlay({
     // Peek at the accumulated utterance BEFORE flushing so trailing-incomplete fragments
     // ("How can we create", "What is...") can wait an additional 2.2s without losing context.
     const accPreview = transcriptAccRef.current.getDisplayText();
-    const fallbackPreview = [liveTranscriptRef.current, interimTextRef.current]
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim();
+    const fallbackPreview = mergeTranscriptSegments([
+      liveTranscriptRef.current,
+      interimTextRef.current,
+    ]);
     const rawCandidateText = (accPreview || fallbackPreview)
       .replace(/\s+/g, " ")
       .trim();
@@ -2292,14 +2290,23 @@ export function SoftwareOverlay({
       profileRef.current
     );
 
-    const gate = evaluateQuestionGate(candidateText, {
-      profile: profileRef.current,
-      isFinalAfterWait:
-        incompleteWaitExtendedRef.current || Boolean(pending.forceFinalize),
-    });
+    const gate = pending.manualForce
+      ? {
+          action: candidateText ? ("allow" as const) : ("ignore" as const),
+          reason: candidateText ? ("valid_question" as const) : ("empty" as const),
+          cleanedText: candidateText,
+          meaningfulWordCount: candidateText.split(/\s+/).filter(Boolean).length,
+          hasTrailingIncomplete: false,
+          extraWaitMs: 0,
+        }
+      : evaluateQuestionGate(candidateText, {
+          profile: profileRef.current,
+          isFinalAfterWait:
+            incompleteWaitExtendedRef.current || Boolean(pending.forceFinalize),
+        });
 
     if (gate.action === "wait_incomplete") {
-      // Speaker paused on a hanging word — keep listening for an extra 2.2 seconds
+      // Speaker paused on a hanging word — keep listening before finalizing
       incompleteWaitExtendedRef.current = true;
       pauseTriggerTimerRef.current = window.setTimeout(() => {
         if (transcriptAccRef.current.hasContent() || liveTranscriptRef.current || interimTextRef.current) {
@@ -2314,7 +2321,7 @@ export function SoftwareOverlay({
     }
 
     // Flush & clear `currentUtteranceBuffer` immediately BEFORE calling the LLM so
-    // duplicate answers can never fire from a trailing UtteranceEnd or double trigger.
+    // duplicate answers can never fire from a trailing timer or double trigger.
     transcriptAccRef.current.flushAndReset();
     currentUtteranceBufferRef.current = "";
     const targetCardId = liveQaCardIdRef.current;
@@ -2570,7 +2577,11 @@ export function SoftwareOverlay({
         flushPcmUtteranceRef.current({ isFinalFlush: true, fastMode });
         return;
       }
-      pendingFinalizeRef.current = { fastMode, forceFinalize: true };
+      pendingFinalizeRef.current = {
+        fastMode,
+        forceFinalize: true,
+        manualForce: true,
+      };
       commitPendingAnswerIfReady();
     },
     [commitPendingAnswerIfReady]
@@ -2827,20 +2838,11 @@ export function SoftwareOverlay({
                 window.clearTimeout(pauseTriggerTimerRef.current);
               }
               if (transcriptAccRef.current.hasContent()) {
-                const isIncomplete =
-                  isIncompleteSentenceFragment(display) ||
-                  hasTrailingIncompleteWord(display);
-                const waitMs = isIncomplete
-                  ? SENTENCE_MERGE_BUFFER_MS
-                  : cleanedFinal
-                    ? display.trim().endsWith("?")
-                      ? QUESTION_MARK_DISPATCH_MS
-                      : FAST_COMPLETE_QUESTION_TRIGGER_MS
-                    : SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS;
+                const waitMs = getTurnSilenceWaitMs(display);
                 pauseTriggerTimerRef.current = window.setTimeout(() => {
                   pendingFinalizeRef.current = {
                     fastMode: false,
-                    forceFinalize: false,
+                    forceFinalize: true,
                   };
                   commitPendingAnswerIfReady();
                 }, waitMs);
@@ -2885,7 +2887,6 @@ export function SoftwareOverlay({
         };
 
         // Open continuous Deepgram Nova-3 WebSocket (direct short-lived JWT or Express /ws/deepgram proxy)
-        // Dynamically passes Target Profile, Core Skills, Resume, and JD for domain keyterm boosting
         const openDeepgramLiveSocket = async (attempt = 0) => {
           if (!isListeningRef.current || !isEngineRunningRef.current) return;
           if (!hasConfiguredBackend()) {
@@ -3079,8 +3080,7 @@ export function SoftwareOverlay({
                   };
                 }
 
-                // Hard 1.8s max-buffer timer from first spoken word of an utterance so no
-                // single question ever waits indefinitely if background audio keeps streaming.
+                // 30-second safety cap from first spoken word of an utterance
                 if (
                   transcriptAccRef.current.hasContent() &&
                   maxUtteranceTimerRef.current === null
@@ -3110,7 +3110,7 @@ export function SoftwareOverlay({
                   }
                   pendingFinalizeRef.current = {
                     fastMode: false,
-                    forceFinalize: false,
+                    forceFinalize: true,
                   };
                   commitPendingAnswerIfReady();
                 } else if (result.silenceTimerActionMs === -1) {
@@ -3127,7 +3127,7 @@ export function SoftwareOverlay({
                       dgUtteranceStartedAtRef.current = 0;
                       pendingFinalizeRef.current = {
                         fastMode: false,
-                        forceFinalize: false,
+                        forceFinalize: true,
                       };
                       commitPendingAnswerIfReady();
                     }

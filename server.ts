@@ -20,8 +20,6 @@ import {
   detectExplicitRequestedLanguage,
   generateContentStreamResilient,
   isCodeCreationRequest,
-  isComparisonQuestion,
-  isThreeWayComparisonQuestion,
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
@@ -50,7 +48,6 @@ import {
 import {
   buildDeepgramLiveWsUrl,
   buildDynamicWhisperPrompt,
-  extractDynamicTechKeyterms,
   requestDeepgramShortLivedToken,
   transcribeWithDeepgramEnglish,
   transcribeWithGroqWhisperEnglish,
@@ -487,28 +484,13 @@ async function transcribeWithGemini(
 ): Promise<string> {
   const ai = getGeminiClient();
   const cleanMime = (mimeType || "audio/webm").split(";")[0].trim();
-  const role = (profileCtx?.role || activeProfile.role || "").trim();
-  const skills = (profileCtx?.skills || activeProfile.skills || "").trim();
-  const jdSnippet = (profileCtx?.jdText || activeProfile.jdText || "").trim().slice(0, 600);
-
-  const profileHint = [
-    role ? `Target Role: ${role}` : "",
-    skills ? `Domain Core Skills & Tech Terms: ${skills}` : "",
-    jdSnippet ? `JD Context: ${jdSnippet}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-
   const hint = [
     language === "hi"
-      ? "Transcribe the remote interviewer's spoken question from this laptop/meeting system audio accurately in Hindi/Hinglish (keep technical/domain terms in English)."
-      : "Transcribe the remote interviewer's spoken question from this laptop/meeting system audio accurately.",
-    "PRONUNCIATION AUTO-ADJUSTMENT: The speaker may have a regional accent or slightly mispronounce technical/domain terms. Using the Target Profile below, automatically correct any phonetically similar or slightly mispronounced words into the exact intended domain terminology (for example: 'eye dock' -> 'IDoc', 'bappy' -> 'BAPI', 'cube netties' -> 'Kubernetes', 'red ducks' -> 'Redux', 'pie spark' -> 'PySpark', 's four hana' -> 'S/4HANA').",
-    profileHint ? `TARGET PROFILE CONTEXT:\n${profileHint}` : "",
-    "Output ONLY the clean, adjusted spoken question text with no timestamps, labels, or commentary. If silent or only background noise, return an empty string.",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+      ? "Transcribe the spoken interview question faithfully in Hindi/Hinglish (keeping English terms as spoken)."
+      : "Transcribe the spoken interview question faithfully in clear English (multi-accent and Indian-English aware).",
+    "NEVER invent, alter, or replace spoken words with unrelated technical terms, and NEVER add labels or commentary.",
+    "Output ONLY the exact spoken words. If silent or only background noise, return an empty string.",
+  ].join("\n\n");
 
   const models = ["gemini-2.5-flash", "gemini-2.0-flash"] as const;
   let lastErr: unknown;
@@ -4051,7 +4033,7 @@ async function startServer() {
     });
   });
 
-  // Audio Transcription (raw binary audio/wav or base64 JSON; strictly English-locked Deepgram Nova-3 + keyterms -> Groq Whisper -> OpenAI -> Gemini)
+  // Audio Transcription (raw binary audio/wav or base64 JSON; Deepgram Nova-3 -> Groq Whisper -> OpenAI -> Gemini)
   app.post(
     "/api/transcribe",
     express.raw({ type: "audio/*", limit: "15mb" }),
@@ -4145,7 +4127,7 @@ async function startServer() {
         const geminiKey = cleanEnv("GEMINI_API_KEY");
         const errors: string[] = [];
 
-        // Tier 1: Deepgram Nova-3 (strictly English en-IN -> en + dynamic role/skills/resume/JD keyterms)
+        // Tier 1: Deepgram Nova-3 (en-IN -> en)
         if (dgKey) {
           try {
             const { text, language: matchedLang, model: matchedModel } =
@@ -4753,25 +4735,10 @@ async function startServer() {
             .join("\n\n")
         : "";
 
-    const isComparisonReq = !isDsaFollowUp && !isCodeReq && isComparisonQuestion(cleanQuestion);
-    const isThreeWayComparisonReq =
-      isComparisonReq && isThreeWayComparisonQuestion(cleanQuestion);
     const explicitLang = !isDsaFollowUp ? detectExplicitRequestedLanguage(cleanQuestion) : null;
     const langConstraintHint = explicitLang
       ? ` ${explicitLang.directive} Use \`\`\`${explicitLang.fenceTag} for the code block.`
       : "";
-
-    const isDetailedStyle =
-      !fastMode &&
-      normalizeAnswerStyle(answerStyle || activeProfile.answerStyle) ===
-        "Detailed Explanation (In-Depth Human Answer)";
-    const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and contrast all three directly in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
-      : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers). Silently understand any minor speech-to-text slip from context without mentioning it, and explain the practical difference in 2 to 3 easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
-
-    const standardFormatInstruction = isDetailedStyle
-      ? `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question" or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 3 crisp, natural spoken sentences grounded in the saved profile when available. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
-      : `Reply in simple, natural, everyday first-person spoken English ("In my experience...", "Usually I...", "The way I approach this..." — NEVER "you should", "you can", textbook "[Term] stands for..." / "[Term] is defined as..." definitions, or AI openers like "Great question", "Certainly", or "In today's fast-paced world"). Silently understand any minor speech-to-text slip from context without mentioning it, and answer in 2 to 3 crisp, easy-to-speak sentences. If this is clearly casual household or non-interview chatter, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -4779,15 +4746,11 @@ async function startServer() {
         : `Interviewer's live follow-up question on the current problem (${boundProblem!.title}):\n"${cleanQuestion}"\n\nAnswer directly in first-person candidate voice ("I", "I use" — NEVER "you can use") with natural spoken guidance, updated ${effectiveProgLang} code, and updated Time/Space complexity.`
       : isCodeReq
         ? recentContext
-          ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
-          : `Question:\n"${cleanQuestion}"\n\nRespond strictly in first-person candidate voice ("I", "I use", "I implement" — NEVER "you can use" or "you should") in two parts: (1) 2 short natural spoken sentences explaining how I implement it (no filler, no bold text, no summary closing), immediately followed by (2) one clean runnable fenced code block.${langConstraintHint} Stop immediately after the closing code fence.`
-        : isComparisonReq
-          ? recentContext
-            ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
-            : `Question:\n"${cleanQuestion}"\n\n${comparisonFormatInstruction}`
-          : recentContext
-            ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`
-            : `Question:\n"${cleanQuestion}"\n\n${standardFormatInstruction}`;
+          ? `Recent context:\n${recentContext}\n\nQuestion:\n"${cleanQuestion}"${langConstraintHint ? `\n\n${langConstraintHint.trim()}` : ""}`
+          : `Question:\n"${cleanQuestion}"${langConstraintHint ? `\n\n${langConstraintHint.trim()}` : ""}`
+        : recentContext
+          ? `Recent context:\n${recentContext}\n\nQuestion:\n${cleanQuestion}`
+          : cleanQuestion;
 
     const targetMaxTokens =
       isCodeReq || isDsaFollowUp ? 900 : HUMAN_STYLE_MAX_TOKENS;
@@ -5162,8 +5125,8 @@ async function startServer() {
     });
   });
 
-  // Live Deepgram WebSocket token / proxy discovery with dynamic role/skills/resume/JD keyterm boosting
-  const handleDeepgramToken: express.RequestHandler = async (req, res) => {
+  // Live Deepgram WebSocket token / proxy discovery
+  const handleDeepgramToken: express.RequestHandler = async (_req, res) => {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const deepgramPool = getDeepgramKeyPool();
     if (!deepgramPool.hasKeys()) {
@@ -5171,32 +5134,8 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
-      role?: string;
-      skills?: string;
-      resumeText?: string;
-      jdText?: string;
-    };
-    const profileCtx: SttProfileContext = {
-      role:
-        (typeof body.role === "string" && body.role.trim()) ||
-        (typeof req.query.role === "string" && req.query.role.trim()) ||
-        activeProfile.role,
-      skills:
-        (typeof body.skills === "string" && body.skills.trim()) ||
-        (typeof req.query.skills === "string" && req.query.skills.trim()) ||
-        activeProfile.skills,
-      resumeText:
-        (typeof body.resumeText === "string" && body.resumeText.trim()) ||
-        activeProfile.resumeText,
-      jdText:
-        (typeof body.jdText === "string" && body.jdText.trim()) ||
-        activeProfile.jdText,
-    };
-
-    const keyterms = extractDynamicTechKeyterms(profileCtx);
-    const wsUrl = buildDeepgramLiveWsUrl("en", true, profileCtx);
-    const fallbackWsUrl = buildDeepgramLiveWsUrl("en", false, profileCtx);
+    const wsUrl = buildDeepgramLiveWsUrl("en-IN", "nova-3");
+    const fallbackWsUrl = buildDeepgramLiveWsUrl("en", "nova-2");
 
     const orderedKeys = deepgramPool.getOrderedKeys();
     let grant: { accessToken: string; expiresIn: number } | null = null;
@@ -5215,8 +5154,6 @@ async function startServer() {
         expiresIn: grant.expiresIn,
         wsUrl,
         fallbackWsUrl,
-        keytermCount: keyterms.length,
-        keyterms: keyterms.slice(0, 30),
       });
       return;
     }
@@ -5227,8 +5164,6 @@ async function startServer() {
       wsPath: "/ws/deepgram",
       wsUrl,
       fallbackWsUrl,
-      keytermCount: keyterms.length,
-      keyterms: keyterms.slice(0, 30),
     });
   };
   app.get("/api/deepgram-token", handleDeepgramToken);

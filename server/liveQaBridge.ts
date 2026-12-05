@@ -7,6 +7,7 @@ import {
   type LiveServerMessage,
 } from "@google/genai";
 import {
+  HUMAN_STYLE_MAX_TOKENS,
   HUMAN_STYLE_PROMPT,
   HUMAN_STYLE_TEMPERATURE,
   createHumanResponseStreamCleaner,
@@ -16,6 +17,7 @@ import {
   type LiveQaServerEvent,
   type LiveQaServerStatus,
 } from "../src/lib/liveQaPrompts.ts";
+import { shouldBackendIgnoreTranscript } from "../src/lib/questionFilter.ts";
 import type {
   ActiveProblemContext,
   TargetProfile,
@@ -24,13 +26,13 @@ import {
   DEEPGRAM_ENDPOINTING_MS,
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   DEEPGRAM_UTTERANCE_END_MS,
+  MAX_UTTERANCE_DISPATCH_MS,
   TranscriptAccumulator,
 } from "../src/lib/transcriptionPipeline.ts";
 import {
   buildDsaFollowUpSystemPrompt,
   buildHumanInterviewSystemPrompt,
   generateContentStreamResilient,
-  isComparisonQuestion,
   normalizeProgrammingLanguage,
 } from "./dsaEngine.ts";
 import {
@@ -44,7 +46,7 @@ import {
   matchKnowledgeEntry,
 } from "./knowledgeMatcher.ts";
 import { sanitizePhoneticQuestion } from "./phoneticSanitizer.ts";
-import { buildDeepgramLiveWsUrl, type SttProfileContext } from "./sttConfig.ts";
+import { buildDeepgramLiveWsUrl } from "./sttConfig.ts";
 
 export interface LiveQaContextProvider {
   getProfile: () => TargetProfile;
@@ -166,8 +168,8 @@ export function attachLiveQaWebSocketServer(
     }
   });
 
-  // Ultra-low-latency raw 16kHz linear16 PCM WebSocket proxy to Deepgram Nova-3 with dynamic domain keyterms
-  dgProxyWss.on("connection", (clientWs, req) => {
+  // Raw 16kHz linear16 PCM WebSocket proxy to Deepgram Nova-3
+  dgProxyWss.on("connection", (clientWs) => {
     const dgKey = readCleanKey("DEEPGRAM_API_KEY");
     if (!dgKey) {
       try {
@@ -180,17 +182,6 @@ export function attachLiveQaWebSocketServer(
       clientWs.close(1011, "Missing DEEPGRAM_API_KEY");
       return;
     }
-
-    const baseProfile = contextProvider?.getProfile();
-    const parsedReqUrl = new URL(req?.url || "/ws/deepgram", "http://localhost");
-    const roleParam = parsedReqUrl.searchParams.get("role")?.trim();
-    const skillsParam = parsedReqUrl.searchParams.get("skills")?.trim();
-    const profileCtx: SttProfileContext = {
-      role: roleParam || baseProfile?.role,
-      skills: skillsParam || baseProfile?.skills,
-      resumeText: baseProfile?.resumeText,
-      jdText: baseProfile?.jdText,
-    };
 
     let upstream: WebSocket | null = null;
     let upstreamKeepAliveTimer: ReturnType<typeof setInterval> | null = null;
@@ -205,10 +196,10 @@ export function attachLiveQaWebSocketServer(
       }
     };
 
-    const connectUpstream = (model: "nova-3" | "nova-2") => {
+    const connectUpstream = (lang: "en-IN" | "en", model: "nova-3" | "nova-2") => {
       if (closedByClient) return;
       clearUpstreamKeepAlive();
-      const dgUrl = buildDeepgramLiveWsUrl("en", false, profileCtx, model);
+      const dgUrl = buildDeepgramLiveWsUrl(lang, model);
       const ws = new WebSocket(dgUrl, {
         headers: {
           Authorization: `Token ${dgKey}`,
@@ -234,7 +225,7 @@ export function attachLiveQaWebSocketServer(
 
         if (clientWs.readyState === WebSocket.OPEN) {
           clientWs.send(
-            JSON.stringify({ type: "DeepgramReady", model, language: "en" })
+            JSON.stringify({ type: "DeepgramReady", model, language: lang })
           );
         }
         while (pendingBuffers.length > 0 && ws.readyState === WebSocket.OPEN) {
@@ -253,7 +244,7 @@ export function attachLiveQaWebSocketServer(
         clearUpstreamKeepAlive();
         if (!triedFallbackModel && !closedByClient) {
           triedFallbackModel = true;
-          connectUpstream("nova-2");
+          connectUpstream("en", "nova-2");
         }
       });
 
@@ -261,7 +252,7 @@ export function attachLiveQaWebSocketServer(
         clearUpstreamKeepAlive();
         if (!triedFallbackModel && !closedByClient && code !== 1000) {
           triedFallbackModel = true;
-          connectUpstream("nova-2");
+          connectUpstream("en", "nova-2");
           return;
         }
         if (!closedByClient && clientWs.readyState === WebSocket.OPEN) {
@@ -270,7 +261,7 @@ export function attachLiveQaWebSocketServer(
       });
     };
 
-    connectUpstream("nova-3");
+    connectUpstream("en-IN", "nova-3");
 
     clientWs.on("message", (data, isBinary) => {
       if (upstream && upstream.readyState === WebSocket.OPEN) {
@@ -362,7 +353,6 @@ export function attachLiveQaWebSocketServer(
 
         let firstTokenSent = false;
         let fullAnswer = "";
-        const comparisonMode = isComparisonQuestion(trimmed);
         const systemPrompt = buildDynamicLiveSystemPrompt(trimmed);
 
         const emitDelta = (delta: string) => {
@@ -409,7 +399,7 @@ export function attachLiveQaWebSocketServer(
               topP: 0.9,
               frequencyPenalty: 0.45,
               presencePenalty: 0.3,
-              maxTokens: comparisonMode ? 420 : 240,
+              maxTokens: HUMAN_STYLE_MAX_TOKENS,
               preferFastModel: true,
               messages: [
                 { role: "system", content: systemPrompt },
@@ -447,7 +437,7 @@ export function attachLiveQaWebSocketServer(
                 systemInstruction: systemPrompt,
                 temperature: HUMAN_STYLE_TEMPERATURE,
                 topP: 0.9,
-                maxOutputTokens: comparisonMode ? 420 : 280,
+                maxOutputTokens: HUMAN_STYLE_MAX_TOKENS,
                 thinkingConfig: { thinkingBudget: 0 },
               },
             });
@@ -492,13 +482,7 @@ export function attachLiveQaWebSocketServer(
         });
       };
 
-      const liveProfile = contextProvider?.getProfile();
-      const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en", true, {
-        role: liveProfile?.role,
-        skills: liveProfile?.skills,
-        resumeText: liveProfile?.resumeText,
-        jdText: liveProfile?.jdText,
-      });
+      const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en-IN", "nova-3");
       const dgWs = new WebSocket(dynamicDgWsUrl, {
         headers: {
           Authorization: `Token ${dgKey}`,
@@ -507,6 +491,7 @@ export function attachLiveQaWebSocketServer(
 
       const transcriptAcc = new TranscriptAccumulator();
       let silenceTriggerTimer: NodeJS.Timeout | null = null;
+      let maxTurnCapTimer: NodeJS.Timeout | null = null;
 
       const clearSilenceTimer = () => {
         if (silenceTriggerTimer !== null) {
@@ -515,14 +500,22 @@ export function attachLiveQaWebSocketServer(
         }
       };
 
-      const finalizeLiveQuestion = () => {
+      const clearTurnTimers = () => {
         clearSilenceTimer();
+        if (maxTurnCapTimer !== null) {
+          clearTimeout(maxTurnCapTimer);
+          maxTurnCapTimer = null;
+        }
+      };
+
+      const finalizeLiveQuestion = () => {
+        clearTurnTimers();
         const rawQuestion = transcriptAcc.flushAndReset();
         const completeQuestion = sanitizePhoneticQuestion(
           rawQuestion,
           contextProvider?.getProfile()
         );
-        if (!completeQuestion) return;
+        if (!completeQuestion || shouldBackendIgnoreTranscript(completeQuestion).ignored) return;
         sendJson(clientWs, {
           type: "transcript",
           text: completeQuestion,
@@ -581,6 +574,15 @@ export function attachLiveQaWebSocketServer(
             });
           }
 
+          if (transcriptAcc.hasContent() && maxTurnCapTimer === null) {
+            maxTurnCapTimer = setTimeout(() => {
+              maxTurnCapTimer = null;
+              if (!closed && transcriptAcc.hasContent()) {
+                finalizeLiveQuestion();
+              }
+            }, MAX_UTTERANCE_DISPATCH_MS);
+          }
+
           if (result.shouldFinalizeNow) {
             finalizeLiveQuestion();
           } else if (result.silenceTimerActionMs === -1) {
@@ -599,7 +601,7 @@ export function attachLiveQaWebSocketServer(
       });
 
       dgWs.on("error", (err) => {
-        clearSilenceTimer();
+        clearTurnTimers();
         console.error("[LiveQA Pipeline A - Deepgram WS error]:", err.message);
         sendJson(clientWs, {
           type: "error",
@@ -608,7 +610,7 @@ export function attachLiveQaWebSocketServer(
       });
 
       dgWs.on("close", (code, reason) => {
-        clearSilenceTimer();
+        clearTurnTimers();
         if (!closed && code !== 1000) {
           const reasonStr = reason?.toString() || `code ${code}`;
           sendJson(clientWs, {
@@ -625,7 +627,7 @@ export function attachLiveQaWebSocketServer(
       };
 
       activeTextSender = (text: string) => {
-        clearSilenceTimer();
+        clearTurnTimers();
         transcriptAcc.reset();
         sendJson(clientWs, {
           type: "transcript",
@@ -646,7 +648,7 @@ export function attachLiveQaWebSocketServer(
       activeCleanup = () => {
         closed = true;
         activeForceAnswer = null;
-        clearSilenceTimer();
+        clearTurnTimers();
         clearInterval(keepAliveTimer);
         if (currentGroqAbort) {
           currentGroqAbort.abort();
