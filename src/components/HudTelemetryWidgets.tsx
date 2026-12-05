@@ -255,6 +255,18 @@ export const QACardItem = React.memo(function QACardItem({
               <span>{item.latencyMs}ms</span>
             </span>
           )}
+          {item.answerSource && (
+            <span
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold max-w-[180px] truncate ${
+                item.answerSource === "cache"
+                  ? "border-amber-400/50 bg-amber-500/15 text-amber-200"
+                  : "border-slate-600/70 bg-slate-800/80 text-slate-200"
+              }`}
+              title={item.answerSource}
+            >
+              {item.answerSource}
+            </span>
+          )}
           {item.id !== "system-init" && item.answer && (
             <button
               type="button"

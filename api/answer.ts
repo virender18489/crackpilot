@@ -33,6 +33,7 @@ import {
   HUMAN_STYLE_TEMPERATURE,
   OUT_OF_SCOPE_FALLBACK_MESSAGE,
 } from "../src/lib/humanStyle.ts";
+import { PROMPT_VERSION } from "../shared/answerPrompt.ts";
 import {
   isOffTopicHouseholdQuestion,
   shouldBackendIgnoreTranscript,
@@ -95,6 +96,8 @@ interface AnswerBody {
   knowledgeEntries?: MatchableKnowledgeEntry[];
   force?: boolean;
   preferGroqOnly?: boolean;
+  useSavedAnswers?: boolean;
+  promptVersion?: string;
 }
 
 const DUPLICATE_QUESTION_WINDOW_MS = 5000;
@@ -709,25 +712,35 @@ export default async function handler(
     return;
   }
 
-  // Priority 0: Knowledge Engine custom Q&A match (exact or paraphrased)
-  const knowledgeMatch = matchKnowledgeEntry(cleanQuestion, body.knowledgeEntries);
-  if (knowledgeMatch) {
-    sendEvent({
-      meta: {
-        engine: "knowledge",
-        model: "knowledge-engine",
-        matchedQuestion: knowledgeMatch.entry.question,
-        category: knowledgeMatch.entry.category,
-        score: Number(knowledgeMatch.score.toFixed(2)),
-      },
+  const useSavedAnswers = body.useSavedAnswers === true;
+
+  // Priority 0: Knowledge Engine custom Q&A match (only when "Use saved answers" is ON
+  // AND the saved entry was created with the current promptVersion).
+  if (useSavedAnswers) {
+    const knowledgeMatch = matchKnowledgeEntry(cleanQuestion, body.knowledgeEntries, {
+      requiredPromptVersion: PROMPT_VERSION,
     });
-    sendEvent({
-      chunk: knowledgeMatch.entry.answer,
-      text: knowledgeMatch.entry.answer,
-    });
-    sendEvent({ done: true });
-    await finishSseResponse();
-    return;
+    if (knowledgeMatch) {
+      sendEvent({
+        meta: {
+          engine: "knowledge",
+          model: "knowledge-engine",
+          cacheHit: true,
+          source: "cache",
+          promptVersion: PROMPT_VERSION,
+          matchedQuestion: knowledgeMatch.entry.question,
+          category: knowledgeMatch.entry.category,
+          score: Number(knowledgeMatch.score.toFixed(2)),
+        },
+      });
+      sendEvent({
+        chunk: knowledgeMatch.entry.answer,
+        text: knowledgeMatch.entry.answer,
+      });
+      sendEvent({ done: true });
+      await finishSseResponse();
+      return;
+    }
   }
 
   const role = typeof body.role === "string" ? body.role.trim() : "";
@@ -748,13 +761,15 @@ export default async function handler(
           .join("\n\n")
       : "";
 
-  // Semantic Answer LRU Cache (10-minute TTL, max 2,000 entries) — strictly bypassed
-  // for personal/resume/profile questions, DSA follow-ups, and multi-turn history.
-  const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
-    hasImage: false,
-    useDsaFollowUp,
-    hasHistory: recentContext.length > 0,
-  });
+  // Semantic Answer LRU Cache (10-minute TTL, max 2,000 entries) — only active when
+  // "Use saved answers" is explicitly enabled AND keyed by promptVersion.
+  const isCacheableGeneralQuestion =
+    useSavedAnswers &&
+    !isPersonalOrUncacheableQuestion(cleanQuestion, {
+      hasImage: false,
+      useDsaFollowUp,
+      hasHistory: recentContext.length > 0,
+    });
   const semanticCacheKey = isCacheableGeneralQuestion
     ? buildSemanticAnswerCacheKey({
         question: cleanQuestion,
@@ -762,11 +777,12 @@ export default async function handler(
         answerStyle: body.answerStyle,
         answerLanguage: lang,
         fastMode: Boolean(body.fastMode),
+        promptVersion: PROMPT_VERSION,
       })
     : "";
 
   if (semanticCacheKey && !quotaDenied) {
-    const cached = getCachedInterviewAnswer(semanticCacheKey);
+    const cached = getCachedInterviewAnswer(semanticCacheKey, Date.now(), PROMPT_VERSION);
     if (cached) {
       replayCachedAnswerAsSse(cached, sendEvent);
       await finishSseResponse();
@@ -1004,7 +1020,15 @@ export default async function handler(
         runUpstreamPipeline,
         {
           signal: llmAbortController.signal,
-          onMeta: (meta) => sendEvent({ meta }),
+          onMeta: (meta) =>
+            sendEvent({
+              meta: {
+                ...meta,
+                cacheHit: false,
+                source: "model",
+                promptVersion: PROMPT_VERSION,
+              },
+            }),
           onDelta: (delta) => {
             streamedAnyChunk = true;
             sendEvent({ chunk: delta, text: delta });
@@ -1021,12 +1045,21 @@ export default async function handler(
           answer: coalescedResult.answer,
           engine: coalescedResult.engine,
           model: coalescedResult.model,
+          promptVersion: PROMPT_VERSION,
         });
       }
     } else {
       await runUpstreamPipeline({
         signal: llmAbortController.signal,
-        onMeta: (meta) => sendEvent({ meta }),
+        onMeta: (meta) =>
+          sendEvent({
+            meta: {
+              ...meta,
+              cacheHit: false,
+              source: "model",
+              promptVersion: PROMPT_VERSION,
+            },
+          }),
         onDelta: (delta) => {
           streamedAnyChunk = true;
           sendEvent({ chunk: delta, text: delta });

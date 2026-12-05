@@ -4,6 +4,9 @@
  * and response post-processor.
  */
 
+import { PROMPT_VERSION } from "../../shared/answerPrompt.ts";
+
+export { PROMPT_VERSION };
 export const API_BUILD_VERSION = "1.0.12";
 export const HUMAN_STYLE_TEMPERATURE = 0.7;
 export const HUMAN_STYLE_MAX_TOKENS = 220;

@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
 import { ErrorBoundary } from "./components/ErrorBoundary.tsx";
+import { clearStoredAnswersOnPromptVersionChange } from "./lib/clientStore.ts";
 import "./index.css";
 
 declare global {
@@ -10,6 +11,7 @@ declare global {
 }
 
 console.log("CrackPilot build 1.0.12 - STT fix");
+clearStoredAnswersOnPromptVersionChange();
 
 const rootEl = document.getElementById("root");
 if (rootEl) {

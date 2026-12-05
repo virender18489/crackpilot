@@ -13,6 +13,7 @@ import {
   HUMAN_STYLE_TEMPERATURE,
   createHumanResponseStreamCleaner,
 } from "../src/lib/humanStyle.ts";
+import { PROMPT_VERSION } from "../shared/answerPrompt.ts";
 import {
   type LiveQaPipeline,
   type LiveQaServerEvent,
@@ -384,22 +385,27 @@ export function attachLiveQaWebSocketServer(
           });
         };
 
-        // Priority 0: Knowledge Engine custom Q&A instant match
-        const knowledgeMatch = matchKnowledgeEntry(
-          trimmed,
-          contextProvider?.getKnowledgeEntries?.()
-        );
-        if (knowledgeMatch) {
-          emitDelta(knowledgeMatch.entry.answer);
-          conversationHistory.push(
-            { role: "user", content: trimmed },
-            { role: "assistant", content: knowledgeMatch.entry.answer.trim() }
+        // Priority 0: Knowledge Engine custom Q&A match — disabled by default
+        // so spoken turns always call the live model unless explicitly opted in.
+        const useSavedAnswers = false;
+        if (useSavedAnswers) {
+          const knowledgeMatch = matchKnowledgeEntry(
+            trimmed,
+            contextProvider?.getKnowledgeEntries?.(),
+            { requiredPromptVersion: PROMPT_VERSION }
           );
-          if (conversationHistory.length > 8) {
-            conversationHistory.splice(0, conversationHistory.length - 8);
+          if (knowledgeMatch) {
+            emitDelta(knowledgeMatch.entry.answer);
+            conversationHistory.push(
+              { role: "user", content: trimmed },
+              { role: "assistant", content: knowledgeMatch.entry.answer.trim() }
+            );
+            if (conversationHistory.length > 8) {
+              conversationHistory.splice(0, conversationHistory.length - 8);
+            }
+            sendJson(clientWs, { type: "answer_done", turnId });
+            return;
           }
-          sendJson(clientWs, { type: "answer_done", turnId });
-          return;
         }
 
         const targetLiveMaxTokens = isComparisonQuestion(trimmed)

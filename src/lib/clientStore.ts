@@ -20,7 +20,17 @@ import {
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "../data/roleSkills";
-import { apiUrl, getInstalledDesktopAppVersion, isDesktopApp } from "./api";
+import {
+  PROMPT_VERSION,
+  PROMPT_VERSION_STORAGE_KEY,
+  USE_SAVED_ANSWERS_STORAGE_KEY,
+} from "../../shared/answerPrompt";
+import {
+  apiUrl,
+  getInstalledDesktopAppVersion,
+  hasConfiguredBackend,
+  isDesktopApp,
+} from "./api";
 
 function normalizeProfileRecord(
   raw: TargetProfile | null | undefined,
@@ -75,6 +85,59 @@ export function setPortalSessionAuth(
 ): void {
   inMemoryPortalToken = token ? token.trim() : null;
   inMemoryPortalRole = token ? role : null;
+}
+
+export function getUseSavedAnswersSetting(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(USE_SAVED_ANSWERS_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function setUseSavedAnswersSetting(enabled: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      USE_SAVED_ANSWERS_STORAGE_KEY,
+      enabled ? "true" : "false"
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearStoredAnswersOnPromptVersionChange(): void {
+  if (typeof window === "undefined") return;
+  try {
+    const stored = window.localStorage.getItem(PROMPT_VERSION_STORAGE_KEY);
+    if (stored === PROMPT_VERSION) return;
+
+    window.localStorage.removeItem(STORAGE_KEYS.knowledge);
+    window.localStorage.removeItem(STORAGE_KEYS.sessions);
+    for (let i = window.localStorage.length - 1; i >= 0; i -= 1) {
+      const key = window.localStorage.key(i);
+      if (key && /^crackpilot_.*(cache|answer)/i.test(key)) {
+        window.localStorage.removeItem(key);
+      }
+    }
+    window.localStorage.setItem(PROMPT_VERSION_STORAGE_KEY, PROMPT_VERSION);
+    broadcastLocalSync({ type: "knowledge_updated", knowledgeEntries: [] });
+
+    if (hasConfiguredBackend()) {
+      void fetch(apiUrl("/api/diagnostics/clear-cache"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          promptVersion: PROMPT_VERSION,
+          previousPromptVersion: stored,
+        }),
+      }).catch(() => {});
+    }
+  } catch {
+    // Ignore storage access failures
+  }
 }
 
 export function getOrCreateClientDeviceId(): string {
@@ -1517,6 +1580,7 @@ export async function saveAllKnowledgeEntries(
       category: prev?.category || "Technical",
       active: true,
       tokenKey: tokenKey ?? prev?.tokenKey,
+      promptVersion: PROMPT_VERSION,
       createdAt: prev?.createdAt || now,
       updatedAt: now,
     };
@@ -1565,6 +1629,7 @@ export async function createKnowledgeEntry(input: {
     category,
     active: true,
     tokenKey: input.tokenKey,
+    promptVersion: PROMPT_VERSION,
     createdAt: now,
     updatedAt: now,
   };
@@ -1621,6 +1686,7 @@ export async function bulkImportKnowledgeEntries(
     category: item.category,
     active: true,
     tokenKey,
+    promptVersion: PROMPT_VERSION,
     createdAt: now,
     updatedAt: now,
   }));

@@ -48,6 +48,7 @@ import {
   OUT_OF_SCOPE_FALLBACK_MESSAGE,
   createHumanResponseStreamCleaner,
 } from "./src/lib/humanStyle.ts";
+import { PROMPT_VERSION } from "./shared/answerPrompt.ts";
 import { shouldWaitForMoreSpeech } from "./src/lib/transcriptionPipeline.ts";
 import {
   buildDeepgramLiveWsUrl,
@@ -220,6 +221,7 @@ import {
   adjustFirestoreUserQuotas,
   buildFirestoreQuotaSnapshot,
   checkAndIncrementFirestoreUsage,
+  clearFirestoreStoredAnswersIfPromptChanged,
   createFirestoreAdminUser,
   deleteFirestoreInterviewSession,
   deleteFirestoreUser,
@@ -247,6 +249,7 @@ import {
   answerStreamCoalescer,
   buildSemanticAnswerCacheKey,
   checkSessionThrottle,
+  clearSemanticAnswerCache,
   ensureKeepAliveHttpPool,
   getCachedInterviewAnswer,
   isPersonalOrUncacheableQuestion,
@@ -344,6 +347,7 @@ function normalizeKnowledgeCategory(raw?: string): KnowledgeCategory {
 
 const KNOWLEDGE_STORE_DIR = path.resolve(__dirname, "data");
 const KNOWLEDGE_STORE_FILE = path.join(KNOWLEDGE_STORE_DIR, "knowledge-engine.json");
+const PROMPT_VERSION_MARKER_FILE = path.join(KNOWLEDGE_STORE_DIR, "prompt-version.json");
 
 function loadKnowledgeStoreFromDisk(): KnowledgeEntry[] {
   try {
@@ -382,6 +386,67 @@ function saveKnowledgeStoreToDisk(): void {
   } catch (err) {
     console.warn("[Knowledge Engine] Could not write persisted store:", err);
   }
+}
+
+function writeServerPromptVersionMarker(version: string): void {
+  try {
+    if (!fs.existsSync(KNOWLEDGE_STORE_DIR)) {
+      fs.mkdirSync(KNOWLEDGE_STORE_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      PROMPT_VERSION_MARKER_FILE,
+      JSON.stringify({ promptVersion: version, updatedAt: new Date().toISOString() }, null, 2),
+      "utf8"
+    );
+  } catch (err) {
+    console.warn("[Prompt Version] Could not write marker file:", err);
+  }
+}
+
+function clearStaleServerStoredAnswers(force = false): {
+  clearedMemoryEntries: number;
+  clearedKnowledgeEntries: number;
+} {
+  let storedVersion: string | null = null;
+  try {
+    if (fs.existsSync(PROMPT_VERSION_MARKER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PROMPT_VERSION_MARKER_FILE, "utf8")) as {
+        promptVersion?: unknown;
+      };
+      if (typeof parsed?.promptVersion === "string") {
+        storedVersion = parsed.promptVersion;
+      }
+    }
+  } catch {
+    storedVersion = null;
+  }
+
+  if (!force && storedVersion === PROMPT_VERSION) {
+    return { clearedMemoryEntries: 0, clearedKnowledgeEntries: 0 };
+  }
+
+  const clearedMemoryEntries = clearSemanticAnswerCache();
+  const prevLen = knowledgeEntries.length;
+  knowledgeEntries = knowledgeEntries.filter(
+    (entry) => entry.promptVersion === PROMPT_VERSION
+  );
+  const clearedKnowledgeEntries = prevLen - knowledgeEntries.length;
+  if (clearedKnowledgeEntries > 0) {
+    saveKnowledgeStoreToDisk();
+  }
+  writeServerPromptVersionMarker(PROMPT_VERSION);
+  return { clearedMemoryEntries, clearedKnowledgeEntries };
+}
+
+// On server start: clear stale answers when promptVersion changes
+{
+  const cleared = clearStaleServerStoredAnswers(false);
+  if (cleared.clearedMemoryEntries > 0 || cleared.clearedKnowledgeEntries > 0) {
+    console.log(
+      `[Prompt Version] Cleared stale stored answers for ${PROMPT_VERSION}: memory=${cleared.clearedMemoryEntries}, knowledge=${cleared.clearedKnowledgeEntries}`
+    );
+  }
+  void clearFirestoreStoredAnswersIfPromptChanged(PROMPT_VERSION, false).catch(() => {});
 }
 
 function getScopedKnowledgeEntries(tokenKey?: string): KnowledgeEntry[] {
@@ -3250,6 +3315,7 @@ async function startServer() {
         category: prev?.category || "Technical",
         active: item.active,
         tokenKey: tokenKey ?? prev?.tokenKey,
+        promptVersion: PROMPT_VERSION,
         createdAt: prev?.createdAt || now,
         updatedAt: now,
       };
@@ -3314,6 +3380,7 @@ async function startServer() {
           category: normalizeKnowledgeCategory(rawItem?.category || defaultCategory),
           active: true,
           tokenKey,
+          promptVersion: PROMPT_VERSION,
           createdAt: now,
           updatedAt: now,
         });
@@ -3356,6 +3423,7 @@ async function startServer() {
       category: normalizeKnowledgeCategory(body.category),
       active: body.active !== false,
       tokenKey,
+      promptVersion: PROMPT_VERSION,
       createdAt: now,
       updatedAt: now,
     };
@@ -3395,6 +3463,7 @@ async function startServer() {
           ? normalizeKnowledgeCategory(patch.category)
           : existing.category,
       active: typeof patch.active === "boolean" ? patch.active : existing.active,
+      promptVersion: PROMPT_VERSION,
       updatedAt: new Date().toISOString(),
     };
     knowledgeEntries[idx] = updated;
@@ -4325,6 +4394,7 @@ async function startServer() {
       knowledgeEntries: reqKnowledgeEntries,
       force,
       preferGroqOnly,
+      useSavedAnswers,
     } = req.body as {
       token?: string;
       sessionId?: string;
@@ -4344,6 +4414,8 @@ async function startServer() {
       knowledgeEntries?: MatchableKnowledgeEntry[];
       force?: boolean;
       preferGroqOnly?: boolean;
+      useSavedAnswers?: boolean;
+      promptVersion?: string;
     };
 
     if (!question || !question.trim()) {
@@ -4682,40 +4754,49 @@ async function startServer() {
       }
     };
 
-    // Priority 0: Knowledge Engine Custom Q&A Match (exact or paraphrased)
-    const serverScopedKnowledge = getScopedKnowledgeEntries(effectiveToken);
-    const mergedKnowledgeMap = new Map<string, MatchableKnowledgeEntry>();
-    for (const entry of serverScopedKnowledge) {
-      mergedKnowledgeMap.set(entry.id, entry);
-    }
-    if (Array.isArray(reqKnowledgeEntries)) {
-      for (const entry of reqKnowledgeEntries) {
-        if (entry && typeof entry.id === "string") {
-          mergedKnowledgeMap.set(entry.id, entry);
+    const allowSavedAnswers = useSavedAnswers === true;
+
+    // Priority 0: Knowledge Engine Custom Q&A Match (only when "Use saved answers" is ON
+    // AND the saved entry was created with the current promptVersion).
+    if (allowSavedAnswers) {
+      const serverScopedKnowledge = getScopedKnowledgeEntries(effectiveToken);
+      const mergedKnowledgeMap = new Map<string, MatchableKnowledgeEntry>();
+      for (const entry of serverScopedKnowledge) {
+        mergedKnowledgeMap.set(entry.id, entry);
+      }
+      if (Array.isArray(reqKnowledgeEntries)) {
+        for (const entry of reqKnowledgeEntries) {
+          if (entry && typeof entry.id === "string") {
+            mergedKnowledgeMap.set(entry.id, entry);
+          }
         }
       }
-    }
-    const knowledgeMatch = matchKnowledgeEntry(
-      cleanQuestion,
-      Array.from(mergedKnowledgeMap.values())
-    );
-    if (knowledgeMatch) {
-      sendEvent({
-        meta: {
-          engine: "knowledge",
-          model: "knowledge-engine",
-          matchedQuestion: knowledgeMatch.entry.question,
-          category: knowledgeMatch.entry.category,
-          score: Number(knowledgeMatch.score.toFixed(2)),
-        },
-      });
-      sendEvent({
-        chunk: knowledgeMatch.entry.answer,
-        text: knowledgeMatch.entry.answer,
-      });
-      sendEvent({ done: true });
-      await finishSseResponse();
-      return;
+      const knowledgeMatch = matchKnowledgeEntry(
+        cleanQuestion,
+        Array.from(mergedKnowledgeMap.values()),
+        { requiredPromptVersion: PROMPT_VERSION }
+      );
+      if (knowledgeMatch) {
+        sendEvent({
+          meta: {
+            engine: "knowledge",
+            model: "knowledge-engine",
+            cacheHit: true,
+            source: "cache",
+            promptVersion: PROMPT_VERSION,
+            matchedQuestion: knowledgeMatch.entry.question,
+            category: knowledgeMatch.entry.category,
+            score: Number(knowledgeMatch.score.toFixed(2)),
+          },
+        });
+        sendEvent({
+          chunk: knowledgeMatch.entry.answer,
+          text: knowledgeMatch.entry.answer,
+        });
+        sendEvent({ done: true });
+        await finishSseResponse();
+        return;
+      }
     }
 
     const effectiveDsaMode =
@@ -4789,11 +4870,13 @@ async function startServer() {
           ? HUMAN_STYLE_COMPARISON_MAX_TOKENS
           : HUMAN_STYLE_MAX_TOKENS;
 
-    const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
-      hasImage: false,
-      useDsaFollowUp: isDsaFollowUp,
-      hasHistory: recentContext.length > 0,
-    });
+    const isCacheableGeneralQuestion =
+      allowSavedAnswers &&
+      !isPersonalOrUncacheableQuestion(cleanQuestion, {
+        hasImage: false,
+        useDsaFollowUp: isDsaFollowUp,
+        hasHistory: recentContext.length > 0,
+      });
     const semanticCacheKey = isCacheableGeneralQuestion
       ? buildSemanticAnswerCacheKey({
           question: cleanQuestion,
@@ -4801,11 +4884,12 @@ async function startServer() {
           answerStyle: answerStyle || activeProfile.answerStyle,
           answerLanguage: answerLanguage || activeProfile.answerLanguage,
           fastMode: Boolean(fastMode),
+          promptVersion: PROMPT_VERSION,
         })
       : "";
 
     if (semanticCacheKey && !quotaDenied) {
-      const cached = getCachedInterviewAnswer(semanticCacheKey);
+      const cached = getCachedInterviewAnswer(semanticCacheKey, Date.now(), PROMPT_VERSION);
       if (cached) {
         replayCachedAnswerAsSse(cached, sendEvent);
         await finishSseResponse();
@@ -5082,7 +5166,15 @@ async function startServer() {
           runUpstreamPipeline,
           {
             signal: llmAbortController.signal,
-            onMeta: (meta) => sendEvent({ meta }),
+            onMeta: (meta) =>
+              sendEvent({
+                meta: {
+                  ...meta,
+                  cacheHit: false,
+                  source: "model",
+                  promptVersion: PROMPT_VERSION,
+                },
+              }),
             onDelta: (delta) => {
               streamedAnyChunk = true;
               sendEvent({ chunk: delta, text: delta });
@@ -5099,12 +5191,21 @@ async function startServer() {
             answer: coalescedResult.answer,
             engine: coalescedResult.engine,
             model: coalescedResult.model,
+            promptVersion: PROMPT_VERSION,
           });
         }
       } else {
         await runUpstreamPipeline({
           signal: llmAbortController.signal,
-          onMeta: (meta) => sendEvent({ meta }),
+          onMeta: (meta) =>
+            sendEvent({
+              meta: {
+                ...meta,
+                cacheHit: false,
+                source: "model",
+                promptVersion: PROMPT_VERSION,
+              },
+            }),
           onDelta: (delta) => {
             streamedAnyChunk = true;
             sendEvent({ chunk: delta, text: delta });
@@ -5685,6 +5786,21 @@ async function startServer() {
         error: err instanceof Error ? err.message : "Failed to run pipeline diagnostics",
       });
     }
+  });
+
+  app.post("/api/diagnostics/clear-cache", async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const cleared = clearStaleServerStoredAnswers(true);
+    const firestore = await clearFirestoreStoredAnswersIfPromptChanged(
+      PROMPT_VERSION,
+      true
+    ).catch(() => ({ cleared: false, deletedDocs: 0, previousPromptVersion: null }));
+    res.json({
+      ok: true,
+      promptVersion: PROMPT_VERSION,
+      ...cleared,
+      firestore,
+    });
   });
 
   // Admin-Only Structured Runtime Logs & API Latency Diagnostics

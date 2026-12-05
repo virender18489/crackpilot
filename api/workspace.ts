@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import type { IncomingMessage, ServerResponse } from "http";
+import { PROMPT_VERSION } from "../shared/answerPrompt.ts";
 import { MAX_KNOWLEDGE_ENTRIES } from "../server/knowledgeMatcher.ts";
 import {
   buildQuotaSnapshot,
@@ -1248,6 +1249,7 @@ export default async function handler(
       category: string;
       active: boolean;
       tokenKey?: string;
+      promptVersion?: string;
       createdAt: string;
       updatedAt: string;
     };
@@ -1308,6 +1310,7 @@ export default async function handler(
         category: "Technical",
         active: it.active,
         tokenKey: tk,
+        promptVersion: PROMPT_VERSION,
         createdAt: now,
         updatedAt: now,
       }));
@@ -1344,6 +1347,7 @@ export default async function handler(
         category: typeof body.category === "string" && body.category.trim() ? body.category.trim() : "Technical",
         active: body.active !== false,
         tokenKey: typeof body.tokenKey === "string" && body.tokenKey.trim() ? body.tokenKey.trim() : undefined,
+        promptVersion: PROMPT_VERSION,
         createdAt: now,
         updatedAt: now,
       };

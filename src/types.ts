@@ -36,6 +36,7 @@ export interface KnowledgeEntry {
   category: KnowledgeCategory;
   active: boolean;
   tokenKey?: string;
+  promptVersion?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -279,6 +280,7 @@ export interface QAItem {
   question: string;
   answer: string;
   engine: string;
+  answerSource?: string;
   isStreaming: boolean;
   latencyMs?: number;
   error?: string;

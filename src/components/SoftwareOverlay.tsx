@@ -68,17 +68,20 @@ import {
   clearOverlayAuthStorage,
   fetchTokenQuota,
   getLocalKnowledgeEntries,
+  getUseSavedAnswersSetting,
   loadKnowledgeEntries,
   probeBackendHealth,
   resetBackendHealthCache,
   saveSessionRecord,
   saveTargetProfile,
+  setUseSavedAnswersSetting,
   startLiveSession,
   stopLiveSession,
   subscribeLocalSync,
   syncTokenElapsedSeconds,
   verifySessionToken,
 } from "../lib/clientStore";
+import { PROMPT_VERSION } from "../../shared/answerPrompt";
 import {
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   MAX_UTTERANCE_DISPATCH_MS,
@@ -326,6 +329,15 @@ export function SoftwareOverlay({
   const activeProblemContextRef = useRef<ActiveProblemContext | null>(
     activeProblemContext
   );
+  const [useSavedAnswers, setUseSavedAnswers] = useState<boolean>(() =>
+    getUseSavedAnswersSetting()
+  );
+  const useSavedAnswersRef = useRef<boolean>(useSavedAnswers);
+  const handleToggleUseSavedAnswers = useCallback((enabled: boolean) => {
+    setUseSavedAnswers(enabled);
+    useSavedAnswersRef.current = enabled;
+    setUseSavedAnswersSetting(enabled);
+  }, []);
   const knowledgeEntriesRef = useRef<KnowledgeEntry[]>(
     getLocalKnowledgeEntries()
   );
@@ -1607,6 +1619,9 @@ export function SoftwareOverlay({
                 meta?: {
                   engine?: string;
                   model?: string;
+                  cacheHit?: boolean;
+                  source?: "cache" | "model";
+                  promptVersion?: string;
                   region?: string;
                   gateMs?: number | null;
                   repairedQuestion?: string;
@@ -1641,10 +1656,18 @@ export function SoftwareOverlay({
                           : payload.meta.engine === "gemini"
                             ? "Gemini"
                             : "AI";
+                const answerSource =
+                  payload.meta.cacheHit ||
+                  payload.meta.source === "cache" ||
+                  payload.meta.engine === "knowledge"
+                    ? "cache"
+                    : `model: ${payload.meta.model || eng}`;
                 resolvedEngine = eng;
                 setLiveApiError(null);
                 setQaList((prev) =>
-                  prev.map((q) => (q.id === qaId ? { ...q, engine: eng } : q))
+                  prev.map((q) =>
+                    q.id === qaId ? { ...q, engine: eng, answerSource } : q
+                  )
                 );
                 updatePipelineTrace(traceId, {
                   llmProvider: eng,
@@ -1676,6 +1699,9 @@ export function SoftwareOverlay({
                 }
                 setActiveProblemContext(dsaPayload.problemContext);
                 activeProblemContextRef.current = dsaPayload.problemContext;
+                const dsaModelSource = payload.timings?.model
+                  ? `model: ${payload.timings.model}`
+                  : undefined;
                 setQaList((prev) =>
                   prev.map((q) =>
                     q.id === qaId
@@ -1683,6 +1709,9 @@ export function SoftwareOverlay({
                           ...q,
                           question: resolvedQuestion,
                           dsaData: dsaPayload,
+                          ...(dsaModelSource && !q.answerSource
+                            ? { answerSource: dsaModelSource }
+                            : {}),
                           ...(measuredLatency !== undefined
                             ? { latencyMs: measuredLatency }
                             : {}),
@@ -1717,6 +1746,11 @@ export function SoftwareOverlay({
                   llmModel: payload.timings?.model || null,
                   httpStatus: payload.timings?.httpStatus ?? resp.status,
                 });
+                const fallbackDoneSource = payload.timings?.model
+                  ? `model: ${payload.timings.model}`
+                  : resolvedEngine
+                    ? `model: ${resolvedEngine}`
+                    : undefined;
                 setQaList((prev) =>
                   prev.map((q) =>
                     q.id === qaId
@@ -1727,6 +1761,9 @@ export function SoftwareOverlay({
                             .replace(/^["“]+/, "")
                             .replace(/["”]+$/, "")
                             .trim(),
+                          ...(fallbackDoneSource && !q.answerSource
+                            ? { answerSource: fallbackDoneSource }
+                            : {}),
                           isStreaming: false,
                         }
                       : q
@@ -2134,15 +2171,21 @@ export function SoftwareOverlay({
         .reverse()
         .map((q) => ({ question: q.question, answer: q.answer }));
 
-      const activeKnowledgePayload = knowledgeEntriesRef.current
-        .filter((e) => e.active !== false)
-        .map(({ id, question, answer, category, active }) => ({
-          id,
-          question,
-          answer,
-          category,
-          active,
-        }));
+      const allowSavedAnswers = useSavedAnswersRef.current === true;
+      const activeKnowledgePayload = allowSavedAnswers
+        ? knowledgeEntriesRef.current
+            .filter(
+              (e) => e.active !== false && e.promptVersion === PROMPT_VERSION
+            )
+            .map(({ id, question, answer, category, active, promptVersion }) => ({
+              id,
+              question,
+              answer,
+              category,
+              active,
+              promptVersion,
+            }))
+        : [];
 
       await streamAnswerFromEndpoint(
         qaId,
@@ -2153,6 +2196,8 @@ export function SoftwareOverlay({
           question: cleaned,
           fastMode,
           force: reason === "manual",
+          useSavedAnswers: allowSavedAnswers,
+          promptVersion: PROMPT_VERSION,
           role: cur.role,
           experience: cur.experience,
           skills: cur.skills,
@@ -5176,6 +5221,8 @@ export function SoftwareOverlay({
             audioDiag={audioDiag}
             traces={pipelineTraces}
             onClearTraces={() => setPipelineTraces([])}
+            useSavedAnswers={useSavedAnswers}
+            onToggleUseSavedAnswers={handleToggleUseSavedAnswers}
             onQuickTest={
               isSessionLive
                 ? (qText) => {
