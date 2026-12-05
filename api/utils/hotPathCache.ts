@@ -1,5 +1,6 @@
 import http from "http";
 import https from "https";
+import { PROMPT_VERSION } from "../../shared/answerPrompt.ts";
 
 export interface TtlLruCacheOptions {
   maxEntries: number;
@@ -112,6 +113,7 @@ export interface CachedInterviewAnswer {
   answer: string;
   engine: string;
   model: string;
+  promptVersion: string;
   cachedAt: number;
 }
 
@@ -162,7 +164,12 @@ export function buildSemanticAnswerCacheKey(params: {
   answerStyle?: string;
   answerLanguage?: string;
   fastMode?: boolean;
+  promptVersion?: string;
 }): string {
+  const normPromptVersion = (params.promptVersion || PROMPT_VERSION)
+    .toLowerCase()
+    .trim()
+    .slice(0, 32);
   const normQ = normalizeQuestionForCache(params.question);
   const normRole = (params.role || "general")
     .toLowerCase()
@@ -179,7 +186,7 @@ export function buildSemanticAnswerCacheKey(params: {
     .trim()
     .slice(0, 32);
   const mode = params.fastMode ? "fast" : "std";
-  return `${normLang}|${normRole}|${normStyle}|${mode}|${normQ}`;
+  return `${normPromptVersion}|${normLang}|${normRole}|${normStyle}|${mode}|${normQ}`;
 }
 
 export const semanticAnswerCache = new TtlLruCache<string, CachedInterviewAnswer>({
@@ -187,16 +194,31 @@ export const semanticAnswerCache = new TtlLruCache<string, CachedInterviewAnswer
   ttlMs: 10 * 60 * 1000, // 10 minutes
 });
 
+export function clearSemanticAnswerCache(): number {
+  const count = semanticAnswerCache.size;
+  semanticAnswerCache.clear();
+  return count;
+}
+
 export function getCachedInterviewAnswer(
   key: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  expectedPromptVersion: string = PROMPT_VERSION
 ): CachedInterviewAnswer | undefined {
-  return semanticAnswerCache.get(key, nowMs);
+  const entry = semanticAnswerCache.get(key, nowMs);
+  if (!entry) return undefined;
+  if (entry.promptVersion !== expectedPromptVersion) {
+    semanticAnswerCache.delete(key);
+    return undefined;
+  }
+  return entry;
 }
 
 export function setCachedInterviewAnswer(
   key: string,
-  entry: Omit<CachedInterviewAnswer, "cachedAt">,
+  entry: Omit<CachedInterviewAnswer, "cachedAt" | "promptVersion"> & {
+    promptVersion?: string;
+  },
   nowMs = Date.now()
 ): void {
   const answer = (entry.answer || "").trim();
@@ -207,6 +229,7 @@ export function setCachedInterviewAnswer(
       answer,
       engine: entry.engine,
       model: entry.model,
+      promptVersion: entry.promptVersion || PROMPT_VERSION,
       cachedAt: nowMs,
     },
     undefined,
@@ -226,6 +249,8 @@ export function replayCachedAnswerAsSse(
       engine: cached.engine || "cache",
       model: cached.model || "semantic-lru-cache",
       cacheHit: true,
+      source: "cache",
+      promptVersion: cached.promptVersion || PROMPT_VERSION,
     },
   });
   sendEvent({ chunk: cached.answer, text: cached.answer });

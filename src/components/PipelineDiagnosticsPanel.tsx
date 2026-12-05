@@ -12,6 +12,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { apiUrl, getApiBaseUrl } from "../lib/api";
+import { PROMPT_VERSION } from "../../shared/answerPrompt";
 
 export interface AudioInputDiagnostics {
   active: boolean;
@@ -90,6 +91,8 @@ interface PipelineDiagnosticsPanelProps {
   traces: PipelineWaterfallEntry[];
   onClearTraces: () => void;
   onQuickTest?: (question: string) => void;
+  useSavedAnswers?: boolean;
+  onToggleUseSavedAnswers?: (enabled: boolean) => void;
 }
 
 function StatusPill({
@@ -122,6 +125,8 @@ export function PipelineDiagnosticsPanel({
   traces,
   onClearTraces,
   onQuickTest,
+  useSavedAnswers = false,
+  onToggleUseSavedAnswers,
 }: PipelineDiagnosticsPanelProps) {
   const [runningSmoke, setRunningSmoke] = useState(false);
   const [smokeError, setSmokeError] = useState<string | null>(null);
@@ -177,6 +182,35 @@ export function PipelineDiagnosticsPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {onToggleUseSavedAnswers && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={useSavedAnswers}
+              onClick={() => onToggleUseSavedAnswers(!useSavedAnswers)}
+              title={
+                useSavedAnswers
+                  ? `Saved & cached answers from prompt ${PROMPT_VERSION} can be reused`
+                  : "OFF: every question calls the live model directly"
+              }
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer ${
+                useSavedAnswers
+                  ? "border-amber-400/60 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500 hover:text-white"
+              }`}
+            >
+              <span>Use saved answers</span>
+              <span
+                className={`rounded px-1 py-0.2 font-mono text-[9px] uppercase ${
+                  useSavedAnswers
+                    ? "bg-amber-400/25 text-amber-200"
+                    : "bg-slate-800 text-slate-400"
+                }`}
+              >
+                {useSavedAnswers ? `ON (${PROMPT_VERSION})` : "OFF"}
+              </span>
+            </button>
+          )}
           {onQuickTest && (
             <>
               <button

@@ -8,6 +8,7 @@ export interface MatchableKnowledgeEntry {
   answer: string;
   category?: string;
   active?: boolean;
+  promptVersion?: string;
 }
 
 export interface KnowledgeMatchResult {
@@ -120,12 +121,14 @@ function toCoreTokens(strippedText: string): string[] {
  */
 export function matchKnowledgeEntry(
   incomingQuestion: string,
-  entries: MatchableKnowledgeEntry[] | undefined | null
+  entries: MatchableKnowledgeEntry[] | undefined | null,
+  opts?: { requiredPromptVersion?: string }
 ): KnowledgeMatchResult | null {
   if (!incomingQuestion || !Array.isArray(entries) || entries.length === 0) {
     return null;
   }
 
+  const reqPromptVersion = opts?.requiredPromptVersion?.trim();
   const activeEntries = entries.filter(
     (e) =>
       e &&
@@ -133,7 +136,8 @@ export function matchKnowledgeEntry(
       typeof e.question === "string" &&
       e.question.trim().length > 0 &&
       typeof e.answer === "string" &&
-      e.answer.trim().length > 0
+      e.answer.trim().length > 0 &&
+      (!reqPromptVersion || e.promptVersion === reqPromptVersion)
   );
   if (activeEntries.length === 0) return null;
 

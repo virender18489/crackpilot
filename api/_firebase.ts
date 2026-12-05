@@ -1265,6 +1265,69 @@ export async function logFirestoreQa(entry: {
   }
 }
 
+/**
+ * Checks `_health/prompt_version` in Firestore. When the stored promptVersion
+ * differs from `currentPromptVersion` (or `force` is true), clears stored Q&A
+ * answer documents in `qa_logs` and `answer_cache` and records the new version.
+ */
+export async function clearFirestoreStoredAnswersIfPromptChanged(
+  currentPromptVersion: string,
+  force = false
+): Promise<{ cleared: boolean; deletedDocs: number; previousVersion: string | null }> {
+  const firestore = getDb();
+  if (!firestore) {
+    return { cleared: false, deletedDocs: 0, previousVersion: null };
+  }
+
+  const markerRef = firestore.collection(HEALTH_COLLECTION).doc("prompt_version");
+  try {
+    const snap = await markerRef.get();
+    const prevVersion =
+      snap.exists && typeof snap.data()?.promptVersion === "string"
+        ? String(snap.data()?.promptVersion)
+        : null;
+
+    if (!force && prevVersion === currentPromptVersion) {
+      return { cleared: false, deletedDocs: 0, previousVersion: prevVersion };
+    }
+
+    let deletedDocs = 0;
+    for (const collName of [QA_LOGS_COLLECTION, "answer_cache"]) {
+      try {
+        const docsSnap = await firestore.collection(collName).limit(400).get();
+        if (!docsSnap.empty) {
+          const batch = firestore.batch();
+          docsSnap.forEach((docSnap) => {
+            batch.delete(docSnap.ref);
+            deletedDocs += 1;
+          });
+          await batch.commit();
+        }
+      } catch (collErr) {
+        console.warn(`[Crackpilot Firebase] Could not clear ${collName}:`, collErr);
+      }
+    }
+
+    await markerRef.set(
+      {
+        promptVersion: currentPromptVersion,
+        previousPromptVersion: prevVersion,
+        clearedAt: new Date().toISOString(),
+        deletedDocs,
+      },
+      { merge: true }
+    );
+
+    return { cleared: true, deletedDocs, previousVersion: prevVersion };
+  } catch (err) {
+    console.warn(
+      "[Crackpilot Firebase] clearFirestoreStoredAnswersIfPromptChanged failed:",
+      err
+    );
+    return { cleared: false, deletedDocs: 0, previousVersion: null };
+  }
+}
+
 // =========================================================================
 // Full Live Firebase `/admin` User Management Helpers
 // =========================================================================
