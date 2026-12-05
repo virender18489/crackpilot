@@ -16,12 +16,13 @@ const pkgVersion = (() => {
     const parsed = JSON.parse(raw);
     return typeof parsed.version === "string" && parsed.version.trim()
       ? parsed.version.trim()
-      : "1.0.11";
+      : "1.0.12";
   } catch {
-    return "1.0.11";
+    return "1.0.12";
   }
 })();
 const APP_VERSION = app.getVersion() || pkgVersion;
+console.log("CrackPilot build 1.0.12 - STT fix");
 const PRODUCTION_OVERLAY_URL = "https://crackpilot.vercel.app/?mode=software";
 let mainWindow = null;
 let isBehindMode = false;

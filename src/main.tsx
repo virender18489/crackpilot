@@ -9,6 +9,8 @@ declare global {
   }
 }
 
+console.log("CrackPilot build 1.0.12 - STT fix");
+
 const rootEl = document.getElementById("root");
 if (rootEl) {
   try {

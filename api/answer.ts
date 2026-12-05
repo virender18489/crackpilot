@@ -5,6 +5,7 @@ import {
   detectExplicitRequestedLanguage,
   generateContentStreamResilient,
   isCodeCreationRequest,
+  isComparisonQuestion,
   normalizeProgrammingLanguage,
 } from "../server/dsaEngine.ts";
 import {
@@ -26,6 +27,8 @@ import {
   streamScreenVisionSSE,
 } from "../server/visionHelper.ts";
 import {
+  API_BUILD_VERSION,
+  HUMAN_STYLE_COMPARISON_MAX_TOKENS,
   HUMAN_STYLE_MAX_TOKENS,
   HUMAN_STYLE_TEMPERATURE,
   OUT_OF_SCOPE_FALLBACK_MESSAGE,
@@ -295,6 +298,7 @@ export default async function handler(
     "Access-Control-Allow-Headers",
     "Content-Type,Authorization,X-Crackpilot-Session-Id"
   );
+  res.setHeader("X-Crackpilot-Api-Version", API_BUILD_VERSION);
 
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
@@ -314,6 +318,7 @@ export default async function handler(
     res.end(
       JSON.stringify({
         ok: true,
+        apiVersion: API_BUILD_VERSION,
         primaryEngine: anthropicPool.hasKeys() ? "anthropic" : "groq",
         warmed: anthropicPool.hasKeys() || groqPool.hasKeys(),
         anthropicKeys: anthropicPool.size(),
@@ -326,7 +331,7 @@ export default async function handler(
   if (req.method !== "POST") {
     res.statusCode = 405;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Method not allowed." }));
+    res.end(JSON.stringify({ error: "Method not allowed.", apiVersion: API_BUILD_VERSION }));
     return;
   }
 
@@ -337,7 +342,12 @@ export default async function handler(
     res.statusCode = 429;
     res.setHeader("Retry-After", String(rl.retryAfterSec));
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Rate limit exceeded. Slow down requests." }));
+    res.end(
+      JSON.stringify({
+        error: "Rate limit exceeded. Slow down requests.",
+        apiVersion: API_BUILD_VERSION,
+      })
+    );
     return;
   }
 
@@ -347,7 +357,7 @@ export default async function handler(
   } catch {
     res.statusCode = 400;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Invalid JSON payload." }));
+    res.end(JSON.stringify({ error: "Invalid JSON payload.", apiVersion: API_BUILD_VERSION }));
     return;
   }
 
@@ -357,7 +367,12 @@ export default async function handler(
   if (!normalizedImage && !rawQuestion) {
     res.statusCode = 400;
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Question or screenshot image is required." }));
+    res.end(
+      JSON.stringify({
+        error: "Question or screenshot image is required.",
+        apiVersion: API_BUILD_VERSION,
+      })
+    );
     return;
   }
 
@@ -383,7 +398,7 @@ export default async function handler(
     if (!body.force && shouldWaitForMoreSpeech(cleanQuestion || rawQuestion, 6)) {
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ status: "wait" }));
+      res.end(JSON.stringify({ status: "wait", apiVersion: API_BUILD_VERSION }));
       return;
     }
 
@@ -394,6 +409,7 @@ export default async function handler(
       res.end(
         JSON.stringify({
           ok: true,
+          apiVersion: API_BUILD_VERSION,
           ignored: true,
           reason: backendGate.reason,
         })
@@ -410,6 +426,7 @@ export default async function handler(
         res.end(
           JSON.stringify({
             ok: true,
+            apiVersion: API_BUILD_VERSION,
             ignored: true,
             duplicate: true,
             reason: "duplicate_within_5s",
@@ -427,6 +444,7 @@ export default async function handler(
         res.end(
           JSON.stringify({
             error: "Please pause briefly between rapid questions.",
+            apiVersion: API_BUILD_VERSION,
             retryAfterMs: sessionGuard.retryAfterMs,
             throttled: true,
           })
@@ -444,12 +462,12 @@ export default async function handler(
       res.setHeader("Connection", "keep-alive");
       res.setHeader("X-Accel-Buffering", "no");
       res.write(
-        `data: ${JSON.stringify({ meta: { engine: "guardrail", model: "interview-scope-guard" } })}\n\n`
+        `data: ${JSON.stringify({ apiVersion: API_BUILD_VERSION, meta: { engine: "guardrail", model: "interview-scope-guard" } })}\n\n`
       );
       res.write(
-        `data: ${JSON.stringify({ chunk: OUT_OF_SCOPE_FALLBACK_MESSAGE, text: OUT_OF_SCOPE_FALLBACK_MESSAGE })}\n\n`
+        `data: ${JSON.stringify({ apiVersion: API_BUILD_VERSION, chunk: OUT_OF_SCOPE_FALLBACK_MESSAGE, text: OUT_OF_SCOPE_FALLBACK_MESSAGE })}\n\n`
       );
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.write(`data: ${JSON.stringify({ apiVersion: API_BUILD_VERSION, done: true })}\n\n`);
       res.end();
       return;
     }
@@ -469,6 +487,7 @@ export default async function handler(
       res.end(
         JSON.stringify({
           error: usageResult.reason,
+          apiVersion: API_BUILD_VERSION,
           quota: usageResult.quota,
         })
       );
@@ -542,7 +561,10 @@ export default async function handler(
 
   const writeSsePayload = (payload: Record<string, unknown>) => {
     if (clientClosed || res.writableEnded) return;
-    let outboundPayload: Record<string, unknown> = payload;
+    let outboundPayload: Record<string, unknown> = {
+      apiVersion: API_BUILD_VERSION,
+      ...payload,
+    };
     const meta = payload.meta as { engine?: string; model?: string } | undefined;
     if (meta?.engine) {
       loggedEngine = String(meta.engine);
@@ -659,6 +681,7 @@ export default async function handler(
           res.end(
             JSON.stringify({
               error: gate.reason,
+              apiVersion: API_BUILD_VERSION,
               quota: gate.quota,
             })
           );
@@ -786,7 +809,11 @@ export default async function handler(
       : cleanQuestion;
 
   const targetMaxTokens =
-    isCodeReq || useDsaFollowUp ? 900 : HUMAN_STYLE_MAX_TOKENS;
+    isCodeReq || useDsaFollowUp
+      ? 900
+      : isComparisonQuestion(cleanQuestion)
+        ? HUMAN_STYLE_COMPARISON_MAX_TOKENS
+        : HUMAN_STYLE_MAX_TOKENS;
 
   const anthropicPool = getAnthropicKeyPool();
   const groqPool = getGroqKeyPool();

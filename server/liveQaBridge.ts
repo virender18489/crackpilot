@@ -7,6 +7,7 @@ import {
   type LiveServerMessage,
 } from "@google/genai";
 import {
+  HUMAN_STYLE_COMPARISON_MAX_TOKENS,
   HUMAN_STYLE_MAX_TOKENS,
   HUMAN_STYLE_PROMPT,
   HUMAN_STYLE_TEMPERATURE,
@@ -35,6 +36,7 @@ import {
   buildDsaFollowUpSystemPrompt,
   buildHumanInterviewSystemPrompt,
   generateContentStreamResilient,
+  isComparisonQuestion,
   normalizeProgrammingLanguage,
 } from "./dsaEngine.ts";
 import {
@@ -400,6 +402,10 @@ export function attachLiveQaWebSocketServer(
           return;
         }
 
+        const targetLiveMaxTokens = isComparisonQuestion(trimmed)
+          ? HUMAN_STYLE_COMPARISON_MAX_TOKENS
+          : HUMAN_STYLE_MAX_TOKENS;
+
         // Try Pipeline A (Groq dynamic active chat model) first
         let answered = false;
         if (groqKey) {
@@ -411,7 +417,7 @@ export function attachLiveQaWebSocketServer(
               topP: 0.9,
               frequencyPenalty: 0.45,
               presencePenalty: 0.3,
-              maxTokens: HUMAN_STYLE_MAX_TOKENS,
+              maxTokens: targetLiveMaxTokens,
               preferFastModel: true,
               messages: [
                 { role: "system", content: systemPrompt },
@@ -449,7 +455,7 @@ export function attachLiveQaWebSocketServer(
                 systemInstruction: systemPrompt,
                 temperature: HUMAN_STYLE_TEMPERATURE,
                 topP: 0.9,
-                maxOutputTokens: HUMAN_STYLE_MAX_TOKENS,
+                maxOutputTokens: targetLiveMaxTokens,
                 thinkingConfig: { thinkingBudget: 0 },
               },
             });

@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import { warmGroqConnection } from "../server/groqHelper.ts";
 import { applySecurityHeaders } from "../server/securityOps.ts";
+import { API_BUILD_VERSION } from "../src/lib/humanStyle.ts";
 import { shouldWaitForMoreSpeech } from "../src/lib/transcriptionPipeline.ts";
 import { isFirebaseConfigured, pingFirestore } from "./_firebase.ts";
 import answerHandler from "./answer.ts";
@@ -41,6 +42,7 @@ export default async function handler(
     "Access-Control-Allow-Headers",
     "Content-Type,Authorization,X-Crackpilot-Session-Id"
   );
+  res.setHeader("X-Crackpilot-Api-Version", API_BUILD_VERSION);
 
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
@@ -61,6 +63,7 @@ export default async function handler(
     res.end(
       JSON.stringify({
         ok: true,
+        apiVersion: API_BUILD_VERSION,
         endpoint: "/api/incoming-question",
         region: process.env.VERCEL_REGION || "local",
         streaming: true,
@@ -87,7 +90,12 @@ export default async function handler(
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/json");
           res.setHeader("Cache-Control", "no-store");
-          res.end(JSON.stringify({ status: "wait" }));
+          res.end(
+            JSON.stringify({
+              status: "wait",
+              apiVersion: API_BUILD_VERSION,
+            })
+          );
           return;
         }
       }

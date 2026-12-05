@@ -27,7 +27,7 @@ export function getBundledAppVersion(): string {
   } catch {
     // Server/test runtimes may not define Vite __APP_VERSION__
   }
-  return "1.0.11";
+  return "1.0.12";
 }
 
 /**

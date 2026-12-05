@@ -73,9 +73,9 @@ function readPackageVersionFallback(): string {
     const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
       version?: string;
     };
-    return normalizeSemver(parsed.version) || "1.0.11";
+    return normalizeSemver(parsed.version) || "1.0.12";
   } catch {
-    return "1.0.11";
+    return "1.0.12";
   }
 }
 

@@ -20,6 +20,7 @@ import {
   detectExplicitRequestedLanguage,
   generateContentStreamResilient,
   isCodeCreationRequest,
+  isComparisonQuestion,
   normalizeAnswerStyle,
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
@@ -40,6 +41,8 @@ import {
 } from "./server/knowledgeMatcher.ts";
 import { sanitizePhoneticQuestion } from "./server/phoneticSanitizer.ts";
 import {
+  API_BUILD_VERSION,
+  HUMAN_STYLE_COMPARISON_MAX_TOKENS,
   HUMAN_STYLE_MAX_TOKENS,
   HUMAN_STYLE_TEMPERATURE,
   OUT_OF_SCOPE_FALLBACK_MESSAGE,
@@ -4363,8 +4366,9 @@ async function startServer() {
     // Server-side safety check before generating an answer:
     // If text is under 6 words OR setup-only with no question (unless forced),
     // return { status: "wait" } with no answer so the client keeps listening.
+    res.setHeader("X-Crackpilot-Api-Version", API_BUILD_VERSION);
     if (!force && shouldWaitForMoreSpeech(cleanQuestion || rawQuestionTrimmed, 6)) {
-      res.status(200).json({ status: "wait" });
+      res.status(200).json({ status: "wait", apiVersion: API_BUILD_VERSION });
       return;
     }
 
@@ -4378,6 +4382,7 @@ async function startServer() {
     if (backendGate.ignored) {
       res.status(200).json({
         ok: true,
+        apiVersion: API_BUILD_VERSION,
         ignored: true,
         reason: backendGate.reason,
       });
@@ -4395,6 +4400,7 @@ async function startServer() {
     if (!force && isDuplicateQuestionWithinWindow(dedupClientKey, cleanQuestion)) {
       res.status(200).json({
         ok: true,
+        apiVersion: API_BUILD_VERSION,
         ignored: true,
         duplicate: true,
         reason: "duplicate_within_5s",
@@ -4407,6 +4413,7 @@ async function startServer() {
         res.setHeader("Retry-After", String(sessionGuard.retryAfterSec));
         res.status(429).json({
           error: "Please pause briefly between rapid questions.",
+          apiVersion: API_BUILD_VERSION,
           retryAfterMs: sessionGuard.retryAfterMs,
           throttled: true,
         });
@@ -4424,12 +4431,12 @@ async function startServer() {
       res.setHeader("X-Accel-Buffering", "no");
       res.flushHeaders();
       res.write(
-        `data: ${JSON.stringify({ meta: { engine: "guardrail", model: "interview-scope-guard" } })}\n\n`
+        `data: ${JSON.stringify({ apiVersion: API_BUILD_VERSION, meta: { engine: "guardrail", model: "interview-scope-guard" } })}\n\n`
       );
       res.write(
-        `data: ${JSON.stringify({ chunk: OUT_OF_SCOPE_FALLBACK_MESSAGE, text: OUT_OF_SCOPE_FALLBACK_MESSAGE })}\n\n`
+        `data: ${JSON.stringify({ apiVersion: API_BUILD_VERSION, chunk: OUT_OF_SCOPE_FALLBACK_MESSAGE, text: OUT_OF_SCOPE_FALLBACK_MESSAGE })}\n\n`
       );
-      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.write(`data: ${JSON.stringify({ apiVersion: API_BUILD_VERSION, done: true })}\n\n`);
       res.end();
       return;
     }
@@ -4445,6 +4452,7 @@ async function startServer() {
       if (!demoCheck.allowed) {
         res.status(429).json({
           error: demoCheck.reason,
+          apiVersion: API_BUILD_VERSION,
           cooldownRemainingSec: demoCheck.cooldownRemainingSec,
           quota: demoCheck.quota,
         });
@@ -4458,7 +4466,11 @@ async function startServer() {
     } else if (!useParallelFirestoreGate) {
       const quotaCheck = checkQuotaForAction(effectiveToken, "answer");
       if (!quotaCheck.allowed) {
-        res.status(403).json({ error: quotaCheck.reason, quota: quotaCheck.quota });
+        res.status(403).json({
+          error: quotaCheck.reason,
+          apiVersion: API_BUILD_VERSION,
+          quota: quotaCheck.quota,
+        });
         return;
       }
       if (effectiveToken && quotaCheck.account) {
@@ -4520,7 +4532,10 @@ async function startServer() {
 
     const writeSsePayload = (payload: Record<string, unknown>) => {
       if (clientClosed || res.writableEnded) return;
-      let outboundPayload: Record<string, unknown> = payload;
+      let outboundPayload: Record<string, unknown> = {
+        apiVersion: API_BUILD_VERSION,
+        ...payload,
+      };
       const meta = payload.meta as { engine?: string; model?: string } | undefined;
       if (meta?.engine) {
         loggedEngine = String(meta.engine);
@@ -4651,7 +4666,11 @@ async function startServer() {
         const gate = await quotaGatePromise;
         if (!gate.allowed) {
           if (!headersOpened && !clientClosed) {
-            res.status(gate.status).json({ error: gate.reason, quota: gate.quota });
+            res.status(gate.status).json({
+              error: gate.reason,
+              apiVersion: API_BUILD_VERSION,
+              quota: gate.quota,
+            });
           } else if (!res.writableEnded) {
             res.end();
           }
@@ -4764,7 +4783,11 @@ async function startServer() {
           : cleanQuestion;
 
     const targetMaxTokens =
-      isCodeReq || isDsaFollowUp ? 900 : HUMAN_STYLE_MAX_TOKENS;
+      isCodeReq || isDsaFollowUp
+        ? 900
+        : isComparisonQuestion(cleanQuestion)
+          ? HUMAN_STYLE_COMPARISON_MAX_TOKENS
+          : HUMAN_STYLE_MAX_TOKENS;
 
     const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
       hasImage: false,
@@ -5124,8 +5147,10 @@ async function startServer() {
     if (groqPool.hasKeys()) {
       await warmGroqConnection();
     }
+    res.setHeader("X-Crackpilot-Api-Version", API_BUILD_VERSION);
     res.json({
       ok: true,
+      apiVersion: API_BUILD_VERSION,
       endpoint: "/api/incoming-question",
       streaming: true,
       ready: true,

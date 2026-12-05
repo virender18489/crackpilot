@@ -50,13 +50,15 @@ import {
   DEFAULT_PRODUCTION_API_URL,
   apiUrl,
   getApiBaseUrl,
-  getInstalledDesktopAppVersion,
   hasConfiguredBackend,
   isDesktopApp,
   setApiBaseUrl,
 } from "../lib/api";
 import { getBundledAppVersion } from "../lib/appRelease";
-import { cleanHumanResponse } from "../lib/humanStyle";
+import {
+  cleanHumanResponse,
+  createQuestionHeaderStreamParser,
+} from "../lib/humanStyle";
 import {
   extractCleanInterviewQuestion,
   sanitizePhoneticQuestion,
@@ -64,7 +66,6 @@ import {
 import {
   clearActiveProblemContextClient,
   clearOverlayAuthStorage,
-  fetchLatestSoftwareRelease,
   fetchTokenQuota,
   getLocalKnowledgeEntries,
   loadKnowledgeEntries,
@@ -221,21 +222,7 @@ export function SoftwareOverlay({
   const [quotaBlockedReason, setQuotaBlockedReason] = useState<string | null>(
     null
   );
-  const [liveReleaseVersion, setLiveReleaseVersion] = useState<string | null>(null);
-  const overlayDisplayVersion =
-    getInstalledDesktopAppVersion() || liveReleaseVersion || getBundledAppVersion();
-
-  useEffect(() => {
-    let active = true;
-    void fetchLatestSoftwareRelease(false).then((rel) => {
-      if (active && rel?.latestVersion) {
-        setLiveReleaseVersion(rel.latestVersion);
-      }
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
+  const overlayDisplayVersion = getBundledAppVersion();
   const [demoRefillCountdownSec, setDemoRefillCountdownSec] = useState<number>(0);
   const [freeTrialRefillCountdownSec, setFreeTrialRefillCountdownSec] =
     useState<number>(0);
@@ -1394,7 +1381,18 @@ export function SoftwareOverlay({
         });
 
         const headerRegion = resp.headers.get("x-crackpilot-region");
+        const headerApiVersion = resp.headers.get("x-crackpilot-api-version");
         const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+        let loggedApiVersion = false;
+        const logApiVersionOnce = (ver?: string | null) => {
+          if (loggedApiVersion) return;
+          const resolvedVer = (ver || headerApiVersion || "").trim();
+          if (!resolvedVer) return;
+          loggedApiVersion = true;
+          console.log(`[Crackpilot API] apiVersion=${resolvedVer}`, {
+            endpoint,
+          });
+        };
         updatePipelineTrace(traceId, {
           httpStatus: resp.status,
           region: headerRegion || null,
@@ -1404,10 +1402,12 @@ export function SoftwareOverlay({
           const jsonText = await resp.text();
           try {
             const parsed = JSON.parse(jsonText) as {
+              apiVersion?: string;
               status?: string;
               ignored?: boolean;
               reason?: string;
             };
+            logApiVersionOnce(parsed.apiVersion);
             if (parsed.status === "wait") {
               updatePipelineTrace(traceId, {
                 filterStatus: "BLOCKED",
@@ -1526,6 +1526,65 @@ export function SoftwareOverlay({
           typeof body.question === "string" && body.question.trim()
             ? body.question.trim()
             : "Screen / Audio Question";
+        let latestTimings: {
+          gateMs?: number | null;
+          llmTtftMs?: number | null;
+          serverTotalMs?: number;
+          region?: string;
+          engine?: string;
+          model?: string;
+          httpStatus?: number;
+        } | undefined;
+
+        const appendAnswerBodyChunk = (answerChunk: string) => {
+          if (!answerChunk) return;
+          streamedAnswerText += answerChunk;
+          let measuredLatency: number | undefined;
+          if (!firstTokenRecorded) {
+            firstTokenRecorded = true;
+            measuredLatency = Math.max(
+              1,
+              Math.round(performance.now() - latencyAnchorPerf)
+            );
+            updatePipelineTrace(traceId, {
+              ttftMs: measuredLatency,
+              serverTtftMs: latestTimings?.llmTtftMs ?? null,
+              gateMs: latestTimings?.gateMs ?? null,
+              region: latestTimings?.region || headerRegion || null,
+              llmModel: latestTimings?.model || null,
+            });
+          }
+          setQaList((prev) =>
+            prev.map((q) => {
+              if (q.id !== qaId) return q;
+              let nextAns = q.answer + answerChunk;
+              if (nextAns.startsWith('"') || nextAns.startsWith("“")) {
+                nextAns = nextAns.slice(1).trimStart();
+              }
+              return {
+                ...q,
+                answer: nextAns,
+                ...(measuredLatency !== undefined
+                  ? { latencyMs: measuredLatency }
+                  : {}),
+              };
+            })
+          );
+        };
+
+        const questionHeaderParser = isTextQuestionEndpoint
+          ? createQuestionHeaderStreamParser({
+              onQuestion: (cleanedQ) => {
+                resolvedQuestion = cleanedQ;
+                setQaList((prev) =>
+                  prev.map((q) =>
+                    q.id === qaId ? { ...q, question: cleanedQ } : q
+                  )
+                );
+              },
+              onAnswerChunk: appendAnswerBodyChunk,
+            })
+          : null;
 
         while (true) {
           const { done, value } = await reader.read();
@@ -1541,6 +1600,7 @@ export function SoftwareOverlay({
             if (!raw) continue;
             try {
               const payload = JSON.parse(raw) as {
+                apiVersion?: string;
                 chunk?: string;
                 done?: boolean;
                 error?: string;
@@ -1562,6 +1622,12 @@ export function SoftwareOverlay({
                 };
                 dsaData?: DsaTeleprompterData;
               };
+              if (payload.apiVersion) {
+                logApiVersionOnce(payload.apiVersion);
+              }
+              if (payload.timings) {
+                latestTimings = payload.timings;
+              }
               if (payload.meta?.engine) {
                 const eng =
                   payload.meta.engine === "knowledge"
@@ -1626,43 +1692,18 @@ export function SoftwareOverlay({
                 );
               }
               if (payload.chunk) {
-                streamedAnswerText += payload.chunk;
-                let measuredLatency: number | undefined;
-                if (!firstTokenRecorded) {
-                  firstTokenRecorded = true;
-                  measuredLatency = Math.max(
-                    1,
-                    Math.round(performance.now() - latencyAnchorPerf)
-                  );
-                  updatePipelineTrace(traceId, {
-                    ttftMs: measuredLatency,
-                    serverTtftMs: payload.timings?.llmTtftMs ?? null,
-                    gateMs: payload.timings?.gateMs ?? null,
-                    region: payload.timings?.region || headerRegion || null,
-                    llmModel: payload.timings?.model || null,
-                  });
+                if (questionHeaderParser) {
+                  questionHeaderParser.push(payload.chunk);
+                } else {
+                  appendAnswerBodyChunk(payload.chunk);
                 }
-                setQaList((prev) =>
-                  prev.map((q) => {
-                    if (q.id !== qaId) return q;
-                    let nextAns = q.answer + payload.chunk;
-                    if (nextAns.startsWith('"') || nextAns.startsWith("“")) {
-                      nextAns = nextAns.slice(1).trimStart();
-                    }
-                    return {
-                      ...q,
-                      answer: nextAns,
-                      ...(measuredLatency !== undefined
-                        ? { latencyMs: measuredLatency }
-                        : {}),
-                    };
-                  })
-                );
               }
               if (payload.error) {
                 sseError = payload.error;
               }
               if (payload.done) {
+                questionHeaderParser?.flush();
+                logApiVersionOnce(payload.apiVersion);
                 updatePipelineTrace(traceId, {
                   status: "ok",
                   totalMs: Math.round(performance.now() - requestStartedAt),
@@ -1697,6 +1738,9 @@ export function SoftwareOverlay({
             }
           }
         }
+
+        questionHeaderParser?.flush();
+        logApiVersionOnce(headerApiVersion);
 
         if (sseError && !streamedAnswerText.trim()) {
           return {
@@ -4711,6 +4755,8 @@ export function SoftwareOverlay({
         window.speechSynthesis.cancel();
         const plain = cleanHumanResponse(item.answer)
           .replace(/```[\s\S]*?```/g, "")
+          .replace(/\*\*/g, "")
+          .replace(/\*/g, "")
           .replace(/[`]/g, "")
           .trim();
         const utter = new SpeechSynthesisUtterance(plain);

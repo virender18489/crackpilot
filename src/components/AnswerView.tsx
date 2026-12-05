@@ -80,7 +80,7 @@ function parseSimpleMarkdown(input: string): ParsedBlock[] {
       paraLines.push(lines[i]);
       i++;
     }
-    blocks.push({ type: "paragraph", content: paraLines.join(" ") });
+    blocks.push({ type: "paragraph", content: paraLines.join("\n") });
   }
 
   return blocks;
@@ -416,9 +416,15 @@ export function AnswerView({
           );
         }
 
+        const paraLines = block.content.split("\n");
         return (
           <p key={index} className="text-slate-200">
-            {renderInlineFormatting(block.content)}
+            {paraLines.map((lineText, lineIdx) => (
+              <Fragment key={lineIdx}>
+                {renderInlineFormatting(lineText)}
+                {lineIdx < paraLines.length - 1 ? <br /> : null}
+              </Fragment>
+            ))}
           </p>
         );
       })}

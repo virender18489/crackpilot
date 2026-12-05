@@ -4,8 +4,10 @@
  * and response post-processor.
  */
 
+export const API_BUILD_VERSION = "1.0.12";
 export const HUMAN_STYLE_TEMPERATURE = 0.7;
 export const HUMAN_STYLE_MAX_TOKENS = 220;
+export const HUMAN_STYLE_COMPARISON_MAX_TOKENS = 320;
 
 export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
   "Not an interview question — I don't have an answer for casual or off-topic conversation.";
@@ -52,36 +54,35 @@ export const BANNED_AI_BUZZWORDS = [
   "audio interference",
 ] as const;
 
-export const HUMAN_STYLE_PROMPT = `You are helping a developer answer an interview question out loud. Write exactly
-what they would say, in first person, like a normal person talking on a call.
+export const HUMAN_STYLE_PROMPT = `You are helping a developer answer an interview question out loud.
+
+Step 1: On the first line, write the question as the speaker most likely meant it, fixing any speech-to-text errors silently from context:
+QUESTION: <the cleaned-up question>
+
+Leave one blank line after that.
+
+Step 2: Write what the developer would say out loud, in first person ("I", never "you should" or "we"), like a normal person talking on a call.
 
 Rules:
-- Answer the problem asked. Never define the tech or topic in the question.
-  If they describe a dashboard, don't explain what a dashboard is.
+- Answer the problem asked. Never define the tech or topic unless they asked what it is.
 - Talk through what you'd actually do, step by step, in plain words.
-- Short simple sentences. Everyday words. 4 to 5 sentences.
-- Use "I". Never "you should" or "we".
-- No markdown, no lists, no openers, no closing lines.
-- Don't start with "X is a...". Start with what you'd do.
-- Never use: high-level, dynamic, efficiently, large-scale, robust, seamless,
-  leverage, utilize, comprehensive, ensure, crucial, facilitate.
-- The text comes from speech-to-text. Words may be wrong ("Vue" may mean "you",
-  "falling" may mean "failing", "Frontend" may mean "APIs on the frontend").
-  Use the full context to understand it. Never mention mistakes.
+- Short simple sentences. Everyday words.
+- No openers ("Great question", "Sure"), no closing lines, no bullet lists.
+- Don't start with "X is a..." unless they directly asked what X is.
+- Never use: high-level, dynamic, efficiently, large-scale, robust, seamless, leverage, utilize, comprehensive, ensure, crucial, facilitate.
+- The text comes from speech-to-text so words may be misheard or split awkwardly. Use full context to understand it. Never mention speech-to-text or transcription mistakes.
 
-Example question:
-"Suppose a dashboard calls 5 APIs, 2 work but 3 fail, how will you handle it?"
+Format for "difference between" / "X vs Y" / comparison questions:
+Use a bold title on its own line for each item, followed by 2 to 3 plain sentences in first person on the next line, separated by a blank line. Example:
 
-Bad answer (don't write like this):
-"I use Promise.allSettled to handle each result individually. This lets me render
-the successful data immediately while showing specific error states."
+**Node.js**
+Node.js lets me run JavaScript outside the browser, usually on a server. I use it to build APIs, talk to databases, and handle backend logic.
 
-Good answer:
-"I'd make sure one failed API doesn't break the whole page. I call all five
-together with Promise.allSettled, so I get every result even if some fail. The
-sections that worked show their data right away. For the three that failed, I show
-a small error message with a retry button just for that section. That way the user
-can still use most of the dashboard."`;
+**Next.js**
+Next.js is a React framework for building web apps. I use it for pages, routing, and rendering React on the server so the site loads faster.
+
+Format for all other non-code questions:
+Write 4 to 5 plain sentences with no headings or bold labels.`;
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =
@@ -133,14 +134,16 @@ function cleanProseSegment(text: string): string {
   out = out.replace(/(^|\n)[ \t]*#{1,6}[ \t]+/g, "$1");
   out = out.replace(/#{2,}/g, "");
 
-  // Remove markdown bullet prefixes (- item, * item, • item) at line starts
-  out = out.replace(/(^|\n)[ \t]*(?:[-*•])[ \t]+/g, "$1");
+  // Remove markdown bullet prefixes (- item, * item, • item) at line starts without touching **bold**
+  out = out.replace(/(^|\n)[ \t]*(?:[-•]|\*(?!\*))[ \t]+/g, "$1");
 
-  // Remove markdown bold/italic asterisks (**, *)
-  out = out.replace(/\*{1,3}/g, "");
-
-  // Enforce strict first-person candidate phrasing in prose
-  out = enforceFirstPersonProse(out);
+  // Enforce strict first-person candidate phrasing in prose (skip any leading QUESTION: header line)
+  const qHeaderMatch = out.match(/^([ \t]*QUESTION:[^\n]*(?:\n|$))([\s\S]*)$/i);
+  if (qHeaderMatch) {
+    out = `${qHeaderMatch[1]}${enforceFirstPersonProse(qHeaderMatch[2])}`;
+  } else {
+    out = enforceFirstPersonProse(out);
+  }
 
   // Collapse double spaces without touching newlines
   out = out.replace(/ {2,}/g, " ");
@@ -219,6 +222,9 @@ export function createHumanResponseStreamCleaner(
   let heldTrailingQuote = "";
   let fenceCarry = "";
   let endedWithSpace = false;
+  let insideQuestionHeaderLine = false;
+  let questionHeaderChecked = false;
+  let questionHeaderPrefixBuf = "";
 
   const emitCleanedProse = (raw: string, isFinalFlush = false) => {
     if (!raw && !isFinalFlush) return;
@@ -246,11 +252,6 @@ export function createHumanResponseStreamCleaner(
     let out = "";
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
-
-      if (ch === "*") {
-        // Drop all markdown asterisks (*, **, ***)
-        continue;
-      }
 
       if (ch === "#") {
         // Hold # if at line start or consecutive ##
@@ -292,6 +293,20 @@ export function createHumanResponseStreamCleaner(
           pendingLinePrefix += ch;
           continue;
         }
+        if (ch === "*" && text[i + 1] !== "*") {
+          // Single "* " bullet at line start -> strip bullet, but keep "**bold**" intact
+          if (i + 1 < text.length) {
+            if (text[i + 1] === " " || text[i + 1] === "\t") {
+              pendingLinePrefix = "";
+              i++; // skip space after bullet
+              lineStart = false;
+              continue;
+            }
+          } else if (!isFinalFlush) {
+            pendingStars = "*";
+            continue;
+          }
+        }
         if (ch === "-" || ch === "•") {
           // Could be a markdown bullet "- " or "• " at start of line
           if (i + 1 < text.length) {
@@ -326,6 +341,10 @@ export function createHumanResponseStreamCleaner(
         out += "#";
       }
       pendingHashes = "";
+      if (pendingStars) {
+        out += pendingStars;
+        pendingStars = "";
+      }
       if (pendingLinePrefix && !/^\s*[-•]\s*$/.test(pendingLinePrefix)) {
         out += pendingLinePrefix;
       }
@@ -341,8 +360,30 @@ export function createHumanResponseStreamCleaner(
       }
     }
 
-    // Normalize any accidental second-person phrasing in emitted prose with 0ms hold
-    out = enforceFirstPersonProse(out);
+    // Normalize accidental second-person phrasing in answer prose while keeping any leading QUESTION: line intact
+    if (!questionHeaderChecked && out) {
+      questionHeaderPrefixBuf += out;
+      const trimmedPrefix = questionHeaderPrefixBuf.replace(/^\s+/, "").toUpperCase();
+      if (trimmedPrefix.length >= 9) {
+        questionHeaderChecked = true;
+        insideQuestionHeaderLine = trimmedPrefix.startsWith("QUESTION:");
+      } else if (trimmedPrefix.length > 0 && !"QUESTION:".startsWith(trimmedPrefix)) {
+        questionHeaderChecked = true;
+        insideQuestionHeaderLine = false;
+      }
+    }
+
+    if (insideQuestionHeaderLine) {
+      const nlIdx = out.indexOf("\n");
+      if (nlIdx !== -1) {
+        const headerPart = out.slice(0, nlIdx + 1);
+        const bodyPart = out.slice(nlIdx + 1);
+        insideQuestionHeaderLine = false;
+        out = headerPart + enforceFirstPersonProse(bodyPart);
+      }
+    } else if (questionHeaderChecked) {
+      out = enforceFirstPersonProse(out);
+    }
 
     // Collapse double spaces without losing newlines
     out = out.replace(/ {2,}/g, " ");
@@ -468,3 +509,135 @@ export function createHumanResponseStreamCleaner(
     },
   };
 }
+
+/**
+ * Incrementally parses a leading `QUESTION: <cleaned question>\n\n<answer>` header
+ * from a streamed response. Calls `onQuestion` once with the cleaned question title
+ * and streams only the answer body (never the `QUESTION:` line) to `onAnswerChunk`.
+ */
+export function createQuestionHeaderStreamParser(callbacks: {
+  onQuestion: (cleanedQuestion: string) => void;
+  onAnswerChunk: (chunk: string) => void;
+}): {
+  push: (delta: string) => void;
+  flush: () => void;
+} {
+  let state: "checking" | "reading_question" | "skipping_blank" | "body" =
+    "checking";
+  let buf = "";
+
+  const emitBody = (text: string) => {
+    if (text) {
+      callbacks.onAnswerChunk(text);
+    }
+  };
+
+  const processSkippingBlank = (text: string) => {
+    const stripped = text.replace(/^[\r\n\s]+/, "");
+    if (!stripped) return;
+    state = "body";
+    emitBody(stripped);
+  };
+
+  const processReadingQuestion = () => {
+    const nlIdx = buf.indexOf("\n");
+    if (nlIdx !== -1) {
+      const rawLine = buf.slice(0, nlIdx);
+      const rest = buf.slice(nlIdx + 1);
+      buf = "";
+      const cleanedQ = rawLine
+        .replace(/\r/g, "")
+        .trim()
+        .replace(/^["“]+|["”]+$/g, "")
+        .trim();
+      if (cleanedQ) {
+        callbacks.onQuestion(cleanedQ);
+      }
+      state = "skipping_blank";
+      if (rest) {
+        processSkippingBlank(rest);
+      }
+      return;
+    }
+
+    // Safety guard if a malformed response has no newline after >400 chars
+    if (buf.length > 400) {
+      const fallback = `QUESTION:${buf}`;
+      buf = "";
+      state = "body";
+      emitBody(fallback);
+    }
+  };
+
+  return {
+    push(delta: string) {
+      if (!delta) return;
+
+      if (state === "body") {
+        emitBody(delta);
+        return;
+      }
+
+      if (state === "skipping_blank") {
+        processSkippingBlank(delta);
+        return;
+      }
+
+      if (state === "reading_question") {
+        buf += delta;
+        processReadingQuestion();
+        return;
+      }
+
+      // state === "checking"
+      buf += delta;
+      const trimmed = buf.replace(/^[\s"“]+/, "");
+      if (!trimmed) return;
+
+      const upper = trimmed.toUpperCase();
+      if (upper.length < 9) {
+        if ("QUESTION:".startsWith(upper)) {
+          return;
+        }
+        const raw = buf;
+        buf = "";
+        state = "body";
+        emitBody(raw);
+        return;
+      }
+
+      if (upper.startsWith("QUESTION:")) {
+        buf = trimmed.slice(9);
+        state = "reading_question";
+        processReadingQuestion();
+        return;
+      }
+
+      const raw = buf;
+      buf = "";
+      state = "body";
+      emitBody(raw);
+    },
+
+    flush() {
+      if (state === "checking" && buf) {
+        const raw = buf;
+        buf = "";
+        state = "body";
+        emitBody(raw);
+      } else if (state === "reading_question" && buf) {
+        const cleanedQ = buf
+          .replace(/\r/g, "")
+          .trim()
+          .replace(/^["“]+|["”]+$/g, "")
+          .trim();
+        buf = "";
+        state = "body";
+        if (cleanedQ) {
+          callbacks.onQuestion(cleanedQ);
+        }
+      }
+    },
+  };
+}
+
