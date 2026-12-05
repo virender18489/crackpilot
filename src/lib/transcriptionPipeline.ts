@@ -21,23 +21,38 @@ import {
 export const DEEPGRAM_ENDPOINTING_MS = 600;
 export const DEEPGRAM_UTTERANCE_END_MS = 1150;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
-export const TURN_WAIT_WITH_QUESTION_MS = 1600;
-export const TURN_WAIT_NO_QUESTION_MS = 3800;
+export const TURN_WAIT_WITH_QUESTION_MS = 1800;
+export const TURN_WAIT_NO_QUESTION_MS = 4000;
 export const SENTENCE_MERGE_BUFFER_MS = TURN_WAIT_WITH_QUESTION_MS;
 export const SILENCE_TRIGGER_AFTER_SPEECH_FINAL_MS = TURN_WAIT_WITH_QUESTION_MS;
 export const QUESTION_MARK_DISPATCH_MS = TURN_WAIT_WITH_QUESTION_MS;
 export const FAST_COMPLETE_QUESTION_TRIGGER_MS = TURN_WAIT_WITH_QUESTION_MS;
 export const INSTANT_FINAL_DISPATCH_MS = TURN_WAIT_WITH_QUESTION_MS;
-export const MAX_UTTERANCE_DISPATCH_MS = 30000; // 30s safety cap
+export const MAX_UTTERANCE_DISPATCH_MS = 35000; // 35s hard cap
+export const MIN_AUTO_SEND_WORDS = 4;
+export const MIN_SERVER_QUESTION_WORDS = 6;
 export const MIN_DEEPGRAM_CONFIDENCE = 0.42;
 export const MAX_QUESTION_DURATION_MS = 5 * 60 * 1000; // 5 full minutes (300,000 ms)
 
 const QUESTION_OR_REQUEST_RE =
-  /\b(?:how|what|why|which|when|where|explain|describe|solve|identify|tell\s+me|walk\s+me\s+through|can\s+you|could\s+you|would\s+you|difference|compare)\b/i;
+  /\b(?:how|what|why|which|when|where|explain|describe|tell\s+me|walk\s+me\s+through|can\s+you|could\s+you|would\s+you|will\s+you|difference|compare|handle|approach)\b/i;
+
+export function countMeaningfulWords(text: string): number {
+  return (text || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^\w]+|[^\w]+$/g, ""))
+    .filter(Boolean).length;
+}
 
 /**
- * Returns true when the turn buffer contains a question or request
- * (question/request words OR ends with "?").
+ * Returns true when the turn buffer contains a real question or request:
+ * YES if it contains any of: how, what, why, which, when, where, explain,
+ * describe, tell me, walk me through, can you, could you, would you, will you,
+ * difference, compare, handle, approach, OR it ends with "?".
+ * Setup-only phrases ("Suppose / Imagine / Let's say / Consider / You have / You are")
+ * without a question return false.
  */
 export function hasQuestionOrRequest(text: string): boolean {
   const trimmed = (text || "").replace(/\s+/g, " ").trim();
@@ -47,9 +62,24 @@ export function hasQuestionOrRequest(text: string): boolean {
 }
 
 /**
+ * Server-side safety check: returns true if the text is under `minWords` (default 6)
+ * OR is setup-only with no real question yet.
+ */
+export function shouldWaitForMoreSpeech(
+  text: string,
+  minWords = MIN_SERVER_QUESTION_WORDS
+): boolean {
+  const trimmed = (text || "").replace(/\s+/g, " ").trim();
+  if (!trimmed) return true;
+  if (countMeaningfulWords(trimmed) < minWords) return true;
+  if (!hasQuestionOrRequest(trimmed)) return true;
+  return false;
+}
+
+/**
  * Turn silence wait:
- * - 1.6s if the buffer already has a question or request
- * - 3.8s if the buffer is still setup with no question yet
+ * - 1.8s if the buffer already has a real question
+ * - 4.0s if the buffer is still setup with no question yet
  */
 export function getTurnSilenceWaitMs(text: string): number {
   return hasQuestionOrRequest(text)
@@ -669,23 +699,9 @@ export class TranscriptAccumulator {
       const nextDisplay = this.getDisplayText();
       const didUpdate = Boolean(nextDisplay) && nextDisplay !== prevDisplay;
 
-      // Safety cap: send if the buffer has been open for 30 seconds
-      if (
-        this.startedAtMs !== null &&
-        this.hasContent() &&
-        nowMs - this.startedAtMs >= MAX_UTTERANCE_DISPATCH_MS
-      ) {
-        return {
-          displayText: nextDisplay,
-          didUpdate,
-          shouldFinalizeNow: true,
-          silenceTimerActionMs: -1,
-        };
-      }
-
-      // Every time new words arrive (final or interim), reset our silence timer:
-      // 1.6s if the buffer already has a question/request, 3.8s if still setup.
-      // Never finalize just because Deepgram fired is_final or speech_final.
+      // Every time new words arrive (final or interim), restart our silence timer:
+      // 1.8s if the buffer already has a question, 4.0s if still setup.
+      // NEVER finalize directly on Deepgram is_final, speech_final, or UtteranceEnd.
       if (transcript && this.hasContent()) {
         return {
           displayText: nextDisplay,
@@ -703,7 +719,7 @@ export class TranscriptAccumulator {
       };
     }
 
-    // Do NOT send on Deepgram UtteranceEnd — our own 3.8s / 1.6s silence timers decide when to send
+    // Do NOT send on Deepgram UtteranceEnd — our own 4.0s / 1.8s silence timers decide when to send
     if (msg.type === "UtteranceEnd") {
       return {
         displayText: prevDisplay,
@@ -722,9 +738,42 @@ export class TranscriptAccumulator {
   }
 
   /**
+   * Restores previously buffered text (e.g. when the server returns `{ status: "wait" }`),
+   * prepending it cleanly ahead of any newer speech captured while the request was in flight.
+   */
+  public restoreBuffer(previousText: string, originalStartedAtMs?: number | null): string {
+    const cleanPrev = (previousText || "").replace(/\s+/g, " ").trim();
+    if (!cleanPrev) return this.getDisplayText();
+
+    const newerSegments = [...this.committedSegments];
+    this.committedSegments = [cleanPrev];
+    this.currentUtteranceBuffer = cleanPrev;
+    for (const seg of newerSegments) {
+      const deduped = deduplicateSegmentAgainstCommitted(
+        this.currentUtteranceBuffer,
+        seg
+      );
+      if (deduped) {
+        this.committedSegments.push(deduped);
+        this.currentUtteranceBuffer = mergeTranscriptSegments(
+          this.committedSegments
+        );
+      }
+    }
+    if (originalStartedAtMs && originalStartedAtMs > 0) {
+      this.startedAtMs =
+        this.startedAtMs !== null
+          ? Math.min(this.startedAtMs, originalStartedAtMs)
+          : originalStartedAtMs;
+    } else if (this.startedAtMs === null) {
+      this.startedAtMs = Date.now();
+    }
+    return this.getDisplayText();
+  }
+
+  /**
    * Returns true if enough true silence has elapsed since the last speech/speech_final
    * to automatically trigger the AI answer (used by fallback WebSpeech/WAV paths and tests).
-   * Automatically holds incomplete fragments for the 1.5s Universal Sentence Completeness Buffer.
    */
   public isSilenceReadyToTrigger(nowMs: number = Date.now()): boolean {
     if (!this.hasContent()) return false;
@@ -733,9 +782,7 @@ export class TranscriptAccumulator {
     }
     const anchor = this.speechFinalAtMs ?? this.lastSpeechAtMs;
     if (!anchor) return false;
-    const requiredSilenceMs = isIncompleteSentenceFragment(this.getDisplayText())
-      ? Math.max(this.silenceTriggerMs, SENTENCE_MERGE_BUFFER_MS)
-      : this.silenceTriggerMs;
+    const requiredSilenceMs = getTurnSilenceWaitMs(this.getDisplayText());
     return nowMs - anchor >= requiredSilenceMs;
   }
 

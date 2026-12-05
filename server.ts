@@ -45,6 +45,7 @@ import {
   OUT_OF_SCOPE_FALLBACK_MESSAGE,
   createHumanResponseStreamCleaner,
 } from "./src/lib/humanStyle.ts";
+import { shouldWaitForMoreSpeech } from "./src/lib/transcriptionPipeline.ts";
 import {
   buildDeepgramLiveWsUrl,
   buildDynamicWhisperPrompt,
@@ -4320,6 +4321,7 @@ async function startServer() {
       history = [],
       knowledgeEntries: reqKnowledgeEntries,
       force,
+      preferGroqOnly,
     } = req.body as {
       token?: string;
       sessionId?: string;
@@ -4338,6 +4340,7 @@ async function startServer() {
       history?: Array<{ question: string; answer: string }>;
       knowledgeEntries?: MatchableKnowledgeEntry[];
       force?: boolean;
+      preferGroqOnly?: boolean;
     };
 
     if (!question || !question.trim()) {
@@ -4356,6 +4359,14 @@ async function startServer() {
       rawQuestionTrimmed,
       effectiveProfileCtx
     );
+
+    // Server-side safety check before generating an answer:
+    // If text is under 6 words OR setup-only with no question (unless forced),
+    // return { status: "wait" } with no answer so the client keeps listening.
+    if (!force && shouldWaitForMoreSpeech(cleanQuestion || rawQuestionTrimmed, 6)) {
+      res.status(200).json({ status: "wait" });
+      return;
+    }
 
     // Fast Second-Layer Question & Intent Gate:
     // Silently ignore casual room chatter, non-questions, and incomplete fragments
@@ -4795,7 +4806,7 @@ async function startServer() {
 
       // Pipeline A (Priority 1 - Primary Engine): Anthropic Claude Messages API
       // Instant <50ms failover into Groq if HTTP 400/401/404/429/5xx or >2500ms first-token latency.
-      if (anthropicPool.hasKeys() && !emit.signal.aborted) {
+      if (!preferGroqOnly && anthropicPool.hasKeys() && !emit.signal.aborted) {
         try {
           const { model, emittedChars } = await streamAnthropicChatCompletion({
             systemPrompt,

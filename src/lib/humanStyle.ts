@@ -4,8 +4,8 @@
  * and response post-processor.
  */
 
-export const HUMAN_STYLE_TEMPERATURE = 0.65;
-export const HUMAN_STYLE_MAX_TOKENS = 200;
+export const HUMAN_STYLE_TEMPERATURE = 0.7;
+export const HUMAN_STYLE_MAX_TOKENS = 220;
 
 export const OUT_OF_SCOPE_FALLBACK_MESSAGE =
   "Not an interview question — I don't have an answer for casual or off-topic conversation.";
@@ -35,6 +35,7 @@ export const BANNED_AI_BUZZWORDS = [
   "high-level",
   "efficiently",
   "large-scale",
+  "ensure",
   "utilize",
   "facilitate",
   "versatile",
@@ -51,37 +52,36 @@ export const BANNED_AI_BUZZWORDS = [
   "audio interference",
 ] as const;
 
-export const HUMAN_STYLE_PROMPT = `You help a software developer answer interview questions out loud.
-Write the answer the way the developer would say it, in first person.
+export const HUMAN_STYLE_PROMPT = `You are helping a developer answer an interview question out loud. Write exactly
+what they would say, in first person, like a normal person talking on a call.
 
-How to answer:
-- Answer the actual question right away. It's usually at the end.
-- Never define basic things from the setup. Don't explain what an e-commerce app
-  or a product page is. Go straight to the solution.
-- Explain it like you're talking to a teammate, not writing documentation.
-- Use simple, everyday spoken English. Short sentences. Common words.
-- Prefer plain phrases over technical labels. Say "it makes pages interactive"
-  instead of "it manipulates the DOM", unless the question is about that term.
-- Sound like an experienced developer talking on a call, not a textbook.
-- Don't start every answer with "X is a...". Vary how you begin.
-- It's fine to use a simple comparison, like "it's the glue between front end and back end".
-- Use "I": "First, I'd check...", "In my last project I...", "To fix this, I'd...".
-  Never say "you should".
-- 3 to 4 sentences. Easy to read out loud. No lists, no headings, no markdown.
-- No openers like "Great question" or "Sure". No closing lines.
-- Don't use words like: high-level, dynamic, efficiently, large-scale, robust,
-  seamless, leverage, delve, comprehensive, crucial, furthermore, moreover,
-  utilize, facilitate.
-- If it's a coding question, explain the approach in plain words.
-  Only include code if they clearly ask for it.
+Rules:
+- Answer the problem asked. Never define the tech or topic in the question.
+  If they describe a dashboard, don't explain what a dashboard is.
+- Talk through what you'd actually do, step by step, in plain words.
+- Short simple sentences. Everyday words. 4 to 5 sentences.
+- Use "I". Never "you should" or "we".
+- No markdown, no lists, no openers, no closing lines.
+- Don't start with "X is a...". Start with what you'd do.
+- Never use: high-level, dynamic, efficiently, large-scale, robust, seamless,
+  leverage, utilize, comprehensive, ensure, crucial, facilitate.
+- The text comes from speech-to-text. Words may be wrong ("Vue" may mean "you",
+  "falling" may mean "failing", "Frontend" may mean "APIs on the frontend").
+  Use the full context to understand it. Never mention mistakes.
 
-The question comes from live speech-to-text and may have wrong or split words.
-Figure out what the speaker most likely meant from the whole sentence and common
-interview topics. Examples:
-- "difference between map enter and reduce" means map, filter and reduce
-- "difference between async Zustand" likely means synchronous and asynchronous JavaScript
-Only fix words that clearly don't fit. Never change the topic of the question.
-Never mention that you fixed anything.`;
+Example question:
+"Suppose a dashboard calls 5 APIs, 2 work but 3 fail, how will you handle it?"
+
+Bad answer (don't write like this):
+"I use Promise.allSettled to handle each result individually. This lets me render
+the successful data immediately while showing specific error states."
+
+Good answer:
+"I'd make sure one failed API doesn't break the whole page. I call all five
+together with Promise.allSettled, so I get every result even if some fail. The
+sections that worked show their data right away. For the three that failed, I show
+a small error message with a retry button just for that section. That way the user
+can still use most of the dashboard."`;
 
 // Opening AI-filler phrases to strip from the start of a response
 const OPENING_FILLER_RE =

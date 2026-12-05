@@ -81,16 +81,17 @@ import {
 import {
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   MAX_UTTERANCE_DISPATCH_MS,
+  MIN_AUTO_SEND_WORDS,
   MicrophoneNoiseGate,
   TranscriptAccumulator,
   computeRmsAndDb,
+  countMeaningfulWords,
   downmixToMonoFloat32,
   downsampleFloat32ToInt16,
   getTurnSilenceWaitMs,
   mergeTranscriptSegments,
 } from "../lib/transcriptionPipeline";
 import {
-  INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS,
   evaluateQuestionGate,
   isBackgroundNoiseFiller,
 } from "../lib/questionFilter";
@@ -311,6 +312,7 @@ export function SoftwareOverlay({
   const monitorGainRef = useRef<GainNode | null>(null);
   const sseRef = useRef<EventSource | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const activeControllersRef = useRef<Set<AbortController>>(new Set());
   const clientSessionIdRef = useRef<string>(
     `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   );
@@ -1254,7 +1256,11 @@ export function SoftwareOverlay({
         | "/api/analyze-screen"
         | "/api/analyze-video",
       body: Record<string, unknown>,
-      allowWhenPaused = false
+      allowWhenPaused = false,
+      opts?: {
+        onServerWait?: () => void;
+        allowGroqRetry?: boolean;
+      }
     ) => {
       if (
         quotaBlockedReasonRef.current ||
@@ -1282,17 +1288,17 @@ export function SoftwareOverlay({
         return;
       }
 
-      // Cancel superseded in-flight text/voice answer request cleanly so sockets & LLM streams free immediately
+      // Never abort an already-running text/voice answer request when a new turn arrives —
+      // let the old request finish cleanly so it never triggers false network errors.
       const isTextQuestionEndpoint =
         endpoint === "/api/incoming-question" || endpoint === "/api/answer";
-      if (isTextQuestionEndpoint && abortRef.current && !body.image && !body.imageBase64) {
-        abortRef.current.abort();
-      }
       const controller = new AbortController();
+      activeControllersRef.current.add(controller);
       abortRef.current = controller;
 
       const targetUrl = apiUrl(endpoint);
       if (!hasConfiguredBackend()) {
+        activeControllersRef.current.delete(controller);
         const msg =
           "No live AI backend server URL is configured in Desktop mode. Open the ••• menu above and set your Crackpilot Node.js Server URL (e.g. http://localhost:3000).";
         console.error("[Crackpilot AI] Blocked request — no backend URL configured:", endpoint);
@@ -1356,9 +1362,22 @@ export function SoftwareOverlay({
         errorMessage: null,
       });
 
-      try {
+      const canRetryGroqOnce =
+        isTextQuestionEndpoint &&
+        !body.image &&
+        !body.imageBase64 &&
+        opts?.allowGroqRetry !== false;
+
+      const executeSingleAttempt = async (preferGroqOnly: boolean): Promise<{
+        status: "ok" | "wait" | "ignored" | "retryable_fail" | "hard_fail";
+        hardErrorMessage?: string;
+        streamedAnswerText: string;
+        resolvedEngine: string;
+        resolvedQuestion: string;
+      }> => {
         const payloadWithSession = {
           ...body,
+          ...(preferGroqOnly ? { preferGroqOnly: true, force: true } : {}),
           sessionId:
             typeof body.sessionId === "string" && body.sessionId.trim()
               ? body.sessionId
@@ -1381,15 +1400,31 @@ export function SoftwareOverlay({
           region: headerRegion || null,
         });
 
-        // Fast second-layer backend Question & Intent Gate:
-        // If backend returned { ignored: true }, silently remove the card and refund optimistic prompt count.
         if (resp.ok && contentType.includes("application/json")) {
           const jsonText = await resp.text();
           try {
             const parsed = JSON.parse(jsonText) as {
+              status?: string;
               ignored?: boolean;
               reason?: string;
             };
+            if (parsed.status === "wait") {
+              updatePipelineTrace(traceId, {
+                filterStatus: "BLOCKED",
+                filterReason: "server_wait",
+                status: "blocked",
+                totalMs: Math.round(performance.now() - requestStartedAt),
+              });
+              setQaList((prev) => prev.filter((q) => q.id !== qaId));
+              setPromptsUsed((c) => Math.max(0, c - 1));
+              opts?.onServerWait?.();
+              return {
+                status: "wait",
+                streamedAnswerText: "",
+                resolvedEngine: "AI",
+                resolvedQuestion: rawQ,
+              };
+            }
             if (parsed.ignored) {
               updatePipelineTrace(traceId, {
                 filterStatus: "BLOCKED",
@@ -1399,15 +1434,20 @@ export function SoftwareOverlay({
               });
               setQaList((prev) => prev.filter((q) => q.id !== qaId));
               setPromptsUsed((c) => Math.max(0, c - 1));
-              return;
+              return {
+                status: "ignored",
+                streamedAnswerText: "",
+                resolvedEngine: "AI",
+                resolvedQuestion: rawQ,
+              };
             }
           } catch {
-            // Fall through to standard error handling if malformed JSON
+            // Fall through to failure handling if malformed JSON
           }
         }
 
         if (!resp.ok || !resp.body || !contentType.includes("text/event-stream")) {
-          const errText = await resp.text();
+          const errText = await resp.text().catch(() => "");
           if (
             (resp.status === 403 || resp.status === 429) &&
             contentType.includes("application/json")
@@ -1421,40 +1461,59 @@ export function SoftwareOverlay({
               };
               if (parsed.quota) applyQuotaSnapshot(parsed.quota);
               if (resp.status === 429 && parsed.throttled) {
-                throw new Error(
-                  parsed.error || "Please pause briefly between rapid questions."
-                );
+                return {
+                  status: "retryable_fail",
+                  streamedAnswerText: "",
+                  resolvedEngine: "AI",
+                  resolvedQuestion: rawQ,
+                };
               }
               if (resp.status === 429 && parsed.cooldownRemainingSec) {
                 setDemoRefillCountdownSec(
                   Math.max(1, Math.ceil(parsed.cooldownRemainingSec))
                 );
-                throw new Error(
-                  parsed.error ||
-                    `16-question demo limit reached. Auto-refilling in ${Math.ceil(parsed.cooldownRemainingSec)}s...`
-                );
+                return {
+                  status: "hard_fail",
+                  hardErrorMessage:
+                    parsed.error ||
+                    `16-question demo limit reached. Auto-refilling in ${Math.ceil(parsed.cooldownRemainingSec)}s...`,
+                  streamedAnswerText: "",
+                  resolvedEngine: "AI",
+                  resolvedQuestion: rawQ,
+                };
               }
               if (parsed.error) setQuotaBlockedReason(parsed.error);
-              throw new Error(parsed.error || "Account quota exhausted or suspended.");
-            } catch (quotaErr) {
-              if (quotaErr instanceof Error) throw quotaErr;
+              return {
+                status: "hard_fail",
+                hardErrorMessage:
+                  parsed.error || "Account quota exhausted or suspended.",
+                streamedAnswerText: "",
+                resolvedEngine: "AI",
+                resolvedQuestion: rawQ,
+              };
+            } catch {
+              // Fall through
             }
           }
           const preview = errText.trim().slice(0, 160).replace(/\s+/g, " ");
           console.error(
             `[Crackpilot AI] Invalid response from ${targetUrl} (status=${resp.status}, content-type="${contentType || "none"}", preview="${preview}")`
           );
-          if (
-            contentType.includes("text/html") ||
-            contentType.includes("text/plain") ||
-            errText.trim().startsWith("<") ||
-            resp.status === 404
-          ) {
-            throw new Error(
-              "Live AI backend server is not reachable at this URL. Start your Crackpilot Node.js server (npm run dev) or set the Server URL in the ••• settings menu."
-            );
+          if (!isTextQuestionEndpoint) {
+            return {
+              status: "hard_fail",
+              hardErrorMessage: preview || `Server returned ${resp.status}`,
+              streamedAnswerText: "",
+              resolvedEngine: "AI",
+              resolvedQuestion: rawQ,
+            };
           }
-          throw new Error(preview || `Server returned ${resp.status}`);
+          return {
+            status: "retryable_fail",
+            streamedAnswerText: "",
+            resolvedEngine: "AI",
+            resolvedQuestion: rawQ,
+          };
         }
 
         const reader = resp.body.getReader();
@@ -1462,6 +1521,7 @@ export function SoftwareOverlay({
         let buffer = "";
         let streamedAnswerText = "";
         let resolvedEngine = "AI";
+        let sseError: string | null = null;
         let resolvedQuestion =
           typeof body.question === "string" && body.question.trim()
             ? body.question.trim()
@@ -1511,10 +1571,10 @@ export function SoftwareOverlay({
                       : payload.meta.engine === "groq"
                         ? "Groq"
                         : payload.meta.engine === "openai"
-                        ? "OpenAI"
-                        : payload.meta.engine === "gemini"
-                          ? "Gemini"
-                          : "AI";
+                          ? "OpenAI"
+                          : payload.meta.engine === "gemini"
+                            ? "Gemini"
+                            : "AI";
                 resolvedEngine = eng;
                 setLiveApiError(null);
                 setQaList((prev) =>
@@ -1600,21 +1660,7 @@ export function SoftwareOverlay({
                 );
               }
               if (payload.error) {
-                setLiveApiError(payload.error);
-                updatePipelineTrace(traceId, {
-                  status: "error",
-                  errorMessage: payload.error,
-                  httpStatus: payload.timings?.httpStatus ?? resp.status,
-                  totalMs: Math.round(performance.now() - requestStartedAt),
-                  serverMs: payload.timings?.serverTotalMs ?? null,
-                });
-                setQaList((prev) =>
-                  prev.map((q) =>
-                    q.id === qaId
-                      ? { ...q, isStreaming: false, error: payload.error }
-                      : q
-                  )
-                );
+                sseError = payload.error;
               }
               if (payload.done) {
                 updatePipelineTrace(traceId, {
@@ -1652,7 +1698,68 @@ export function SoftwareOverlay({
           }
         }
 
-        const cleanedFinalAnswer = streamedAnswerText
+        if (sseError && !streamedAnswerText.trim()) {
+          return {
+            status: isTextQuestionEndpoint ? "retryable_fail" : "hard_fail",
+            hardErrorMessage: sseError,
+            streamedAnswerText: "",
+            resolvedEngine,
+            resolvedQuestion,
+          };
+        }
+
+        return {
+          status: "ok",
+          streamedAnswerText,
+          resolvedEngine,
+          resolvedQuestion,
+        };
+      };
+
+      try {
+        let outcome = await executeSingleAttempt(false);
+
+        // If a text request truly failed, try the Groq fallback once before surfacing the retry prompt.
+        if (outcome.status === "retryable_fail" && canRetryGroqOnce) {
+          console.warn(
+            "[Crackpilot AI] Primary request failed, retrying once with Groq fallback..."
+          );
+          try {
+            outcome = await executeSingleAttempt(true);
+          } catch (retryErr) {
+            if ((retryErr as Error).name === "AbortError") throw retryErr;
+            outcome = {
+              status: "retryable_fail",
+              streamedAnswerText: "",
+              resolvedEngine: "Groq",
+              resolvedQuestion: rawQ,
+            };
+          }
+        }
+
+        if (outcome.status === "wait" || outcome.status === "ignored") {
+          return;
+        }
+
+        if (outcome.status === "hard_fail" || outcome.status === "retryable_fail") {
+          const finalErr =
+            outcome.status === "hard_fail" && outcome.hardErrorMessage
+              ? outcome.hardErrorMessage
+              : "Couldn't get an answer, press Alt+A to retry";
+          updatePipelineTrace(traceId, {
+            status: "error",
+            errorMessage: finalErr,
+            totalMs: Math.round(performance.now() - requestStartedAt),
+          });
+          setQaList((prev) =>
+            prev.map((q) =>
+              q.id === qaId ? { ...q, isStreaming: false, error: finalErr } : q
+            )
+          );
+          return;
+        }
+
+        const cleanedFinalAnswer = outcome.streamedAnswerText
           .trim()
           .replace(/^["“]+/, "")
           .replace(/["”]+$/, "")
@@ -1680,10 +1787,10 @@ export function SoftwareOverlay({
           const newTurn: SessionTranscriptTurn = {
             id: qaId,
             timestamp: new Date().toISOString(),
-            interviewer_question: resolvedQuestion,
+            interviewer_question: outcome.resolvedQuestion,
             software_answer: cleanedFinalAnswer,
             candidate_response: "",
-            engine: resolvedEngine,
+            engine: outcome.resolvedEngine,
           };
           const existingIdx = rec.turns.findIndex((t) => t.id === qaId);
           if (existingIdx >= 0) {
@@ -1705,7 +1812,49 @@ export function SoftwareOverlay({
           );
           return;
         }
-        const msg = err instanceof Error ? err.message : "Network error.";
+        // Retry once with Groq fallback if initial fetch threw a network error
+        if (canRetryGroqOnce) {
+          console.warn(
+            "[Crackpilot AI] Fetch failed, retrying once with Groq fallback:",
+            err instanceof Error ? err.message : String(err)
+          );
+          try {
+            const retryOutcome = await executeSingleAttempt(true);
+            if (retryOutcome.status === "wait" || retryOutcome.status === "ignored") {
+              return;
+            }
+            if (retryOutcome.status === "ok" && retryOutcome.streamedAnswerText.trim()) {
+              setQaList((prev) =>
+                prev.map((q) =>
+                  q.id === qaId
+                    ? {
+                        ...q,
+                        answer: q.answer
+                          .trim()
+                          .replace(/^["“]+/, "")
+                          .replace(/["”]+$/, "")
+                          .trim(),
+                        isStreaming: false,
+                      }
+                    : q
+                )
+              );
+              return;
+            }
+          } catch (retryErr) {
+            if ((retryErr as Error).name === "AbortError") {
+              setQaList((prev) =>
+                prev.map((q) => (q.id === qaId ? { ...q, isStreaming: false } : q))
+              );
+              return;
+            }
+          }
+        }
+        const msg = isTextQuestionEndpoint
+          ? "Couldn't get an answer, press Alt+A to retry"
+          : err instanceof Error
+            ? err.message
+            : "Couldn't get an answer, press Alt+A to retry";
         updatePipelineTrace(traceId, {
           status: "error",
           errorMessage: msg,
@@ -1717,6 +1866,7 @@ export function SoftwareOverlay({
           )
         );
       } finally {
+        activeControllersRef.current.delete(controller);
         if (abortRef.current === controller) {
           abortRef.current = null;
         }
@@ -1726,34 +1876,127 @@ export function SoftwareOverlay({
   );
 
 
-  const askQuestion = useCallback(
+  // SINGLE ENTRY POINT for every question sent to `/api/incoming-question`
+  // (voice silence timer, 35s max-length cap, Alt+A manual, typed input, SSE, Quick Test).
+  const submitTurn = useCallback(
     async (
-      questionText: string,
-      fastMode = false,
-      allowWhenPaused = false,
-      existingCardId?: string | null
+      rawText: string,
+      reason: "silence" | "manual" | "max-length",
+      opts?: {
+        fastMode?: boolean;
+        allowWhenPaused?: boolean;
+        fromVoiceBuffer?: boolean;
+      }
     ) => {
-      const cleaned = sanitizePhoneticQuestion(
-        questionText.trim(),
-        profileRef.current
-      );
+      const fastMode = Boolean(opts?.fastMode);
+      const allowWhenPaused = Boolean(opts?.allowWhenPaused);
+      const fromVoiceBuffer = Boolean(opts?.fromVoiceBuffer);
+
+      const openMs = fromVoiceBuffer
+        ? transcriptAccRef.current.getElapsedMs() ||
+          (dgUtteranceStartedAtRef.current > 0
+            ? Math.max(0, Date.now() - dgUtteranceStartedAtRef.current)
+            : 0)
+        : 0;
+      const originalStartedAtMs =
+        dgUtteranceStartedAtRef.current > 0
+          ? dgUtteranceStartedAtRef.current
+          : openMs > 0
+            ? Date.now() - openMs
+            : null;
+
+      const trimmedRaw = (rawText || "").replace(/\s+/g, " ").trim();
+      const cleaned = sanitizePhoneticQuestion(trimmedRaw, profileRef.current);
       if (!cleaned) return;
-      if (quotaBlockedReasonRef.current) {
+
+      const wordCount = countMeaningfulWords(cleaned);
+      // Never auto-send a buffer under 4 words (Alt+A / manual ignores all rules)
+      if (reason !== "manual" && wordCount < MIN_AUTO_SEND_WORDS) {
         return;
       }
-      if (!allowWhenPaused && !isEngineRunningRef.current) {
-        return;
+
+      if (quotaBlockedReasonRef.current) return;
+      if (!allowWhenPaused && !isEngineRunningRef.current) return;
+      if (!isConnectedRef.current) return;
+      if (glitchActiveRef.current) return;
+
+      // For automatic voice triggers, silently ignore casual room chatter (never drop incomplete setup)
+      if (reason !== "manual") {
+        const gateCheck = evaluateQuestionGate(cleaned, {
+          profile: profileRef.current,
+          isFinalAfterWait: true,
+        });
+        if (gateCheck.action === "ignore") {
+          if (fromVoiceBuffer) {
+            if (pauseTriggerTimerRef.current !== null) {
+              window.clearTimeout(pauseTriggerTimerRef.current);
+              pauseTriggerTimerRef.current = null;
+            }
+            if (maxUtteranceTimerRef.current !== null) {
+              window.clearTimeout(maxUtteranceTimerRef.current);
+              maxUtteranceTimerRef.current = null;
+            }
+            const ignoredCardId = liveQaCardIdRef.current;
+            transcriptAccRef.current.flushAndReset();
+            currentUtteranceBufferRef.current = "";
+            liveQaCardIdRef.current = null;
+            incompleteWaitExtendedRef.current = false;
+            activeQuestionEpochRef.current += 1;
+            orderedChunkTextsRef.current.clear();
+            chunkSeqRef.current = 0;
+            committedTextRef.current = [];
+            liveTranscriptRef.current = "";
+            interimTextRef.current = "";
+            dgUtteranceStartedAtRef.current = 0;
+            setHasBufferedSpeech(false);
+            speechSessionStartedAtRef.current = 0;
+            speechActiveRef.current = false;
+            if (ignoredCardId) {
+              setQaList((prev) => prev.filter((q) => q.id !== ignoredCardId));
+            }
+          }
+          return;
+        }
       }
-      if (!isConnectedRef.current) {
-        return;
+
+      // Clear turn timers & snapshot/reset voice buffer cleanly before sending
+      let targetCardId: string | null = null;
+      if (fromVoiceBuffer) {
+        if (pauseTriggerTimerRef.current !== null) {
+          window.clearTimeout(pauseTriggerTimerRef.current);
+          pauseTriggerTimerRef.current = null;
+        }
+        if (maxUtteranceTimerRef.current !== null) {
+          window.clearTimeout(maxUtteranceTimerRef.current);
+          maxUtteranceTimerRef.current = null;
+        }
+        targetCardId = liveQaCardIdRef.current;
+        transcriptAccRef.current.flushAndReset();
+        currentUtteranceBufferRef.current = "";
+        liveQaCardIdRef.current = null;
+        incompleteWaitExtendedRef.current = false;
+        activeQuestionEpochRef.current += 1;
+        orderedChunkTextsRef.current.clear();
+        chunkSeqRef.current = 0;
+        committedTextRef.current = [];
+        liveTranscriptRef.current = "";
+        interimTextRef.current = "";
+        dgUtteranceStartedAtRef.current = 0;
+        setHasBufferedSpeech(false);
+        speechSessionStartedAtRef.current = 0;
+        speechActiveRef.current = false;
       }
-      if (glitchActiveRef.current) {
-        return;
-      }
+
+      console.log("[Crackpilot submitTurn]", {
+        reason,
+        openMs,
+        text: cleaned,
+      });
+
       if (maxPrompts <= 0) {
         setQaList((prev) => [
           {
-            id: existingCardId || `quota-p0-${Date.now()}`,
+            id: targetCardId || `quota-p0-${Date.now()}`,
             question: cleaned,
             answer:
               "Question generation is disabled (0 question quota) on your plan. Contact Admin to add questions.",
@@ -1767,57 +2010,17 @@ export function SoftwareOverlay({
         return;
       }
 
-      // Strict Question & Intent Gate for both spoken and typed inputs:
-      // NEVER create a Q&A card or deduct prompt quota for casual chatter or unfinished fragments.
-      const gateCheck = evaluateQuestionGate(cleaned, {
-        profile: profileRef.current,
-        isFinalAfterWait: true,
-      });
-      if (gateCheck.action !== "allow") {
-        const audioSnap = audioDiagRef.current;
-        pushPipelineTrace({
-          id: `blocked-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          timestamp: formatNow(),
-          source: "typed",
-          audioActive: audioSnap.active,
-          audioMode: audioSnap.active ? audioSnap.modeLabel : "Typed",
-          audioDbfs: audioSnap.active ? audioSnap.dbfs : null,
-          audioWarning: audioSnap.micError,
-          sttMode: lastSttDiagRef.current.mode,
-          rawTranscript: questionText.trim(),
-          cleanedTranscript: gateCheck.cleanedText || cleaned,
-          sttMs: lastSttDiagRef.current.sttMs,
-          wsStatus: audioSnap.wsStatus,
-          wsCloseCode: audioSnap.wsCloseCode,
-          filterStatus: "BLOCKED",
-          filterReason: gateCheck.reason || "filtered",
-          backendHost: getApiBaseUrl() || window.location.origin,
-          serverMs: null,
-          gateMs: null,
-          region: null,
-          llmProvider: null,
-          llmModel: null,
-          httpStatus: null,
-          ttftMs: null,
-          serverTtftMs: null,
-          totalMs: null,
-          status: "blocked",
-          errorMessage: `Blocked by question-filter (${gateCheck.reason})`,
-        });
-        if (existingCardId) {
-          setQaList((prev) => prev.filter((q) => q.id !== existingCardId));
-        }
-        return;
-      }
-
-      // Prevent duplicate triggers from overlapping speech recognition / VAD chunks (5s window)
+      // Prevent accidental duplicate auto-triggers within 5s (manual Alt+A always sends immediately)
       const now = Date.now();
       const norm = cleaned.toLowerCase();
       if (
-        !allowWhenPaused &&
+        reason !== "manual" &&
         lastAskedRef.current.text === norm &&
         now - lastAskedRef.current.at < 5000
       ) {
+        if (targetCardId) {
+          setQaList((prev) => prev.filter((q) => q.id !== targetCardId));
+        }
         return;
       }
       lastAskedRef.current = { text: norm, at: now };
@@ -1825,14 +2028,28 @@ export function SoftwareOverlay({
       setPromptsUsed((c) => Math.min(maxPrompts, c + 1));
 
       const qaId =
-        existingCardId ||
+        targetCardId ||
         `qa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-      // Reuse the live top Q card in-place so words stream directly into Q and then answer streams directly into A
+      pendingTraceSeedRef.current = {
+        source: fromVoiceBuffer ? "voice" : "typed",
+        rawTranscript: trimmedRaw,
+        cleanedTranscript: cleaned,
+        sttMode: fromVoiceBuffer ? lastSttDiagRef.current.mode : "Typed",
+        sttMs: fromVoiceBuffer ? lastSttDiagRef.current.sttMs : null,
+        wsStatus: audioDiagRef.current.wsStatus,
+        wsCloseCode: audioDiagRef.current.wsCloseCode,
+        filterStatus: "PASSED",
+        filterReason: `submitTurn:${reason}`,
+      };
+      if (fromVoiceBuffer) {
+        speechEndedAtPerfRef.current = performance.now();
+      }
+
       setQaList((prev) => {
-        if (existingCardId && prev.some((q) => q.id === existingCardId)) {
+        if (targetCardId && prev.some((q) => q.id === targetCardId)) {
           return prev.map((q) =>
-            q.id === existingCardId
+            q.id === targetCardId
               ? {
                   ...q,
                   timestamp: formatNow(),
@@ -1891,6 +2108,7 @@ export function SoftwareOverlay({
           sessionId: clientSessionIdRef.current,
           question: cleaned,
           fastMode,
+          force: reason === "manual",
           role: cur.role,
           experience: cur.experience,
           skills: cur.skills,
@@ -1904,10 +2122,61 @@ export function SoftwareOverlay({
           history: recentHistory,
           knowledgeEntries: activeKnowledgePayload,
         },
-        allowWhenPaused
+        allowWhenPaused,
+        {
+          allowGroqRetry: true,
+          onServerWait: fromVoiceBuffer
+            ? () => {
+                // Server returned { status: "wait" }: restore the buffer text & keep listening (no error, no empty card)
+                const restored = transcriptAccRef.current.restoreBuffer(
+                  trimmedRaw,
+                  originalStartedAtMs
+                );
+                committedTextRef.current = [
+                  ...transcriptAccRef.current.getCommittedSegments(),
+                ];
+                currentUtteranceBufferRef.current =
+                  transcriptAccRef.current.getCurrentUtteranceBuffer();
+                liveTranscriptRef.current =
+                  transcriptAccRef.current.getCurrentUtteranceBuffer();
+                interimTextRef.current =
+                  transcriptAccRef.current.getInterimText();
+                if (originalStartedAtMs) {
+                  dgUtteranceStartedAtRef.current = originalStartedAtMs;
+                }
+                setHasBufferedSpeech(transcriptAccRef.current.hasContent());
+                if (restored) {
+                  const previewId =
+                    liveQaCardIdRef.current ||
+                    `qa-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+                  liveQaCardIdRef.current = previewId;
+                  setQaList((prev) => {
+                    if (prev.some((q) => q.id === previewId)) {
+                      return prev.map((q) =>
+                        q.id === previewId
+                          ? { ...q, question: restored, engine: "Listening", isStreaming: false, error: undefined }
+                          : q
+                      );
+                    }
+                    return [
+                      {
+                        id: previewId,
+                        timestamp: formatNow(),
+                        question: restored,
+                        answer: "",
+                        engine: "Listening",
+                        isStreaming: false,
+                      },
+                      ...prev,
+                    ];
+                  });
+                }
+              }
+            : undefined,
+        }
       );
     },
-    [maxPrompts, pushPipelineTrace, streamAnswerFromEndpoint]
+    [maxPrompts, streamAnswerFromEndpoint]
   );
 
   // Sync live events (Dashboard Start Session, Target Profile updates, Python loopback audio)
@@ -1993,7 +2262,7 @@ export function SoftwareOverlay({
             sessionActiveRef.current &&
             isEngineRunningRef.current
           ) {
-            void askQuestion(data.question);
+            void submitTurn(data.question, "manual");
           }
         } catch (parseErr) {
           console.warn("[Crackpilot Overlay SSE] Malformed SSE payload:", parseErr);
@@ -2016,7 +2285,7 @@ export function SoftwareOverlay({
       console.error("[Crackpilot Overlay SSE] Failed to open EventSource:", err);
       return false;
     }
-  }, [applyQuotaSnapshot, askQuestion, onProfileChange]);
+  }, [applyQuotaSnapshot, onProfileChange, submitTurn]);
 
   useEffect(() => {
     void loadKnowledgeEntries().then((list) => {
@@ -2254,158 +2523,50 @@ export function SoftwareOverlay({
     return merged;
   }, [syncLivePreviewCard]);
 
-  const commitPendingAnswerIfReady = useCallback(() => {
-    const pending = pendingFinalizeRef.current;
-    if (!pending) return;
-    if (inFlightChunksRef.current > 0) return;
+  // Unified turn buffer timers (all in one place):
+  // - Every new word (final or interim) restarts the silence timer:
+  //   1.8s if the buffer has a real question, 4.0s if no question yet.
+  // - Hard cap: sends after 35 seconds of total speech ("max-length").
+  // - Auto-send never fires under 4 words (enforced inside submitTurn).
+  const scheduleTurnTimers = useCallback(
+    (displayText: string) => {
+      const text = (displayText || "").replace(/\s+/g, " ").trim();
+      if (!text) return;
 
-    pendingFinalizeRef.current = null;
-    if (pauseTriggerTimerRef.current !== null) {
-      window.clearTimeout(pauseTriggerTimerRef.current);
-      pauseTriggerTimerRef.current = null;
-    }
-    if (maxUtteranceTimerRef.current !== null) {
-      window.clearTimeout(maxUtteranceTimerRef.current);
-      maxUtteranceTimerRef.current = null;
-    }
+      if (maxUtteranceTimerRef.current === null) {
+        maxUtteranceTimerRef.current = window.setTimeout(() => {
+          maxUtteranceTimerRef.current = null;
+          const buffered =
+            transcriptAccRef.current.getDisplayText() ||
+            mergeTranscriptSegments([
+              liveTranscriptRef.current,
+              interimTextRef.current,
+            ]);
+          if (buffered.trim()) {
+            void submitTurn(buffered, "max-length", { fromVoiceBuffer: true });
+          }
+        }, MAX_UTTERANCE_DISPATCH_MS);
+      }
 
-    // Peek at the accumulated utterance BEFORE flushing so trailing-incomplete fragments
-    // ("How can we create", "What is...") can wait an additional 2.2s without losing context.
-    const accPreview = transcriptAccRef.current.getDisplayText();
-    const fallbackPreview = mergeTranscriptSegments([
-      liveTranscriptRef.current,
-      interimTextRef.current,
-    ]);
-    const rawCandidateText = (accPreview || fallbackPreview)
-      .replace(/\s+/g, " ")
-      .trim();
-    const candidateText = sanitizePhoneticQuestion(
-      rawCandidateText,
-      profileRef.current
-    );
-
-    const gate = pending.manualForce
-      ? {
-          action: candidateText ? ("allow" as const) : ("ignore" as const),
-          reason: candidateText ? ("valid_question" as const) : ("empty" as const),
-          cleanedText: candidateText,
-          meaningfulWordCount: candidateText.split(/\s+/).filter(Boolean).length,
-          hasTrailingIncomplete: false,
-          extraWaitMs: 0,
-        }
-      : evaluateQuestionGate(candidateText, {
-          profile: profileRef.current,
-          isFinalAfterWait:
-            incompleteWaitExtendedRef.current || Boolean(pending.forceFinalize),
-        });
-
-    if (gate.action === "wait_incomplete") {
-      // Speaker paused on a hanging word — keep listening before finalizing
-      incompleteWaitExtendedRef.current = true;
+      if (pauseTriggerTimerRef.current !== null) {
+        window.clearTimeout(pauseTriggerTimerRef.current);
+      }
+      const waitMs = getTurnSilenceWaitMs(text);
       pauseTriggerTimerRef.current = window.setTimeout(() => {
-        if (transcriptAccRef.current.hasContent() || liveTranscriptRef.current || interimTextRef.current) {
-          pendingFinalizeRef.current = {
-            fastMode: pending.fastMode,
-            forceFinalize: true,
-          };
-          commitPendingAnswerIfReady();
+        pauseTriggerTimerRef.current = null;
+        const buffered =
+          transcriptAccRef.current.getDisplayText() ||
+          mergeTranscriptSegments([
+            liveTranscriptRef.current,
+            interimTextRef.current,
+          ]);
+        if (buffered.trim()) {
+          void submitTurn(buffered, "silence", { fromVoiceBuffer: true });
         }
-      }, gate.extraWaitMs || INCOMPLETE_FRAGMENT_EXTRA_WAIT_MS);
-      return;
-    }
-
-    // Flush & clear `currentUtteranceBuffer` immediately BEFORE calling the LLM so
-    // duplicate answers can never fire from a trailing timer or double trigger.
-    transcriptAccRef.current.flushAndReset();
-    currentUtteranceBufferRef.current = "";
-    const targetCardId = liveQaCardIdRef.current;
-    liveQaCardIdRef.current = null;
-    incompleteWaitExtendedRef.current = false;
-    activeQuestionEpochRef.current += 1;
-    orderedChunkTextsRef.current.clear();
-    chunkSeqRef.current = 0;
-    committedTextRef.current = [];
-    liveTranscriptRef.current = "";
-    interimTextRef.current = "";
-    setHasBufferedSpeech(false);
-    speechSessionStartedAtRef.current = 0;
-    speechActiveRef.current = false;
-
-    if (gate.action === "ignore") {
-      const audioSnap = audioDiagRef.current;
-      pushPipelineTrace({
-        id: `stt-blocked-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: formatNow(),
-        source: "voice",
-        audioActive: audioSnap.active,
-        audioMode: audioSnap.modeLabel,
-        audioDbfs: audioSnap.dbfs,
-        audioWarning:
-          audioSnap.signalState === "Clipping"
-            ? "Mic clipping (> -2 dBFS)"
-            : audioSnap.micError,
-        sttMode: lastSttDiagRef.current.mode,
-        rawTranscript: rawCandidateText,
-        cleanedTranscript: gate.cleanedText || candidateText,
-        sttMs: lastSttDiagRef.current.sttMs,
-        wsStatus: audioSnap.wsStatus,
-        wsCloseCode: audioSnap.wsCloseCode,
-        filterStatus: "BLOCKED",
-        filterReason: gate.reason || "ignored",
-        backendHost: getApiBaseUrl() || window.location.origin,
-        serverMs: null,
-        gateMs: null,
-        region: null,
-        llmProvider: null,
-        llmModel: null,
-        httpStatus: null,
-        ttftMs: null,
-        serverTtftMs: null,
-        totalMs: null,
-        status: "blocked",
-        errorMessage: `Question Filter blocked: ${gate.reason}`,
-      });
-      // If the candidate just spoke a declarative answer via Mic/Call+Mic right after an AI answer,
-      // attach it as `candidate_response` on the latest Session History turn (0 new cards, 0 prompts deducted).
-      if (
-        gate.reason === "no_interview_intent" &&
-        gate.cleanedText.split(/\s+/).filter(Boolean).length >= 4 &&
-        selectedAudioInputRef.current !== "system" &&
-        selectedAudioInputRef.current !== "system-loopback" &&
-        activeSessionRecordRef.current &&
-        activeSessionRecordRef.current.turns.length > 0 &&
-        Date.now() - lastTurnAnsweredAtRef.current < 60_000
-      ) {
-        const turns = activeSessionRecordRef.current.turns;
-        const latest = turns[turns.length - 1];
-        latest.candidate_response = latest.candidate_response
-          ? `${latest.candidate_response} ${gate.cleanedText}`.trim()
-          : gate.cleanedText;
-        persistActiveSessionRecord();
-      }
-      // Silently discard casual room chatter / abandoned fragments (0 cards, 0 prompts deducted)
-      if (targetCardId) {
-        setQaList((prev) => prev.filter((q) => q.id !== targetCardId));
-      }
-      return;
-    }
-
-    pendingTraceSeedRef.current = {
-      source: "voice",
-      rawTranscript: rawCandidateText,
-      cleanedTranscript: gate.cleanedText,
-      sttMode: lastSttDiagRef.current.mode,
-      sttMs: lastSttDiagRef.current.sttMs,
-      wsStatus: audioDiagRef.current.wsStatus,
-      wsCloseCode: audioDiagRef.current.wsCloseCode,
-      filterStatus: "PASSED",
-      filterReason: gate.reason || "allowed",
-    };
-
-    // Valid complete interview question: stamp end-of-speech for true E2E latency and stream AI answer immediately
-    speechEndedAtPerfRef.current = performance.now();
-    void askQuestion(gate.cleanedText, pending.fastMode, false, targetCardId);
-  }, [askQuestion, persistActiveSessionRecord, pushPipelineTrace]);
+      }, waitMs);
+    },
+    [submitTurn]
+  );
 
   const transcribeWavBlob = useCallback(
     async (
@@ -2415,6 +2576,7 @@ export function SoftwareOverlay({
         seq: number;
         isFinalFlush: boolean;
         fastMode?: boolean;
+        manualForce?: boolean;
       }
     ) => {
       if (
@@ -2427,9 +2589,19 @@ export function SoftwareOverlay({
 
       // Skip tiny/empty WAV buffers (< 0.4s @ 16kHz 16-bit mono = 44 + 12800 bytes)
       if (wavBlob.size < 44 + 12800) {
-        if (opts.isFinalFlush) {
-          pendingFinalizeRef.current = { fastMode: Boolean(opts.fastMode) };
-          commitPendingAnswerIfReady();
+        if (opts.manualForce) {
+          const buffered =
+            transcriptAccRef.current.getDisplayText() ||
+            mergeTranscriptSegments([
+              liveTranscriptRef.current,
+              interimTextRef.current,
+            ]);
+          if (buffered.trim()) {
+            void submitTurn(buffered, "manual", {
+              fastMode: Boolean(opts.fastMode),
+              fromVoiceBuffer: true,
+            });
+          }
         }
         return;
       }
@@ -2439,8 +2611,12 @@ export function SoftwareOverlay({
         return;
       }
 
-      if (opts.isFinalFlush) {
-        pendingFinalizeRef.current = { fastMode: Boolean(opts.fastMode) };
+      if (opts.manualForce) {
+        pendingFinalizeRef.current = {
+          fastMode: Boolean(opts.fastMode),
+          forceFinalize: true,
+          manualForce: true,
+        };
       }
 
       inFlightChunksRef.current += 1;
@@ -2455,7 +2631,6 @@ export function SoftwareOverlay({
 
       const sttStartedAt = performance.now();
       try {
-        // Send complete self-contained binary .wav Blob (~94KB per 3.5s micro-chunk, well below Vercel 4.5MB limit)
         const resp = await fetch(transcribeUrl, {
           method: "POST",
           headers: {
@@ -2505,7 +2680,10 @@ export function SoftwareOverlay({
           if (cleanedChunk.length > 0) {
             incompleteWaitExtendedRef.current = false;
             orderedChunkTextsRef.current.set(opts.seq, cleanedChunk);
-            rebuildLiveTranscript();
+            const merged = rebuildLiveTranscript();
+            if (merged) {
+              scheduleTurnTimers(merged);
+            }
           }
         }
       } catch (err) {
@@ -2546,17 +2724,33 @@ export function SoftwareOverlay({
         });
       } finally {
         inFlightChunksRef.current = Math.max(0, inFlightChunksRef.current - 1);
-        if (opts.epoch === activeQuestionEpochRef.current && pendingFinalizeRef.current) {
-          commitPendingAnswerIfReady();
+        if (
+          inFlightChunksRef.current === 0 &&
+          opts.epoch === activeQuestionEpochRef.current &&
+          pendingFinalizeRef.current?.manualForce
+        ) {
+          const pendingManual = pendingFinalizeRef.current;
+          pendingFinalizeRef.current = null;
+          const buffered =
+            transcriptAccRef.current.getDisplayText() ||
+            mergeTranscriptSegments([
+              liveTranscriptRef.current,
+              interimTextRef.current,
+            ]);
+          if (buffered.trim()) {
+            void submitTurn(buffered, "manual", {
+              fastMode: pendingManual.fastMode,
+              fromVoiceBuffer: true,
+            });
+          }
         }
       }
     },
-    [commitPendingAnswerIfReady, pushPipelineTrace, rebuildLiveTranscript]
+    [pushPipelineTrace, rebuildLiveTranscript, scheduleTurnTimers, submitTurn]
   );
 
   // Manual instant flush trigger ("Answer Now" / Alt+A & Fast / Alt+X) — immediately
-  // combines `currentUtteranceBuffer` + any active `interimTranscript`, sends it to
-  // `/api/incoming-question` without waiting for `UtteranceEnd`, and clears both buffers.
+  // sends the buffered utterance via submitTurn(..., "manual"), ignoring all auto-wait rules.
   const handleAnswerNow = useCallback(
     (fastMode = false) => {
       if (pauseTriggerTimerRef.current !== null) {
@@ -2571,14 +2765,20 @@ export function SoftwareOverlay({
         flushPcmUtteranceRef.current({ isFinalFlush: true, fastMode });
         return;
       }
-      pendingFinalizeRef.current = {
-        fastMode,
-        forceFinalize: true,
-        manualForce: true,
-      };
-      commitPendingAnswerIfReady();
+      const buffered =
+        transcriptAccRef.current.getDisplayText() ||
+        mergeTranscriptSegments([
+          liveTranscriptRef.current,
+          interimTextRef.current,
+        ]);
+      if (buffered.trim()) {
+        void submitTurn(buffered, "manual", {
+          fastMode,
+          fromVoiceBuffer: true,
+        });
+      }
     },
-    [commitPendingAnswerIfReady]
+    [submitTurn]
   );
 
   // Prominent "Answer Now (Alt+A)" button & global Alt+A hotkey handler
@@ -2598,8 +2798,16 @@ export function SoftwareOverlay({
       speechPcmRef.current.length > 0
     ) {
       handleAnswerNow(false);
+      return;
     }
-  }, [handleAnswerNow]);
+    // If no speech is buffered but the latest card failed, retry it immediately on Alt+A
+    const failedCard = qaListRef.current.find(
+      (q) => q.id !== "system-init" && Boolean(q.error) && !q.isStreaming
+    );
+    if (failedCard?.question) {
+      void submitTurn(failedCard.question, "manual");
+    }
+  }, [handleAnswerNow, submitTurn]);
 
   // Pre-warm /api/incoming-question on speech start (throttled every 8s) so TLS + Groq + serverless are warm before speech ends
   const warmIncomingQuestionEndpoint = useCallback(() => {
@@ -2810,36 +3018,9 @@ export function SoftwareOverlay({
               const display = transcriptAccRef.current.getDisplayText();
               if (display) {
                 syncLivePreviewCard(display);
-              }
-
-              if (
-                transcriptAccRef.current.hasContent() &&
-                maxUtteranceTimerRef.current === null
-              ) {
-                maxUtteranceTimerRef.current = window.setTimeout(() => {
-                  maxUtteranceTimerRef.current = null;
-                  if (transcriptAccRef.current.hasContent()) {
-                    pendingFinalizeRef.current = {
-                      fastMode: false,
-                      forceFinalize: true,
-                    };
-                    commitPendingAnswerIfReady();
-                  }
-                }, MAX_UTTERANCE_DISPATCH_MS);
-              }
-
-              if (pauseTriggerTimerRef.current !== null) {
-                window.clearTimeout(pauseTriggerTimerRef.current);
-              }
-              if (transcriptAccRef.current.hasContent()) {
-                const waitMs = getTurnSilenceWaitMs(display);
-                pauseTriggerTimerRef.current = window.setTimeout(() => {
-                  pendingFinalizeRef.current = {
-                    fastMode: false,
-                    forceFinalize: true,
-                  };
-                  commitPendingAnswerIfReady();
-                }, waitMs);
+                if (cleanedFinal || cleanedInterim) {
+                  scheduleTurnTimers(display);
+                }
               }
             };
 
@@ -2937,6 +3118,7 @@ export function SoftwareOverlay({
               const targetWsUrl =
                 attempt > 0 && cfg.fallbackWsUrl ? cfg.fallbackWsUrl : cfg.wsUrl;
               activeModel = targetWsUrl.includes("model=nova-2") ? "nova-2" : "nova-3";
+              console.log(`[Crackpilot STT] Final Deepgram URL: ${targetWsUrl}`);
               ws = new WebSocket(targetWsUrl, ["bearer", cfg.token]);
             } else if (cfg.mode === "proxy" && cfg.wsPath) {
               const httpBase = apiUrl(cfg.wsPath);
@@ -2944,6 +3126,9 @@ export function SoftwareOverlay({
                 ? httpBase
                 : `${window.location.origin}${httpBase.startsWith("/") ? httpBase : `/${httpBase}`}`;
               const proxyWsUrl = absHttp.replace(/^http/i, "ws");
+              console.log(
+                `[Crackpilot STT] Final Deepgram Proxy URL: ${proxyWsUrl} (upstream=${cfg.wsUrl || "nova-3"})`
+              );
               ws = new WebSocket(proxyWsUrl);
             }
 
@@ -3076,58 +3261,15 @@ export function SoftwareOverlay({
                   };
                 }
 
-                // 30-second safety cap from first spoken word of an utterance
-                if (
-                  transcriptAccRef.current.hasContent() &&
-                  maxUtteranceTimerRef.current === null
-                ) {
-                  maxUtteranceTimerRef.current = window.setTimeout(() => {
-                    maxUtteranceTimerRef.current = null;
-                    if (transcriptAccRef.current.hasContent()) {
-                      dgUtteranceStartedAtRef.current = 0;
-                      pendingFinalizeRef.current = {
-                        fastMode: false,
-                        forceFinalize: true,
-                      };
-                      commitPendingAnswerIfReady();
-                    }
-                  }, MAX_UTTERANCE_DISPATCH_MS);
-                }
-
-                if (result.shouldFinalizeNow) {
-                  dgUtteranceStartedAtRef.current = 0;
+                // Deepgram is_final, speech_final, and UtteranceEnd ONLY add text to the buffer
+                // and restart our own silence timer (1.8s / 4.0s) + 35s max-length timer.
+                if (result.silenceTimerActionMs === -1) {
                   if (pauseTriggerTimerRef.current !== null) {
                     window.clearTimeout(pauseTriggerTimerRef.current);
                     pauseTriggerTimerRef.current = null;
                   }
-                  if (maxUtteranceTimerRef.current !== null) {
-                    window.clearTimeout(maxUtteranceTimerRef.current);
-                    maxUtteranceTimerRef.current = null;
-                  }
-                  pendingFinalizeRef.current = {
-                    fastMode: false,
-                    forceFinalize: true,
-                  };
-                  commitPendingAnswerIfReady();
-                } else if (result.silenceTimerActionMs === -1) {
-                  if (pauseTriggerTimerRef.current !== null) {
-                    window.clearTimeout(pauseTriggerTimerRef.current);
-                    pauseTriggerTimerRef.current = null;
-                  }
-                } else if (result.silenceTimerActionMs > 0) {
-                  if (pauseTriggerTimerRef.current !== null) {
-                    window.clearTimeout(pauseTriggerTimerRef.current);
-                  }
-                  pauseTriggerTimerRef.current = window.setTimeout(() => {
-                    if (transcriptAccRef.current.hasContent()) {
-                      dgUtteranceStartedAtRef.current = 0;
-                      pendingFinalizeRef.current = {
-                        fastMode: false,
-                        forceFinalize: true,
-                      };
-                      commitPendingAnswerIfReady();
-                    }
-                  }, result.silenceTimerActionMs);
+                } else if (result.silenceTimerActionMs > 0 && result.displayText) {
+                  scheduleTurnTimers(result.displayText);
                 }
               } catch {
                 // Ignore non-JSON frames
@@ -3192,9 +3334,9 @@ export function SoftwareOverlay({
           }
         };
 
-        // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
-        // Dispatch after 250ms silence or 1.5s hard utterance cap so questions finalize immediately.
-        const FALLBACK_PAUSE_MS = 250;
+        // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable).
+        // Transcribes chunks into the shared turn buffer; NEVER submits directly on short pauses.
+        const FALLBACK_PAUSE_MS = 1800;
         const FALLBACK_MAX_UTTERANCE_MS = MAX_UTTERANCE_DISPATCH_MS;
 
         const maxPreRollFrames = Math.max(
@@ -3224,8 +3366,18 @@ export function SoftwareOverlay({
 
           if (dgWsActiveRef.current || recognitionWorkingRef.current) {
             if (isFinalFlush) {
-              pendingFinalizeRef.current = { fastMode };
-              commitPendingAnswerIfReady();
+              const buffered =
+                transcriptAccRef.current.getDisplayText() ||
+                mergeTranscriptSegments([
+                  liveTranscriptRef.current,
+                  interimTextRef.current,
+                ]);
+              if (buffered.trim()) {
+                void submitTurn(buffered, "manual", {
+                  fastMode,
+                  fromVoiceBuffer: true,
+                });
+              }
             }
             return;
           }
@@ -3243,8 +3395,18 @@ export function SoftwareOverlay({
 
           if (!encoded) {
             if (isFinalFlush) {
-              pendingFinalizeRef.current = { fastMode };
-              commitPendingAnswerIfReady();
+              const buffered =
+                transcriptAccRef.current.getDisplayText() ||
+                mergeTranscriptSegments([
+                  liveTranscriptRef.current,
+                  interimTextRef.current,
+                ]);
+              if (buffered.trim()) {
+                void submitTurn(buffered, "manual", {
+                  fastMode,
+                  fromVoiceBuffer: true,
+                });
+              }
             }
             return;
           }
@@ -3254,6 +3416,7 @@ export function SoftwareOverlay({
             seq,
             isFinalFlush,
             fastMode,
+            manualForce: isFinalFlush,
           });
         };
 
@@ -3468,7 +3631,7 @@ export function SoftwareOverlay({
             const chunkMs = now - chunkStartedAtRef.current;
 
             if (silenceMs >= FALLBACK_PAUSE_MS) {
-              flushSpeechToWav({ isFinalFlush: true, fastMode: false });
+              flushSpeechToWav({ isFinalFlush: false, fastMode: false });
             } else if (chunkMs >= FALLBACK_MAX_UTTERANCE_MS) {
               flushSpeechToWav({ isFinalFlush: false, fastMode: false });
             }
@@ -3493,7 +3656,8 @@ export function SoftwareOverlay({
       }
     },
     [
-      commitPendingAnswerIfReady,
+      scheduleTurnTimers,
+      submitTurn,
       syncLivePreviewCard,
       transcribeWavBlob,
       warmIncomingQuestionEndpoint,
@@ -4031,13 +4195,13 @@ export function SoftwareOverlay({
     if (questionInput.trim()) {
       const text = questionInput.trim();
       setQuestionInput("");
-      await askQuestion(text, true);
+      await submitTurn(text, "manual", { fastMode: true });
       return;
     }
 
     const lastRealQa = qaListRef.current.find((q) => q.id !== "system-init");
     if (lastRealQa && !isListeningRef.current) {
-      await askQuestion(lastRealQa.question, true);
+      await submitTurn(lastRealQa.question, "manual", { fastMode: true });
       return;
     }
 
@@ -4045,10 +4209,10 @@ export function SoftwareOverlay({
       await startSelectedAudioSource(selectedAudioInputRef.current);
     }
   }, [
-    askQuestion,
     handleAnswerNow,
     questionInput,
     startSelectedAudioSource,
+    submitTurn,
   ]);
 
   // Reconnect (Alt+R) / Sync Quota — upgrade any legacy 5-limit quota to 100 & pull latest live deployment cleanly
@@ -4099,7 +4263,11 @@ export function SoftwareOverlay({
     }
 
     const secs = glitchDurationRef.current;
-    if (abortRef.current) abortRef.current.abort();
+    for (const ctrl of activeControllersRef.current) {
+      ctrl.abort();
+    }
+    activeControllersRef.current.clear();
+    abortRef.current = null;
     if (sseRef.current) {
       sseRef.current.close();
       sseRef.current = null;
@@ -4156,10 +4324,11 @@ export function SoftwareOverlay({
         sseRef.current.close();
         sseRef.current = null;
       }
-      if (abortRef.current) {
-        abortRef.current.abort();
-        abortRef.current = null;
+      for (const ctrl of activeControllersRef.current) {
+        ctrl.abort();
       }
+      activeControllersRef.current.clear();
+      abortRef.current = null;
       setQaList((prev) =>
         prev.map((q) => {
           if (q.id === "system-init") {
@@ -4502,7 +4671,11 @@ export function SoftwareOverlay({
       stopAudioListening();
       stopScreenStream();
       sseRef.current?.close();
-      abortRef.current?.abort();
+      for (const ctrl of activeControllersRef.current) {
+        ctrl.abort();
+      }
+      activeControllersRef.current.clear();
+      abortRef.current = null;
       if (glitchTimerRef.current !== null) {
         window.clearInterval(glitchTimerRef.current);
       }
@@ -4570,7 +4743,7 @@ export function SoftwareOverlay({
       return;
     }
     setQuestionInput("");
-    void askQuestion(text, false, true);
+    void submitTurn(text, "manual", { allowWhenPaused: true });
   };
 
   const updateInlineProfile = (patch: Partial<TargetProfile>) => {
@@ -4932,7 +5105,7 @@ export function SoftwareOverlay({
                     type="button"
                     onClick={() => {
                       setShowContextPanel(false);
-                      void askQuestion(q.text);
+                      void submitTurn(q.text, "manual");
                     }}
                     className="rounded border border-slate-700/80 bg-[#141f36] px-2 py-0.5 text-[11px] text-slate-200 hover:border-sky-400/60 hover:text-white transition-colors cursor-pointer"
                   >
@@ -4960,7 +5133,7 @@ export function SoftwareOverlay({
             onQuickTest={
               isSessionLive
                 ? (qText) => {
-                    void askQuestion(qText, false, true);
+                    void submitTurn(qText, "manual", { allowWhenPaused: true });
                   }
                 : undefined
             }

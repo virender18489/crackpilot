@@ -34,6 +34,7 @@ import {
   isOffTopicHouseholdQuestion,
   shouldBackendIgnoreTranscript,
 } from "../src/lib/questionFilter.ts";
+import { shouldWaitForMoreSpeech } from "../src/lib/transcriptionPipeline.ts";
 import type { ActiveProblemContext } from "../src/types.ts";
 import {
   appLog,
@@ -90,6 +91,7 @@ interface AnswerBody {
   history?: Array<{ question: string; answer: string }>;
   knowledgeEntries?: MatchableKnowledgeEntry[];
   force?: boolean;
+  preferGroqOnly?: boolean;
 }
 
 const DUPLICATE_QUESTION_WINDOW_MS = 5000;
@@ -378,6 +380,13 @@ export default async function handler(
     ip;
 
   if (!normalizedImage) {
+    if (!body.force && shouldWaitForMoreSpeech(cleanQuestion || rawQuestion, 6)) {
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ status: "wait" }));
+      return;
+    }
+
     const backendGate = shouldBackendIgnoreTranscript(cleanQuestion, profileCtx);
     if (backendGate.ignored) {
       res.statusCode = 200;
@@ -795,7 +804,7 @@ export default async function handler(
 
     // Pipeline A (Priority 1 - Primary Engine): Anthropic Claude Messages API
     // Instant <50ms failover into Groq if HTTP 400/401/404/429/5xx or >2500ms first-token latency.
-    if (anthropicPool.hasKeys() && !emit.signal.aborted) {
+    if (!body.preferGroqOnly && anthropicPool.hasKeys() && !emit.signal.aborted) {
       try {
         const { model, emittedChars } = await streamAnthropicChatCompletion({
           systemPrompt,

@@ -27,7 +27,9 @@ import {
   DEEPGRAM_KEEPALIVE_INTERVAL_MS,
   DEEPGRAM_UTTERANCE_END_MS,
   MAX_UTTERANCE_DISPATCH_MS,
+  MIN_AUTO_SEND_WORDS,
   TranscriptAccumulator,
+  countMeaningfulWords,
 } from "../src/lib/transcriptionPipeline.ts";
 import {
   buildDsaFollowUpSystemPrompt,
@@ -200,6 +202,7 @@ export function attachLiveQaWebSocketServer(
       if (closedByClient) return;
       clearUpstreamKeepAlive();
       const dgUrl = buildDeepgramLiveWsUrl(lang, model);
+      console.log(`[Deepgram Proxy] Final Deepgram URL: ${dgUrl}`);
       const ws = new WebSocket(dgUrl, {
         headers: {
           Authorization: `Token ${dgKey}`,
@@ -340,7 +343,7 @@ export function attachLiveQaWebSocketServer(
       }
 
       let closed = false;
-      let currentGroqAbort: AbortController | null = null;
+      const activeGroqControllers = new Set<AbortController>();
       const conversationHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
 
       const streamGroqAnswer = async (questionText: string, speechEndedAt: number) => {
@@ -348,11 +351,9 @@ export function attachLiveQaWebSocketServer(
         const trimmed = sanitizePhoneticQuestion(questionText.trim(), activeProfile);
         if (!trimmed || closed) return;
 
-        if (currentGroqAbort) {
-          currentGroqAbort.abort();
-        }
+        // Let any already-running turn finish cleanly; never abort in-flight requests
         const abortController = new AbortController();
-        currentGroqAbort = abortController;
+        activeGroqControllers.add(abortController);
 
         const turnId = `dg-${crypto.randomBytes(4).toString("hex")}`;
         sendJson(clientWs, {
@@ -473,6 +474,7 @@ export function attachLiveQaWebSocketServer(
           }
         }
 
+        activeGroqControllers.delete(abortController);
         if (closed || abortController.signal.aborted) return;
 
         if (fullAnswer.trim()) {
@@ -489,7 +491,7 @@ export function attachLiveQaWebSocketServer(
 
         sendJson(clientWs, {
           type: "error",
-          message: "Answer engine is temporarily busy. Please try again.",
+          message: "Couldn't get an answer, press Alt+A to retry",
         });
       };
 
@@ -516,22 +518,36 @@ export function attachLiveQaWebSocketServer(
         }
       };
 
-      const finalizeLiveQuestion = () => {
-        clearTurnTimers();
-        const rawQuestion = transcriptAcc.flushAndReset();
-        const completeQuestion = sanitizePhoneticQuestion(
-          rawQuestion,
+      type SubmitTurnReason = "silence" | "manual" | "max-length";
+
+      const submitTurn = (text: string, reason: SubmitTurnReason, openMs: number) => {
+        const cleaned = sanitizePhoneticQuestion(
+          (text || "").trim(),
           contextProvider?.getProfile()
         );
-        if (!completeQuestion || shouldBackendIgnoreTranscript(completeQuestion).ignored) return;
+        if (!cleaned) return;
+        const wordCount = countMeaningfulWords(cleaned);
+        if (reason !== "manual" && wordCount < MIN_AUTO_SEND_WORDS) {
+          return;
+        }
+        if (reason !== "manual" && shouldBackendIgnoreTranscript(cleaned).ignored) {
+          return;
+        }
+        clearTurnTimers();
+        transcriptAcc.reset();
+        console.log("[LiveQA submitTurn]", {
+          reason,
+          openMs,
+          text: cleaned,
+        });
         sendJson(clientWs, {
           type: "transcript",
-          text: completeQuestion,
+          text: cleaned,
           isFinal: true,
           speechFinal: true,
           speechEndedAt: Date.now(),
         });
-        void streamGroqAnswer(completeQuestion, Date.now());
+        void streamGroqAnswer(cleaned, Date.now());
       };
 
       // KeepAlive heartbeat every 5 seconds so Deepgram stays open during silent interview pauses
@@ -544,6 +560,7 @@ export function attachLiveQaWebSocketServer(
       const connectPipelineADeepgram = (model: "nova-3" | "nova-2") => {
         if (closed) return;
         const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en", model);
+        console.log(`[LiveQA Pipeline A] Final Deepgram URL: ${dynamicDgWsUrl}`);
         const ws = new WebSocket(dynamicDgWsUrl, {
           headers: {
             Authorization: `Token ${dgKey}`,
@@ -605,20 +622,26 @@ export function attachLiveQaWebSocketServer(
               maxTurnCapTimer = setTimeout(() => {
                 maxTurnCapTimer = null;
                 if (!closed && transcriptAcc.hasContent()) {
-                  finalizeLiveQuestion();
+                  submitTurn(
+                    transcriptAcc.getDisplayText(),
+                    "max-length",
+                    transcriptAcc.getElapsedMs()
+                  );
                 }
               }, MAX_UTTERANCE_DISPATCH_MS);
             }
 
-            if (result.shouldFinalizeNow) {
-              finalizeLiveQuestion();
-            } else if (result.silenceTimerActionMs === -1) {
+            if (result.silenceTimerActionMs === -1) {
               clearSilenceTimer();
             } else if (result.silenceTimerActionMs > 0) {
               clearSilenceTimer();
               silenceTriggerTimer = setTimeout(() => {
-                if (!closed) {
-                  finalizeLiveQuestion();
+                if (!closed && transcriptAcc.hasContent()) {
+                  submitTurn(
+                    transcriptAcc.getDisplayText(),
+                    "silence",
+                    transcriptAcc.getElapsedMs()
+                  );
                 }
               }, result.silenceTimerActionMs);
             }
@@ -676,21 +699,16 @@ export function attachLiveQaWebSocketServer(
       };
 
       activeTextSender = (text: string) => {
-        clearTurnTimers();
-        transcriptAcc.reset();
-        sendJson(clientWs, {
-          type: "transcript",
-          text,
-          isFinal: true,
-          speechFinal: true,
-          speechEndedAt: Date.now(),
-        });
-        void streamGroqAnswer(text, Date.now());
+        submitTurn(text, "manual", transcriptAcc.getElapsedMs());
       };
 
       activeForceAnswer = () => {
         if (!closed && transcriptAcc.hasContent()) {
-          finalizeLiveQuestion();
+          submitTurn(
+            transcriptAcc.getDisplayText(),
+            "manual",
+            transcriptAcc.getElapsedMs()
+          );
         }
       };
 
@@ -699,10 +717,10 @@ export function attachLiveQaWebSocketServer(
         activeForceAnswer = null;
         clearTurnTimers();
         clearInterval(keepAliveTimer);
-        if (currentGroqAbort) {
-          currentGroqAbort.abort();
-          currentGroqAbort = null;
+        for (const ctrl of activeGroqControllers) {
+          ctrl.abort();
         }
+        activeGroqControllers.clear();
         try {
           if (dgWs) {
             if (dgWs.readyState === WebSocket.OPEN) {

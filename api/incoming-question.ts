@@ -1,12 +1,34 @@
 import type { IncomingMessage, ServerResponse } from "http";
 import { warmGroqConnection } from "../server/groqHelper.ts";
 import { applySecurityHeaders } from "../server/securityOps.ts";
+import { shouldWaitForMoreSpeech } from "../src/lib/transcriptionPipeline.ts";
 import { isFirebaseConfigured, pingFirestore } from "./_firebase.ts";
 import answerHandler from "./answer.ts";
 import { ensureKeepAliveHttpPool } from "./utils/hotPathCache.ts";
 import { getAnthropicKeyPool, getGroqKeyPool } from "./utils/keyPool.ts";
 
 ensureKeepAliveHttpPool();
+
+async function readIncomingJsonBody(
+  req: IncomingMessage
+): Promise<Record<string, unknown> | null> {
+  const reqWithBody = req as IncomingMessage & { body?: unknown };
+  if (reqWithBody.body && typeof reqWithBody.body === "object") {
+    return reqWithBody.body as Record<string, unknown>;
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    reqWithBody.body = {};
+    return {};
+  }
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  reqWithBody.body = parsed;
+  return parsed;
+}
 
 export default async function handler(
   req: IncomingMessage,
@@ -15,7 +37,10 @@ export default async function handler(
   applySecurityHeaders(req, res);
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+  res.setHeader(
+    "Access-Control-Allow-Headers",
+    "Content-Type,Authorization,X-Crackpilot-Session-Id"
+  );
 
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
@@ -47,6 +72,28 @@ export default async function handler(
       })
     );
     return;
+  }
+
+  // Server-side safety check before generating an answer:
+  // If text is under 6 words OR setup-only with no question (unless forced/image),
+  // return { status: "wait" } with no answer so the client keeps listening.
+  if (req.method === "POST") {
+    try {
+      const body = await readIncomingJsonBody(req);
+      if (body && !body.force && !body.image && !body.imageBase64) {
+        const questionText =
+          typeof body.question === "string" ? body.question.trim() : "";
+        if (questionText && shouldWaitForMoreSpeech(questionText, 6)) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json");
+          res.setHeader("Cache-Control", "no-store");
+          res.end(JSON.stringify({ status: "wait" }));
+          return;
+        }
+      }
+    } catch {
+      // Let answerHandler return standard 400 Invalid JSON error
+    }
   }
 
   // Stream real-time SSE tokens directly for both voice and typed questions
