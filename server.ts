@@ -5134,7 +5134,7 @@ async function startServer() {
       return;
     }
 
-    const wsUrl = buildDeepgramLiveWsUrl("en-IN", "nova-3");
+    const wsUrl = buildDeepgramLiveWsUrl("en", "nova-3");
     const fallbackWsUrl = buildDeepgramLiveWsUrl("en", "nova-2");
 
     const orderedKeys = deepgramPool.getOrderedKeys();

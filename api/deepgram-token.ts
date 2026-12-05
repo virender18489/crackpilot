@@ -61,7 +61,7 @@ export default async function handler(
         mode: "bearer",
         token: grant.accessToken,
         expiresIn: grant.expiresIn,
-        wsUrl: buildDeepgramLiveWsUrl("en-IN", "nova-3"),
+        wsUrl: buildDeepgramLiveWsUrl("en", "nova-3"),
         fallbackWsUrl: buildDeepgramLiveWsUrl("en", "nova-2"),
       })
     );

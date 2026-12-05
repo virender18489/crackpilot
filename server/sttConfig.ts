@@ -26,7 +26,7 @@ function getFileExtension(mimeType: string): string {
 }
 
 export function buildDeepgramListenUrl(
-  langCode: "en-IN" | "en" = "en-IN",
+  langCode: "en" | "en-IN" = "en",
   model: "nova-3" | "nova-2" = "nova-3"
 ): string {
   const params = new URLSearchParams();
@@ -38,7 +38,7 @@ export function buildDeepgramListenUrl(
 }
 
 export function buildDeepgramLiveWsUrl(
-  langCode: "en-IN" | "en" = "en-IN",
+  langCode: "en" | "en-IN" = "en",
   model: "nova-3" | "nova-2" = "nova-3"
 ): string {
   const params = new URLSearchParams();
@@ -111,10 +111,8 @@ export async function transcribeWithDeepgramEnglish(
   apiKey: string,
   profile?: SttProfileContext
 ): Promise<{ text: string; language: string; model: "nova-3" | "nova-2" }> {
-  const attempts: Array<{ lang: "en-IN" | "en"; model: "nova-3" | "nova-2" }> = [
-    { lang: "en-IN", model: "nova-3" },
+  const attempts: Array<{ lang: "en"; model: "nova-3" | "nova-2" }> = [
     { lang: "en", model: "nova-3" },
-    { lang: "en-IN", model: "nova-2" },
     { lang: "en", model: "nova-2" },
   ];
 
@@ -132,6 +130,9 @@ export async function transcribeWithDeepgramEnglish(
     });
 
     if (dgRes.ok) {
+      console.log(
+        `[Deepgram REST] Transcribed using model=${attempt.model} language=${attempt.lang}`
+      );
       const dgJson = (await dgRes.json()) as {
         results?: {
           channels?: Array<{
@@ -154,9 +155,14 @@ export async function transcribeWithDeepgramEnglish(
       `Deepgram ${attempt.model} (${attempt.lang}) error (${dgRes.status}): ${errBody.slice(0, 180)}`
     );
 
-    if (dgRes.status !== 400 && dgRes.status !== 403 && dgRes.status !== 404) {
-      throw lastErr;
+    if (attempt.model === "nova-3") {
+      console.warn(
+        `[Deepgram REST] nova-3 failed (${dgRes.status}), retrying once with nova-2`
+      );
+      continue;
     }
+
+    throw lastErr;
   }
 
   throw lastErr;

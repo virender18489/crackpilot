@@ -470,7 +470,6 @@ const CORE_TECHNICAL_TERMS = new Set([
   "usecontext",
   "usereducer",
   "redux",
-  "zustand",
   "context",
   "props",
   "state",

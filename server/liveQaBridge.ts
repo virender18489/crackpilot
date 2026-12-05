@@ -196,7 +196,7 @@ export function attachLiveQaWebSocketServer(
       }
     };
 
-    const connectUpstream = (lang: "en-IN" | "en", model: "nova-3" | "nova-2") => {
+    const connectUpstream = (lang: "en" | "en-IN", model: "nova-3" | "nova-2") => {
       if (closedByClient) return;
       clearUpstreamKeepAlive();
       const dgUrl = buildDeepgramLiveWsUrl(lang, model);
@@ -206,12 +206,17 @@ export function attachLiveQaWebSocketServer(
         },
       });
       upstream = ws;
+      let opened = false;
 
       ws.on("open", () => {
+        opened = true;
         if (closedByClient) {
           ws.close();
           return;
         }
+        console.log(
+          `[Deepgram Proxy] Connected using model=${model} language=${lang}`
+        );
         clearUpstreamKeepAlive();
         upstreamKeepAliveTimer = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
@@ -242,16 +247,22 @@ export function attachLiveQaWebSocketServer(
 
       ws.on("error", () => {
         clearUpstreamKeepAlive();
-        if (!triedFallbackModel && !closedByClient) {
+        if (!opened && !triedFallbackModel && !closedByClient) {
           triedFallbackModel = true;
+          console.warn(
+            "[Deepgram Proxy] nova-3 connection failed, retrying once with nova-2"
+          );
           connectUpstream("en", "nova-2");
         }
       });
 
       ws.on("close", (code) => {
         clearUpstreamKeepAlive();
-        if (!triedFallbackModel && !closedByClient && code !== 1000) {
+        if (!opened && !triedFallbackModel && !closedByClient && code !== 1000) {
           triedFallbackModel = true;
+          console.warn(
+            `[Deepgram Proxy] nova-3 closed (${code}) before open, retrying once with nova-2`
+          );
           connectUpstream("en", "nova-2");
           return;
         }
@@ -261,7 +272,7 @@ export function attachLiveQaWebSocketServer(
       });
     };
 
-    connectUpstream("en-IN", "nova-3");
+    connectUpstream("en", "nova-3");
 
     clientWs.on("message", (data, isBinary) => {
       if (upstream && upstream.readyState === WebSocket.OPEN) {
@@ -482,12 +493,9 @@ export function attachLiveQaWebSocketServer(
         });
       };
 
-      const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en-IN", "nova-3");
-      const dgWs = new WebSocket(dynamicDgWsUrl, {
-        headers: {
-          Authorization: `Token ${dgKey}`,
-        },
-      });
+      let dgWs: WebSocket | null = null;
+      let triedFallbackModel = false;
+      const pendingAudio: Buffer[] = [];
 
       const transcriptAcc = new TranscriptAccumulator();
       let silenceTriggerTimer: NodeJS.Timeout | null = null;
@@ -528,101 +536,142 @@ export function attachLiveQaWebSocketServer(
 
       // KeepAlive heartbeat every 5 seconds so Deepgram stays open during silent interview pauses
       const keepAliveTimer = setInterval(() => {
-        if (dgWs.readyState === WebSocket.OPEN) {
+        if (dgWs && dgWs.readyState === WebSocket.OPEN) {
           dgWs.send(JSON.stringify({ type: "KeepAlive" }));
         }
       }, DEEPGRAM_KEEPALIVE_INTERVAL_MS);
 
-      dgWs.on("open", () => {
-        if (closed) {
-          dgWs.close();
-          return;
-        }
-        void (async () => {
-          const activeModel = groqKey
-            ? await resolveActiveGroqChatModel(groqKey).catch(() => DEFAULT_GROQ_CHAT_MODEL)
-            : "gemini-2.5-flash";
-          if (closed) return;
-          sendJson(clientWs, {
-            type: "ready",
-            pipeline: "deepgram-groq",
-            modelInfo: `Deepgram Nova-3 (endpointing=${DEEPGRAM_ENDPOINTING_MS}ms, utterance_end=${DEEPGRAM_UTTERANCE_END_MS}ms) → ${groqKey ? `Groq ${activeModel}` : activeModel}`,
-          });
-        })();
-      });
-
-      dgWs.on("message", (raw) => {
+      const connectPipelineADeepgram = (model: "nova-3" | "nova-2") => {
         if (closed) return;
-        try {
-          const msg = JSON.parse(raw.toString()) as {
-            type?: string;
-            is_final?: boolean;
-            speech_final?: boolean;
-            channel?: { alternatives?: Array<{ transcript?: string }> };
-          };
-
-          const result = transcriptAcc.ingestDeepgramEvent(msg, Date.now(), {
-            fastCompleteTrigger: true,
-          });
-
-          if (result.didUpdate && result.displayText) {
-            sendJson(clientWs, {
-              type: "transcript",
-              text: result.displayText,
-              isFinal: Boolean(msg.is_final),
-              speechFinal: false,
-            });
-          }
-
-          if (transcriptAcc.hasContent() && maxTurnCapTimer === null) {
-            maxTurnCapTimer = setTimeout(() => {
-              maxTurnCapTimer = null;
-              if (!closed && transcriptAcc.hasContent()) {
-                finalizeLiveQuestion();
-              }
-            }, MAX_UTTERANCE_DISPATCH_MS);
-          }
-
-          if (result.shouldFinalizeNow) {
-            finalizeLiveQuestion();
-          } else if (result.silenceTimerActionMs === -1) {
-            clearSilenceTimer();
-          } else if (result.silenceTimerActionMs > 0) {
-            clearSilenceTimer();
-            silenceTriggerTimer = setTimeout(() => {
-              if (!closed) {
-                finalizeLiveQuestion();
-              }
-            }, result.silenceTimerActionMs);
-          }
-        } catch (err) {
-          console.error("[LiveQA Pipeline A - Deepgram parse]", err);
-        }
-      });
-
-      dgWs.on("error", (err) => {
-        clearTurnTimers();
-        console.error("[LiveQA Pipeline A - Deepgram WS error]:", err.message);
-        sendJson(clientWs, {
-          type: "error",
-          message: `Deepgram connection failed: ${err.message}. Verify your DEEPGRAM_API_KEY.`,
+        const dynamicDgWsUrl = buildDeepgramLiveWsUrl("en", model);
+        const ws = new WebSocket(dynamicDgWsUrl, {
+          headers: {
+            Authorization: `Token ${dgKey}`,
+          },
         });
-      });
+        dgWs = ws;
+        let opened = false;
 
-      dgWs.on("close", (code, reason) => {
-        clearTurnTimers();
-        if (!closed && code !== 1000) {
-          const reasonStr = reason?.toString() || `code ${code}`;
+        ws.on("open", () => {
+          opened = true;
+          if (closed) {
+            ws.close();
+            return;
+          }
+          console.log(
+            `[LiveQA Pipeline A] Deepgram connected using model=${model} language=en`
+          );
+          while (pendingAudio.length > 0 && ws.readyState === WebSocket.OPEN) {
+            const buf = pendingAudio.shift();
+            if (buf) ws.send(buf);
+          }
+          void (async () => {
+            const activeModel = groqKey
+              ? await resolveActiveGroqChatModel(groqKey).catch(() => DEFAULT_GROQ_CHAT_MODEL)
+              : "gemini-2.5-flash";
+            if (closed) return;
+            sendJson(clientWs, {
+              type: "ready",
+              pipeline: "deepgram-groq",
+              modelInfo: `Deepgram ${model} (endpointing=${DEEPGRAM_ENDPOINTING_MS}ms, utterance_end=${DEEPGRAM_UTTERANCE_END_MS}ms) → ${groqKey ? `Groq ${activeModel}` : activeModel}`,
+            });
+          })();
+        });
+
+        ws.on("message", (raw) => {
+          if (closed) return;
+          try {
+            const msg = JSON.parse(raw.toString()) as {
+              type?: string;
+              is_final?: boolean;
+              speech_final?: boolean;
+              channel?: { alternatives?: Array<{ transcript?: string }> };
+            };
+
+            const result = transcriptAcc.ingestDeepgramEvent(msg, Date.now(), {
+              fastCompleteTrigger: true,
+            });
+
+            if (result.didUpdate && result.displayText) {
+              sendJson(clientWs, {
+                type: "transcript",
+                text: result.displayText,
+                isFinal: Boolean(msg.is_final),
+                speechFinal: false,
+              });
+            }
+
+            if (transcriptAcc.hasContent() && maxTurnCapTimer === null) {
+              maxTurnCapTimer = setTimeout(() => {
+                maxTurnCapTimer = null;
+                if (!closed && transcriptAcc.hasContent()) {
+                  finalizeLiveQuestion();
+                }
+              }, MAX_UTTERANCE_DISPATCH_MS);
+            }
+
+            if (result.shouldFinalizeNow) {
+              finalizeLiveQuestion();
+            } else if (result.silenceTimerActionMs === -1) {
+              clearSilenceTimer();
+            } else if (result.silenceTimerActionMs > 0) {
+              clearSilenceTimer();
+              silenceTriggerTimer = setTimeout(() => {
+                if (!closed) {
+                  finalizeLiveQuestion();
+                }
+              }, result.silenceTimerActionMs);
+            }
+          } catch (err) {
+            console.error("[LiveQA Pipeline A - Deepgram parse]", err);
+          }
+        });
+
+        ws.on("error", (err) => {
+          clearTurnTimers();
+          if (!opened && !triedFallbackModel && !closed) {
+            triedFallbackModel = true;
+            console.warn(
+              `[LiveQA Pipeline A] Deepgram nova-3 failed (${err.message}), retrying once with nova-2`
+            );
+            connectPipelineADeepgram("nova-2");
+            return;
+          }
+          console.error("[LiveQA Pipeline A - Deepgram WS error]:", err.message);
           sendJson(clientWs, {
             type: "error",
-            message: `Deepgram stream closed (${reasonStr}).`,
+            message: `Deepgram connection failed: ${err.message}. Verify your DEEPGRAM_API_KEY.`,
           });
-        }
-      });
+        });
+
+        ws.on("close", (code, reason) => {
+          clearTurnTimers();
+          if (!opened && !triedFallbackModel && !closed && code !== 1000) {
+            triedFallbackModel = true;
+            console.warn(
+              `[LiveQA Pipeline A] Deepgram nova-3 closed (${code}) before open, retrying once with nova-2`
+            );
+            connectPipelineADeepgram("nova-2");
+            return;
+          }
+          if (!closed && code !== 1000) {
+            const reasonStr = reason?.toString() || `code ${code}`;
+            sendJson(clientWs, {
+              type: "error",
+              message: `Deepgram stream closed (${reasonStr}).`,
+            });
+          }
+        });
+      };
+
+      connectPipelineADeepgram("nova-3");
 
       activeAudioSender = (pcmBase64: string) => {
-        if (dgWs.readyState === WebSocket.OPEN) {
-          dgWs.send(Buffer.from(pcmBase64, "base64"));
+        const buf = Buffer.from(pcmBase64, "base64");
+        if (dgWs && dgWs.readyState === WebSocket.OPEN) {
+          dgWs.send(buf);
+        } else if (!closed && pendingAudio.length < 40) {
+          pendingAudio.push(buf);
         }
       };
 
@@ -655,10 +704,12 @@ export function attachLiveQaWebSocketServer(
           currentGroqAbort = null;
         }
         try {
-          if (dgWs.readyState === WebSocket.OPEN) {
-            dgWs.send(JSON.stringify({ type: "CloseStream" }));
+          if (dgWs) {
+            if (dgWs.readyState === WebSocket.OPEN) {
+              dgWs.send(JSON.stringify({ type: "CloseStream" }));
+            }
+            dgWs.close();
           }
-          dgWs.close();
         } catch {
           // Ignore close errors
         }

@@ -18,8 +18,8 @@ import {
   isBackgroundNoiseFiller,
 } from "./questionFilter.ts";
 
-export const DEEPGRAM_ENDPOINTING_MS = 850;
-export const DEEPGRAM_UTTERANCE_END_MS = 1400;
+export const DEEPGRAM_ENDPOINTING_MS = 600;
+export const DEEPGRAM_UTTERANCE_END_MS = 1150;
 export const DEEPGRAM_KEEPALIVE_INTERVAL_MS = 5000;
 export const TURN_WAIT_WITH_QUESTION_MS = 1600;
 export const TURN_WAIT_NO_QUESTION_MS = 3800;
@@ -37,7 +37,7 @@ const QUESTION_OR_REQUEST_RE =
 
 /**
  * Returns true when the turn buffer contains a question or request
- * (question/request keywords OR ends with "?").
+ * (question/request words OR ends with "?").
  */
 export function hasQuestionOrRequest(text: string): boolean {
   const trimmed = (text || "").replace(/\s+/g, " ").trim();
@@ -60,55 +60,55 @@ export function getTurnSilenceWaitMs(text: string): number {
 const PRESERVE_CAPITALIZED_WORD_RE =
   /^(?:I|I'[a-z]+|[A-Z]{2,}[A-Z0-9]*|Python|Java|JavaScript|TypeScript|React|Angular|Vue|Next\.?js|Node\.?js|Django|Flask|FastAPI|Spring|Docker|Kubernetes|Linux|Windows|macOS|Excel|PowerPoint|Salesforce|HubSpot|ServiceNow|Oracle|Google|Amazon|Microsoft|Meta|Apple|LinkedIn|GitHub|Git|Postgres|PostgreSQL|MySQL|MongoDB|Redis|Kafka|GraphQL|Tailwind|Primavera|Tableau|Snowflake|Databricks|Spark|PySpark|Jira|Figma|Photoshop|WordPress)$/;
 
-const CONTINUATION_NEXT_WORD_RE =
-  /^(?:and|or|but|because|so|that|which|who|to|for|in|on|of|with|from|into|about|between|using|through)\b/i;
-
 /**
- * Merges consecutive finalized/interim STT segments into one buffer.
- * Removes "." or "?" in the middle ONLY where Deepgram broke one sentence into two,
- * while preserving normal sentence periods in multi-sentence setups and the final "?".
+ * Merges consecutive finalized/interim STT segments into one turn buffer:
+ * joins with a single space, removes "?" and "." that sit in the middle of the
+ * merged text (while keeping decimals like 3.5 and dotted names like Node.js),
+ * and keeps only the final punctuation at the end.
  */
 export function mergeTranscriptSegments(segments: readonly string[]): string {
   const cleanParts = segments
     .map((s) => (s || "").replace(/\s+/g, " ").trim())
     .filter(Boolean);
   if (cleanParts.length === 0) return "";
-  if (cleanParts.length === 1) return cleanParts[0];
+
+  const lowerGenericFirstWord = (chunk: string): string => {
+    const firstTokenMatch = chunk.match(/^([A-Z][a-z]+)([\s,?!.:;-]|$)/);
+    if (
+      firstTokenMatch &&
+      !PRESERVE_CAPITALIZED_WORD_RE.test(firstTokenMatch[1])
+    ) {
+      return chunk.charAt(0).toLowerCase() + chunk.slice(1);
+    }
+    return chunk;
+  };
 
   let merged = cleanParts[0];
   for (let i = 1; i < cleanParts.length; i++) {
     const nextSeg = cleanParts[i];
     const hadMidPunct = /[.?]+$/.test(merged);
     const prevStripped = merged.replace(/[.?]+$/, "").trim();
-    const prevLastClause = prevStripped.split(/[.!?]\s+/).pop()?.trim() || prevStripped;
-    const prevWordCount = prevLastClause.split(/\s+/).filter(Boolean).length;
-    const prevEndedIncomplete = hasTrailingIncompleteWord(prevStripped);
-    const nextStartsLower = /^[a-z]/.test(nextSeg);
-    const nextIsContinuation = CONTINUATION_NEXT_WORD_RE.test(nextSeg);
-
-    const brokeOneSentence =
-      hadMidPunct &&
-      (prevEndedIncomplete ||
-        prevWordCount < 4 ||
-        nextStartsLower ||
-        nextIsContinuation);
-
-    if (brokeOneSentence) {
-      let adjustedNext = nextSeg;
-      const firstTokenMatch = nextSeg.match(/^([A-Z][a-z]+)([\s,?!.:;-]|$)/);
-      if (
-        firstTokenMatch &&
-        !PRESERVE_CAPITALIZED_WORD_RE.test(firstTokenMatch[1])
-      ) {
-        adjustedNext = nextSeg.charAt(0).toLowerCase() + nextSeg.slice(1);
-      }
-      merged = `${prevStripped} ${adjustedNext}`.replace(/\s+/g, " ").trim();
-    } else {
-      merged = `${merged} ${nextSeg}`.replace(/\s+/g, " ").trim();
-    }
+    const adjustedNext = hadMidPunct ? lowerGenericFirstWord(nextSeg) : nextSeg;
+    merged = `${prevStripped} ${adjustedNext}`.replace(/\s+/g, " ").trim();
   }
 
-  return merged;
+  // Also strip any mid-text "?" or "." followed by whitespace (preserving only final punctuation)
+  const trailingPunctMatch = merged.match(/([.?!]+)$/);
+  const trailingPunct = trailingPunctMatch ? trailingPunctMatch[1] : "";
+  const body = trailingPunct
+    ? merged.slice(0, merged.length - trailingPunct.length).trimEnd()
+    : merged;
+
+  const cleanedBody = body
+    .replace(/[.?]+\s+([A-Za-z0-9])/g, (_m, nextChar: string, offset: number, full: string) => {
+      const rest = full.slice(offset).replace(/^[.?]+\s+/, "");
+      const adjusted = lowerGenericFirstWord(rest);
+      return ` ${adjusted.charAt(0) || nextChar}`;
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return `${cleanedBody}${trailingPunct}`.trim();
 }
 
 /**
@@ -149,6 +149,7 @@ export const DEFAULT_MIC_GATE_OPEN_DB = -46;
 export const DEFAULT_MIC_GATE_CLOSE_DB = -52;
 export const DEFAULT_MIC_GATE_HOLD_MS = 350;
 export const DEFAULT_MIC_GATE_SILENCE_TAIL_MS = 650;
+export const DEFAULT_MIC_PRE_ROLL_MS = 400;
 
 export interface NoiseGateDecision {
   /** Whether the gate is currently open for active close speech. */
@@ -157,7 +158,7 @@ export interface NoiseGateDecision {
   shouldStreamToStt: boolean;
   /** True when the gate is sending digital zeros instead of raw room audio to let Deepgram close the utterance. */
   sendDigitalSilence: boolean;
-  /** Any buffered pre-roll frames to flush right before the current frame when the gate transitions CLOSED -> OPEN. */
+  /** Any buffered pre-roll frames (~400ms by duration) to flush right before the current frame when the gate transitions CLOSED -> OPEN. */
   preRollFrames: Float32Array[];
   rms: number;
   db: number;
@@ -182,40 +183,42 @@ export function computeRmsAndDb(samples: Float32Array): { rms: number; db: numbe
  * Real-time Microphone Distance Noise Gate (RMS / dBFS Threshold).
  *
  * Blocks soft, distant background room voices below the speech threshold from
- * reaching Deepgram while preserving close-mic speech (including pre-roll lead-in
- * and trailing consonants).
+ * reaching Deepgram while preserving close-mic speech using a duration-based
+ * ~400ms pre-roll ring buffer so opening words ("What is a...") are never cut off.
  */
 export class MicrophoneNoiseGate {
   private readonly openThresholdDb: number;
   private readonly closeThresholdDb: number;
   private readonly holdMs: number;
   private readonly silenceTailMs: number;
-  private readonly maxPreRollFrames: number;
+  private readonly preRollDurationMs: number;
 
   private isOpen = false;
   private lastAboveThresholdAtMs = 0;
   private lastGateClosedAtMs = 0;
   private hasOpenedOnce = false;
-  private preRollBuffer: Float32Array[] = [];
+  private preRollBuffer: Array<{ samples: Float32Array; durationMs: number }> = [];
+  private preRollTotalMs = 0;
 
   constructor(opts?: {
     openThresholdDb?: number;
     closeThresholdDb?: number;
     holdMs?: number;
     silenceTailMs?: number;
-    maxPreRollFrames?: number;
+    preRollDurationMs?: number;
   }) {
     this.openThresholdDb = opts?.openThresholdDb ?? DEFAULT_MIC_GATE_OPEN_DB;
     this.closeThresholdDb = opts?.closeThresholdDb ?? DEFAULT_MIC_GATE_CLOSE_DB;
     this.holdMs = opts?.holdMs ?? DEFAULT_MIC_GATE_HOLD_MS;
     this.silenceTailMs = opts?.silenceTailMs ?? DEFAULT_MIC_GATE_SILENCE_TAIL_MS;
-    this.maxPreRollFrames = opts?.maxPreRollFrames ?? 2;
+    this.preRollDurationMs = opts?.preRollDurationMs ?? DEFAULT_MIC_PRE_ROLL_MS;
   }
 
   public processFrame(
     monoFrame: Float32Array,
     nowMs: number = Date.now(),
-    overrideRms?: number
+    overrideRms?: number,
+    sampleRate = 48000
   ): NoiseGateDecision {
     const measured =
       typeof overrideRms === "number" && Number.isFinite(overrideRms)
@@ -244,7 +247,12 @@ export class MicrophoneNoiseGate {
     }
 
     if (this.isOpen) {
-      const preRollFrames = !wasOpen ? this.preRollBuffer.splice(0) : [];
+      const preRollFrames = !wasOpen
+        ? this.preRollBuffer.splice(0).map((entry) => entry.samples)
+        : [];
+      if (!wasOpen) {
+        this.preRollTotalMs = 0;
+      }
       return {
         isOpen: true,
         shouldStreamToStt: true,
@@ -255,14 +263,25 @@ export class MicrophoneNoiseGate {
       };
     }
 
-    // Gate is CLOSED: keep a tiny pre-roll buffer of recent frames so the opening
-    // consonant of close speech is never clipped, but NEVER stream distant room audio.
-    if (this.maxPreRollFrames > 0 && monoFrame.length > 0) {
+    // Gate is CLOSED: keep a duration-based ~400ms ring buffer of recent audio so
+    // the opening words ("What is a...") are sent first when voice starts.
+    if (this.preRollDurationMs > 0 && monoFrame.length > 0) {
+      const safeRate =
+        Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 48000;
+      const frameDurationMs = (monoFrame.length / safeRate) * 1000;
       const copy = new Float32Array(monoFrame.length);
       copy.set(monoFrame);
-      this.preRollBuffer.push(copy);
-      if (this.preRollBuffer.length > this.maxPreRollFrames) {
-        this.preRollBuffer.shift();
+      this.preRollBuffer.push({ samples: copy, durationMs: frameDurationMs });
+      this.preRollTotalMs += frameDurationMs;
+      while (
+        this.preRollBuffer.length > 1 &&
+        this.preRollTotalMs - this.preRollBuffer[0].durationMs >=
+          this.preRollDurationMs
+      ) {
+        const evicted = this.preRollBuffer.shift();
+        if (evicted) {
+          this.preRollTotalMs -= evicted.durationMs;
+        }
       }
     }
 
@@ -287,6 +306,7 @@ export class MicrophoneNoiseGate {
     this.lastGateClosedAtMs = 0;
     this.hasOpenedOnce = false;
     this.preRollBuffer = [];
+    this.preRollTotalMs = 0;
   }
 }
 

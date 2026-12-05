@@ -355,6 +355,7 @@ export function SoftwareOverlay({
   const liveQaCardIdRef = useRef<string | null>(null);
   const dgWsRef = useRef<WebSocket | null>(null);
   const dgWsActiveRef = useRef<boolean>(false);
+  const dgWsConnectingRef = useRef<boolean>(false);
   const dgKeepAliveRef = useRef<number | null>(null);
   const dgReconnectTimerRef = useRef<number | null>(null);
   const dgPendingPcmQueueRef = useRef<ArrayBuffer[]>([]);
@@ -1106,17 +1107,9 @@ export function SoftwareOverlay({
     warmAnswerEndpoint();
     const keepAliveTimer = window.setInterval(warmAnswerEndpoint, 25_000);
 
-    const cur = profileRef.current;
     void fetch(apiUrl("/api/deepgram-token"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
+      method: "GET",
       cache: "no-store",
-      body: JSON.stringify({
-        role: cur.role || "",
-        skills: cur.skills || "",
-        resumeText: (cur.resumeText || "").slice(0, 6000),
-        jdText: (cur.jdText || "").slice(0, 6000),
-      }),
     })
       .then(async (res) => {
         if (!res.ok) return;
@@ -2094,6 +2087,7 @@ export function SoftwareOverlay({
       dgReconnectTimerRef.current = null;
     }
     dgWsActiveRef.current = false;
+    dgWsConnectingRef.current = false;
     if (dgWsRef.current) {
       try {
         if (dgWsRef.current.readyState === WebSocket.OPEN) {
@@ -2890,11 +2884,12 @@ export function SoftwareOverlay({
         const openDeepgramLiveSocket = async (attempt = 0) => {
           if (!isListeningRef.current || !isEngineRunningRef.current) return;
           if (!hasConfiguredBackend()) {
+            dgWsConnectingRef.current = false;
             startWebSpeechBackup();
             return;
           }
+          dgWsConnectingRef.current = true;
           try {
-            const cur = profileRef.current;
             type DgTokenCfg = {
               ok?: boolean;
               mode?: "bearer" | "proxy" | "fallback";
@@ -2910,26 +2905,22 @@ export function SoftwareOverlay({
               prefetchedDgConfigRef.current = null;
             } else {
               const tokenRes = await fetch(apiUrl("/api/deepgram-token"), {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                },
+                method: "GET",
                 cache: "no-store",
-                body: JSON.stringify({
-                  role: cur.role || "",
-                  skills: cur.skills || "",
-                  resumeText: (cur.resumeText || "").slice(0, 6000),
-                  jdText: (cur.jdText || "").slice(0, 6000),
-                }),
               });
               if (!tokenRes.ok) {
+                dgWsConnectingRef.current = false;
                 startWebSpeechBackup();
                 return;
               }
               cfg = (await tokenRes.json()) as DgTokenCfg;
             }
-            if (!isListeningRef.current || !isEngineRunningRef.current) return;
+            if (!isListeningRef.current || !isEngineRunningRef.current) {
+              dgWsConnectingRef.current = false;
+              return;
+            }
             if (!cfg || !cfg.ok || cfg.mode === "fallback") {
+              dgWsConnectingRef.current = false;
               audioDiagRef.current = {
                 ...audioDiagRef.current,
                 wsStatus: "REST WAV Fallback",
@@ -2941,24 +2932,23 @@ export function SoftwareOverlay({
             }
 
             let ws: WebSocket | null = null;
+            let activeModel: "nova-3" | "nova-2" = attempt > 0 ? "nova-2" : "nova-3";
             if (cfg.mode === "bearer" && cfg.token && cfg.wsUrl) {
               const targetWsUrl =
                 attempt > 0 && cfg.fallbackWsUrl ? cfg.fallbackWsUrl : cfg.wsUrl;
+              activeModel = targetWsUrl.includes("model=nova-2") ? "nova-2" : "nova-3";
               ws = new WebSocket(targetWsUrl, ["bearer", cfg.token]);
             } else if (cfg.mode === "proxy" && cfg.wsPath) {
               const httpBase = apiUrl(cfg.wsPath);
               const absHttp = /^https?:\/\//i.test(httpBase)
                 ? httpBase
                 : `${window.location.origin}${httpBase.startsWith("/") ? httpBase : `/${httpBase}`}`;
-              const proxyQs = new URLSearchParams();
-              if (cur.role) proxyQs.set("role", cur.role);
-              if (cur.skills) proxyQs.set("skills", cur.skills.slice(0, 300));
-              const qsStr = proxyQs.toString();
-              const proxyWsUrl = `${absHttp.replace(/^http/i, "ws")}${qsStr ? `?${qsStr}` : ""}`;
+              const proxyWsUrl = absHttp.replace(/^http/i, "ws");
               ws = new WebSocket(proxyWsUrl);
             }
 
             if (!ws) {
+              dgWsConnectingRef.current = false;
               audioDiagRef.current = {
                 ...audioDiagRef.current,
                 wsStatus: "REST WAV Fallback",
@@ -2970,13 +2960,19 @@ export function SoftwareOverlay({
             }
             ws.binaryType = "arraybuffer";
             dgWsRef.current = ws;
+            let opened = false;
 
             ws.onopen = () => {
+              opened = true;
+              dgWsConnectingRef.current = false;
               if (!isListeningRef.current || dgWsRef.current !== ws) {
                 ws?.close();
                 return;
               }
               dgWsActiveRef.current = true;
+              console.log(
+                `[Crackpilot STT] Deepgram WebSocket connected (${cfg?.mode}) using model=${activeModel}`
+              );
               setLiveApiError(null);
               audioDiagRef.current = {
                 ...audioDiagRef.current,
@@ -3163,24 +3159,38 @@ export function SoftwareOverlay({
               }
               dgWsActiveRef.current = false;
               if (
+                !opened &&
+                attempt === 0 &&
+                cfg?.mode === "bearer" &&
+                cfg.fallbackWsUrl &&
+                isListeningRef.current &&
+                isEngineRunningRef.current
+              ) {
+                console.warn(
+                  `[Crackpilot STT] Deepgram nova-3 closed (${ev.code}) before open, retrying once with nova-2`
+                );
+                void openDeepgramLiveSocket(1);
+                return;
+              }
+              dgWsConnectingRef.current = false;
+              if (
                 isListeningRef.current &&
                 isEngineRunningRef.current &&
-                attempt < 3
+                attempt < 1
               ) {
                 dgReconnectTimerRef.current = window.setTimeout(() => {
                   void openDeepgramLiveSocket(attempt + 1);
-                }, 1200);
+                }, 800);
               } else if (isListeningRef.current && isEngineRunningRef.current) {
                 startWebSpeechBackup();
               }
             };
           } catch (wsErr) {
+            dgWsConnectingRef.current = false;
             console.warn("[Crackpilot Audio] Deepgram live WS fallback:", wsErr);
             startWebSpeechBackup();
           }
         };
-
-        void openDeepgramLiveSocket(0);
 
         // Emergency WAV fallback (ONLY used if Deepgram WS is unavailable)
         // Dispatch after 250ms silence or 1.5s hard utterance cap so questions finalize immediately.
@@ -3320,9 +3330,12 @@ export function SoftwareOverlay({
             }
           }
 
-          // Primary zero-lag path: stream exact 16,000 Hz 16-bit mono Linear16 PCM to Deepgram Nova-3
+          // Primary zero-lag path: stream exact 16,000 Hz 16-bit mono Linear16 PCM to Deepgram
           const ws = dgWsRef.current;
-          if (ws && ws.readyState === WebSocket.CONNECTING) {
+          if (
+            (ws && ws.readyState === WebSocket.CONNECTING) ||
+            (!ws && dgWsConnectingRef.current)
+          ) {
             const pcm16 = downsampleFloat32ToInt16(
               monoInput,
               ctx.sampleRate,
@@ -3335,7 +3348,7 @@ export function SoftwareOverlay({
               );
               const queue = dgPendingPcmQueueRef.current;
               queue.push(byteView);
-              if (queue.length > 45) {
+              if (queue.length > 60) {
                 queue.shift();
               }
             }
@@ -3343,12 +3356,13 @@ export function SoftwareOverlay({
           }
           if (ws && ws.readyState === WebSocket.OPEN) {
             if (enableMicNoiseGate) {
-              // Apply raised energy noise gate (-46/-52 dBFS) on microphone capture so distant
-              // room/household voices are dropped while clear close-mic speech streams immediately.
+              // Apply raised energy noise gate (-46/-52 dBFS) with ~400ms duration pre-roll ring buffer
+              // so opening words ("What is a...") are sent first when voice starts.
               const gateDecision = noiseGateRef.current.processFrame(
                 monoInput,
                 nowLevelMs,
-                liveLevel.rms
+                liveLevel.rms,
+                ctx.sampleRate
               );
               if (!gateDecision.shouldStreamToStt) {
                 return;
@@ -3469,6 +3483,9 @@ export function SoftwareOverlay({
             }
           }
         };
+
+        // Start Deepgram socket AFTER audio capture callback is armed so opening frames are queued, never dropped
+        void openDeepgramLiveSocket(0);
 
         // Audio level animation is isolated inside memoized AudioLevelMeter (GPU scaleX, 0 parent re-renders)
       } catch (err) {
