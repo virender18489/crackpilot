@@ -230,12 +230,18 @@ try {
     assert.equal(approved.employee.walletBalance, 200);
   });
 
-  // 5. Admin Child-Agent Management, Password Reveal/Reset & Activity Logs
-  runTest("5. Admin views employee password, resets it, new login works & activity logged", () => {
+  // 5. Admin Child-Agent Management, Password Reset & Activity Logs
+  runTest("5. Admin resets employee password, plaintext is never exposed, new login works & activity logged", () => {
     const adminDashBefore = getAdminPortalDashboard();
     const empRow = adminDashBefore.employees.find((e) => e.id === emp2Id);
     assert.ok(empRow);
-    assert.equal(empRow!.adminVisiblePassword, "StartPassword2");
+    assert.equal("adminVisiblePassword" in empRow!, false);
+
+    const initialLogin = loginPortalEmployee({
+      email: "karan@crackpilot.app",
+      password: "StartPassword2",
+    });
+    assert.equal(initialLogin.ok, true);
 
     const reset = adminResetEmployeePassword({
       employeeId: emp2Id,
@@ -258,7 +264,8 @@ try {
 
     const adminDashAfter = getAdminPortalDashboard();
     const updatedRow = adminDashAfter.employees.find((e) => e.id === emp2Id);
-    assert.equal(updatedRow?.adminVisiblePassword, "ResetPassword999");
+    assert.ok(updatedRow);
+    assert.equal("adminVisiblePassword" in updatedRow!, false);
     assert.ok(
       adminDashAfter.activityLogs.some((l) => l.action === "Password Reset"),
       "Admin password reset must be recorded in activity logs"

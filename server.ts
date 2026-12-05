@@ -26,6 +26,10 @@ import {
   normalizeProgrammingLanguage,
 } from "./server/dsaEngine.ts";
 import {
+  ANTHROPIC_FIRST_TOKEN_TIMEOUT_MS,
+  streamAnthropicChatCompletion,
+} from "./server/anthropicHelper.ts";
+import {
   createQuoteStripEmitter,
   streamGroqChatCompletion,
   warmGroqConnection,
@@ -236,6 +240,7 @@ import {
   setCachedInterviewAnswer,
 } from "./api/utils/hotPathCache.ts";
 import {
+  getAnthropicKeyPool,
   getDeepgramKeyPool,
   getGeminiKeyPool,
   getGroqKeyPool,
@@ -4750,12 +4755,12 @@ async function startServer() {
       normalizeAnswerStyle(answerStyle || activeProfile.answerStyle) ===
         "Detailed Explanation (In-Depth Human Answer)";
     const comparisonFormatInstruction = isThreeWayComparisonReq
-      ? `Reply strictly in first-person candidate voice ("I", "I use", "I can use" — NEVER "you can use", "you should", or "you need to"). Contrast all three directly in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
-      : `Reply strictly in first-person candidate voice ("I", "I use", "I can use" — NEVER "you can use", "you should", or "you need to"). Explain the practical difference in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
+      ? `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Contrast all three directly in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`
+      : `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Explain the practical difference in 2 to 3 crisp spoken sentences with zero AI filler. If this is casual, household, or off-topic chatter rather than an interview question, output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"`;
 
     const standardFormatInstruction = isDetailedStyle
-      ? `Reply strictly in first-person candidate voice ("I", "I use", "I can use", "In my experience" — NEVER "you can use", "you should", "you need to", or "if you want to"). Answer in 3 crisp, natural spoken sentences, grounded in the saved profile/resume, with zero AI filler. If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
-      : `Reply strictly in first-person candidate voice ("I", "I use", "I can use", "I usually implement" — NEVER "you can use", "you should", "you need to", or "if you want to"). Answer in 2 to 3 crisp spoken sentences with zero robotic openers ("Great question", "As an AI", "I am here and listening clearly"). If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
+      ? `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", "you need to", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Answer in 3 crisp, natural spoken sentences, grounded in the saved profile/resume, with zero AI filler. If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`
+      : `Reply strictly in first-person spoken candidate voice ("I use...", "In my experience...", "The way I handle this..." — NEVER "you can use", "you should", "you need to", or textbook "[Word] stands for..." / "[Topic] is a..." definitions). Answer in 2 to 3 crisp spoken sentences with zero robotic openers ("Great question", "As an AI", "I am listening"). If this is casual, household, or off-topic conversation (not an interview question), output ONLY: "${OUT_OF_SCOPE_FALLBACK_MESSAGE}"${langConstraintHint}`;
 
     const userPrompt = isDsaFollowUp
       ? recentContext
@@ -4777,7 +4782,7 @@ async function startServer() {
       isCodeReq || isDsaFollowUp
         ? 900
         : isDetailedStyle
-          ? 140
+          ? 150
           : HUMAN_STYLE_MAX_TOKENS;
 
     const isCacheableGeneralQuestion = !isPersonalOrUncacheableQuestion(cleanQuestion, {
@@ -4804,6 +4809,7 @@ async function startServer() {
       }
     }
 
+    const anthropicPool = getAnthropicKeyPool();
     const groqPool = getGroqKeyPool();
     const openaiPool = getOpenAIKeyPool();
     const geminiPool = getGeminiKeyPool();
@@ -4817,7 +4823,43 @@ async function startServer() {
       let resolvedEngine = "ai";
       let resolvedModel = "";
 
-      // Pipeline A: Groq multi-key pool with instant 429/502/503/timeout failover
+      // Pipeline A (Priority 1 - Primary Engine): Anthropic Claude Messages API
+      // Instant <50ms failover into Groq if HTTP 400/401/404/429/5xx or >2500ms first-token latency.
+      if (anthropicPool.hasKeys() && !emit.signal.aborted) {
+        try {
+          const { model, emittedChars } = await streamAnthropicChatCompletion({
+            systemPrompt,
+            userPrompt,
+            temperature: HUMAN_STYLE_TEMPERATURE,
+            maxTokens: targetMaxTokens,
+            firstTokenTimeoutMs: ANTHROPIC_FIRST_TOKEN_TIMEOUT_MS,
+            signal: emit.signal,
+            onMeta: (m) => {
+              resolvedEngine = "anthropic";
+              resolvedModel = m;
+              emit.onMeta({ engine: "anthropic", model: m });
+            },
+            onDelta: (delta) => {
+              producedAny = true;
+              emit.onDelta(delta);
+            },
+          });
+          if (emittedChars > 0) {
+            return { engine: "anthropic", model };
+          }
+        } catch (anthropicErr) {
+          if (emit.signal.aborted) throw anthropicErr;
+          console.warn(
+            "[/api/answer] Anthropic primary failed, failing over immediately to Groq:",
+            anthropicErr instanceof Error ? anthropicErr.message : String(anthropicErr)
+          );
+          if (producedAny) {
+            return { engine: resolvedEngine, model: resolvedModel };
+          }
+        }
+      }
+
+      // Pipeline B (Priority 2 - Instant Seamless Fallback): Groq (openai/gpt-oss-120b / llama-3.3-70b-versatile)
       if (groqPool.hasKeys() && !emit.signal.aborted) {
         try {
           const { model, emittedChars } = await streamGroqChatCompletion({
@@ -4830,7 +4872,7 @@ async function startServer() {
             frequencyPenalty: 0.25,
             presencePenalty: 0.15,
             maxTokens: targetMaxTokens,
-            preferFastModel: !isCodeReq && !isDsaFollowUp,
+            preferFastModel: false,
             signal: emit.signal,
             onMeta: (m) => {
               resolvedEngine = "groq";
@@ -5023,7 +5065,7 @@ async function startServer() {
       }
 
       throw new Error(
-        "AI answer service is temporarily unavailable. Please verify your GROQ_API_KEY or GEMINI_API_KEY and try again."
+        "AI answer service is temporarily unavailable. Please verify your ANTHROPIC_API_KEY, GROQ_API_KEY, or GEMINI_API_KEY and try again."
       );
     };
 
@@ -5096,6 +5138,7 @@ async function startServer() {
   app.post("/api/answer", handleStreamingInterviewAnswer);
   app.post("/api/incoming-question", handleStreamingInterviewAnswer);
   app.get("/api/incoming-question", async (_req, res) => {
+    const anthropicPool = getAnthropicKeyPool();
     const groqPool = getGroqKeyPool();
     if (groqPool.hasKeys()) {
       await warmGroqConnection();
@@ -5105,7 +5148,9 @@ async function startServer() {
       endpoint: "/api/incoming-question",
       streaming: true,
       ready: true,
-      warmed: groqPool.hasKeys(),
+      primaryEngine: anthropicPool.hasKeys() ? "anthropic" : "groq",
+      warmed: anthropicPool.hasKeys() || groqPool.hasKeys(),
+      anthropicKeys: anthropicPool.size(),
       poolKeys: groqPool.size(),
     });
   });

@@ -422,10 +422,23 @@ export class ApiKeyPool {
   }
 }
 
+let anthropicPoolInstance: ApiKeyPool | null = null;
 let groqPoolInstance: ApiKeyPool | null = null;
 let deepgramPoolInstance: ApiKeyPool | null = null;
 let geminiPoolInstance: ApiKeyPool | null = null;
 let openAiPoolInstance: ApiKeyPool | null = null;
+
+export function getAnthropicKeyPool(): ApiKeyPool {
+  if (!anthropicPoolInstance) {
+    anthropicPoolInstance = new ApiKeyPool({
+      provider: "anthropic",
+      multiEnvVar: "ANTHROPIC_API_KEYS",
+      singleEnvVar: "ANTHROPIC_API_KEY",
+      defaultCooldownMs: DEFAULT_COOLDOWN_MS,
+    });
+  }
+  return anthropicPoolInstance;
+}
 
 export function getGroqKeyPool(): ApiKeyPool {
   if (!groqPoolInstance) {
@@ -478,6 +491,7 @@ export function getOpenAIKeyPool(): ApiKeyPool {
 
 export function getPoolHealthSnapshot(): Record<string, KeyPoolHealthItem[]> {
   return {
+    anthropic: getAnthropicKeyPool().getHealthSnapshot(),
     groq: getGroqKeyPool().getHealthSnapshot(),
     deepgram: getDeepgramKeyPool().getHealthSnapshot(),
     gemini: getGeminiKeyPool().getHealthSnapshot(),

@@ -4,7 +4,7 @@ import { applySecurityHeaders } from "../server/securityOps.ts";
 import { isFirebaseConfigured, pingFirestore } from "./_firebase.ts";
 import answerHandler from "./answer.ts";
 import { ensureKeepAliveHttpPool } from "./utils/hotPathCache.ts";
-import { getGroqKeyPool } from "./utils/keyPool.ts";
+import { getAnthropicKeyPool, getGroqKeyPool } from "./utils/keyPool.ts";
 
 ensureKeepAliveHttpPool();
 
@@ -24,6 +24,7 @@ export default async function handler(
   }
 
   if (req.method === "GET") {
+    const anthropicPool = getAnthropicKeyPool();
     const groqPool = getGroqKeyPool();
     await Promise.all([
       groqPool.hasKeys() ? warmGroqConnection() : Promise.resolve(),
@@ -39,7 +40,9 @@ export default async function handler(
         region: process.env.VERCEL_REGION || "local",
         streaming: true,
         ready: true,
-        warmed: groqPool.hasKeys(),
+        primaryEngine: anthropicPool.hasKeys() ? "anthropic" : "groq",
+        warmed: anthropicPool.hasKeys() || groqPool.hasKeys(),
+        anthropicKeys: anthropicPool.size(),
         poolKeys: groqPool.size(),
       })
     );

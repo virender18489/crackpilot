@@ -1357,12 +1357,12 @@ export function ReferralPortal({
                   </p>
                   <p
                     className={`text-[11px] font-semibold ${
-                      withdrawableInfo.eligible
+                      !withdrawableInfo.locked
                         ? "text-[#a3e635]"
                         : "text-zinc-500"
                     }`}
                   >
-                    {withdrawableInfo.eligible
+                    {!withdrawableInfo.locked
                       ? "Available"
                       : withdrawableInfo.subtext}
                   </p>
@@ -2029,7 +2029,7 @@ export function ReferralPortal({
                       />
                     </label>
 
-                    {!withdrawableInfo.eligible && (
+                    {withdrawableInfo.locked && (
                       <p className="rounded-lg border border-white/[0.06] bg-[#080a0d] px-3 py-2 text-[11px] text-zinc-400">
                         You need at least{" "}
                         <span className="font-mono font-bold text-white">
