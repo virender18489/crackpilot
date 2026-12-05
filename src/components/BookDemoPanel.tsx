@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Video,
 } from "lucide-react";
+import { apiUrl } from "../lib/api";
 import type {
   DemoBookingRecord,
   DemoBookingStatus,
@@ -90,7 +91,9 @@ export function BookDemoPanel({ user }: BookDemoPanelProps) {
   const loadBookings = useCallback(async () => {
     setLoadingBookings(true);
     try {
-      const res = await fetch("/api/demo-bookings", { credentials: "include" });
+      const res = await fetch(apiUrl("/api/demo-bookings"), {
+        credentials: "include",
+      });
       if (res.ok) {
         const data = (await res.json()) as {
           ok?: boolean;
@@ -139,7 +142,7 @@ export function BookDemoPanel({ user }: BookDemoPanelProps) {
 
     setSubmitting(true);
     try {
-      const res = await fetch("/api/demo-bookings", {
+      const res = await fetch(apiUrl("/api/demo-bookings"), {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },

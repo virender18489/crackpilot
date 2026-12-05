@@ -5693,37 +5693,37 @@ async function startServer() {
   // (Express + Vercel parity)
   // =========================================================================
   app.get("/api/reviews", async (req, res) => {
-    if (String(req.query.public || "") === "true") {
+    if (String(req.query.mine || "") === "true") {
+      const caller = await resolveAuthenticatedCaller(req);
+      if (!caller) {
+        res.status(401).json({ ok: false, error: "Authentication required." });
+        return;
+      }
       try {
-        const payload = await listPublicHomepageReviews();
-        res.setHeader(
-          "Cache-Control",
-          "public, max-age=30, stale-while-revalidate=60"
-        );
-        res.json({ ok: true, ...payload });
+        const reviews = await listUserReviews(caller.uid, caller.email);
+        res.setHeader("Cache-Control", "no-store");
+        res.json({ ok: true, reviews });
       } catch (err) {
         res.status(500).json({
           ok: false,
-          error: err instanceof Error ? err.message : "Failed to load reviews.",
+          error:
+            err instanceof Error ? err.message : "Failed to load your reviews.",
         });
       }
       return;
     }
 
-    const caller = await resolveAuthenticatedCaller(req);
-    if (!caller) {
-      res.status(401).json({ ok: false, error: "Authentication required." });
-      return;
-    }
     try {
-      const reviews = await listUserReviews(caller.uid, caller.email);
-      res.setHeader("Cache-Control", "no-store");
-      res.json({ ok: true, reviews });
+      const payload = await listPublicHomepageReviews();
+      res.setHeader(
+        "Cache-Control",
+        "public, max-age=30, stale-while-revalidate=60"
+      );
+      res.json({ ok: true, ...payload });
     } catch (err) {
       res.status(500).json({
         ok: false,
-        error:
-          err instanceof Error ? err.message : "Failed to load your reviews.",
+        error: err instanceof Error ? err.message : "Failed to load reviews.",
       });
     }
   });
@@ -5852,7 +5852,11 @@ async function startServer() {
     try {
       const updated = await updateReviewModerationAdmin(
         decodeURIComponent(req.params.id || ""),
-        (req.body || {}) as { showOnHomepage?: boolean; isApproved?: boolean }
+        (req.body || {}) as {
+          published?: boolean;
+          showOnHomepage?: boolean;
+          isApproved?: boolean;
+        }
       );
       if (!updated.ok) {
         res.status(updated.status).json({ ok: false, error: updated.error });

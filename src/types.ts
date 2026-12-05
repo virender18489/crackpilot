@@ -591,9 +591,12 @@ export type ResponseSpeedUnit = "ms" | "s";
 export interface SessionReviewRecord {
   id: string;
   uid: string;
+  userId?: string;
   displayName: string;
+  userName?: string;
   userEmail: string;
   roleTitle: string;
+  userRole?: string;
   headline: string;
   experienceRating: ExperienceRating;
   helpfulnessStars: number;
@@ -601,6 +604,7 @@ export interface SessionReviewRecord {
   responseSpeedValue: number;
   responseSpeedUnit: ResponseSpeedUnit;
   comment: string;
+  published: boolean;
   showOnHomepage: boolean;
   isApproved: boolean;
   createdAt: string;
@@ -610,7 +614,9 @@ export interface SessionReviewRecord {
 export interface PublicReviewCard {
   id: string;
   displayName: string;
+  userName: string;
   roleTitle: string;
+  userRole: string;
   headline: string;
   experienceRating: ExperienceRating;
   helpfulnessStars: number;

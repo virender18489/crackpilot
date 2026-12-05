@@ -651,10 +651,10 @@ export function Dashboard({
         { id: "history", label: "Session History", icon: History },
         { id: "billing", label: "Billing & Credits", icon: CreditCard },
         { id: "password", label: "Update Password", icon: KeyRound },
-        { id: "settings", label: "Account Settings", icon: Settings },
         { id: "support", label: "Support Ticket", icon: LifeBuoy },
-        { id: "demo", label: "Book a Demo", icon: Calendar },
         { id: "review", label: "Review CrackPilot", icon: Star },
+        { id: "demo", label: "Book a Demo", icon: Calendar },
+        { id: "settings", label: "Account Settings", icon: Settings },
       ];
 
   const skillTags = profile.skills
@@ -674,7 +674,7 @@ export function Dashboard({
               onClick={onGoHome}
               className="flex items-center gap-2 text-sm font-bold tracking-tight text-white cursor-pointer"
             >
-              <span className="flex h-6 w-6 items-center justify-center rounded bg-[#b4f416] text-xs font-extrabold text-[#0a0a0a]">
+              <span className="flex h-6 w-6 items-center justify-center rounded bg-[#a3e635] text-xs font-extrabold text-[#0a0a0a]">
                 C
               </span>
               <span>crackpilot</span>
@@ -684,7 +684,7 @@ export function Dashboard({
             </button>
           </div>
 
-          <nav className="flex lg:flex-col gap-1.5 overflow-x-auto">
+          <nav className="flex lg:flex-col gap-1.5 overflow-x-auto pb-1 lg:pb-0">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -695,12 +695,12 @@ export function Dashboard({
                   onClick={() => onTabChange(item.id)}
                   className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                     active
-                      ? "border-[#b4f416]/40 bg-[#1a2210] text-[#b4f416]"
+                      ? "border-[#a3e635]/45 bg-[#a3e635]/10 text-[#a3e635]"
                       : "border-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100"
                   }`}
                 >
                   <Icon
-                    className={`h-4 w-4 ${active ? "text-[#b4f416]" : "text-zinc-500"}`}
+                    className={`h-4 w-4 ${active ? "text-[#a3e635]" : "text-zinc-500"}`}
                   />
                   <span>{item.label}</span>
                 </button>

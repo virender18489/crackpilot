@@ -9,6 +9,7 @@ import {
   Star,
   Zap,
 } from "lucide-react";
+import { apiUrl } from "../lib/api";
 import type {
   ExperienceRating,
   ResponseSpeedUnit,
@@ -85,7 +86,9 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
   const loadMyReviews = useCallback(async () => {
     setLoadingReviews(true);
     try {
-      const res = await fetch("/api/reviews", { credentials: "include" });
+      const res = await fetch(apiUrl("/api/reviews?mine=true"), {
+        credentials: "include",
+      });
       if (res.ok) {
         const data = (await res.json()) as {
           ok?: boolean;
@@ -130,13 +133,16 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
 
     setSubmitting(true);
     try {
-      const res = await fetch("/api/reviews", {
+      const resolvedRole = roleTitle.trim() || "Verified Candidate";
+      const res = await fetch(apiUrl("/api/reviews"), {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           displayName: trimmedName,
-          roleTitle: roleTitle.trim() || "Interview Candidate",
+          userName: trimmedName,
+          roleTitle: resolvedRole,
+          userRole: resolvedRole,
           headline: headline.trim(),
           experienceRating,
           helpfulnessStars,
@@ -144,6 +150,7 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
           responseSpeedValue: parsedSpeed,
           responseSpeedUnit,
           comment: trimmedComment,
+          published: showOnHomepage,
           showOnHomepage,
         }),
       });
@@ -157,9 +164,18 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
         return;
       }
 
+      try {
+        window.sessionStorage.setItem(
+          "crackpilot_review_updated_at",
+          String(Date.now())
+        );
+      } catch {
+        // Ignore storage errors
+      }
+
       if (data.review) {
         setPastReviews((prev) => [data.review!, ...prev]);
-        if (data.review.showOnHomepage && data.review.isApproved) {
+        if (data.review.published !== false && data.review.showOnHomepage) {
           setToastMsg("Your review is now live on the homepage!");
         } else {
           setToastMsg("Thank you! Your session review has been submitted.");
@@ -186,7 +202,7 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
             Review Session
           </h1>
           <p className="mt-1.5 text-sm text-neutral-400">
-            Help us train the AI and share your experience on our homepage.
+            Help us train the AI by sharing your recent session experience.
           </p>
         </div>
         <div className="inline-flex items-center gap-2 text-xs font-mono text-[#a3e635] bg-[#a3e635]/10 border border-[#a3e635]/25 px-3 py-1.5 rounded-lg self-start sm:self-auto">
@@ -437,7 +453,7 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
               maxLength={120}
               value={headline}
               onChange={(e) => setHeadline(e.target.value)}
-              placeholder='e.g. "Cleared FAANG System Design Round!"'
+              placeholder='e.g. "Cracked technical panel in 200ms"'
               className="w-full rounded-xl border border-white/[0.1] bg-[#0B0C0E] px-3.5 py-2.5 text-sm text-white placeholder:text-neutral-500 focus:border-[#a3e635] focus:outline-none"
             />
           </div>
@@ -447,7 +463,7 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
               htmlFor="review-comment"
               className="block text-xs font-medium text-neutral-300 mb-1.5"
             >
-              Your Review <span className="text-[#a3e635]">*</span>
+              Your Review Feedback <span className="text-[#a3e635]">*</span>
             </label>
             <textarea
               id="review-comment"
@@ -479,7 +495,7 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
                 Publish my review on the CrackPilot homepage
               </span>
               <p className="text-xs text-neutral-400 mt-0.5">
-                4★+ verified reviews appear in our live homepage customer reviews carousel.
+                Published reviews appear immediately in our live homepage customer reviews carousel.
               </p>
             </div>
           </label>
@@ -541,7 +557,8 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
                 (rev.helpfulnessStars + rev.accuracyStars) /
                 2
               ).toFixed(1);
-              const isLive = rev.showOnHomepage && rev.isApproved;
+              const isLive =
+                rev.published !== false && rev.showOnHomepage && rev.isApproved;
               return (
                 <div
                   key={rev.id}
@@ -550,9 +567,9 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-semibold text-[#a3e635]">
-                        ★ {avg} · {rev.experienceRating} ·{" "}
+                        {avg} ★ · {rev.experienceRating} ·{" "}
                         {rev.responseSpeedValue}
-                        {rev.responseSpeedUnit}
+                        {rev.responseSpeedUnit} response
                       </span>
                       {rev.headline && (
                         <span className="text-xs font-medium text-neutral-200">
@@ -564,12 +581,12 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
                       {isLive ? (
                         <span className="inline-flex items-center gap-1 text-[#a3e635] bg-[#a3e635]/10 border border-[#a3e635]/25 px-2 py-0.5 rounded-md font-mono">
                           <Globe className="w-3 h-3" />
-                          LIVE ON HOMEPAGE
+                          PUBLISHED
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-neutral-400 bg-white/[0.04] border border-white/[0.08] px-2 py-0.5 rounded-md font-mono">
                           <Clock className="w-3 h-3" />
-                          {rev.showOnHomepage ? "PENDING REVIEW" : "PRIVATE"}
+                          HIDDEN
                         </span>
                       )}
                       <span className="text-neutral-500 font-mono">
@@ -581,7 +598,8 @@ export function ReviewSessionPanel({ user, profile }: ReviewSessionPanelProps) {
                     &ldquo;{rev.comment}&rdquo;
                   </p>
                   <p className="text-xs text-neutral-500">
-                    {rev.displayName} · {rev.roleTitle}
+                    {rev.userName || rev.displayName} ·{" "}
+                    {rev.userRole || rev.roleTitle}
                   </p>
                 </div>
               );

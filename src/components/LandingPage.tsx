@@ -41,6 +41,7 @@ import {
   WINDOWS_EXE_URL,
   type DownloadPlatform,
 } from "../data/crackpilotPackages";
+import { apiUrl } from "../lib/api";
 import type { CheckoutPlanPayload, PublicReviewCard } from "../types";
 import {
   PRICING_STEPS,
@@ -371,7 +372,17 @@ export function LandingPage({
 
   useEffect(() => {
     let active = true;
-    fetch("/api/reviews?public=true")
+    let recentlySubmitted = false;
+    try {
+      const updatedAt = Number(
+        window.sessionStorage.getItem("crackpilot_review_updated_at") || 0
+      );
+      recentlySubmitted = updatedAt > 0 && Date.now() - updatedAt < 60_000;
+    } catch {
+      recentlySubmitted = false;
+    }
+
+    fetch(apiUrl("/api/reviews"), recentlySubmitted ? { cache: "no-store" } : undefined)
       .then((res) => (res.ok ? res.json() : null))
       .then(
         (
@@ -410,18 +421,20 @@ export function LandingPage({
 
   const carouselReviews = useMemo(() => {
     const mappedLive = liveReviews.map((rev) => {
-      const statsLabel = `★ ${rev.averageStars.toFixed(1)} · ${rev.experienceRating} · ${rev.responseSpeedValue}${rev.responseSpeedUnit} Response`;
+      const scoreSpeed = `${rev.averageStars.toFixed(1)} ★ · ${rev.responseSpeedValue}${rev.responseSpeedUnit} response`;
       const trimmedComment = rev.comment.trim();
       const quoted =
         trimmedComment.startsWith("“") || trimmedComment.startsWith('"')
           ? trimmedComment
           : `“${trimmedComment}”`;
+      const resolvedName = rev.userName || rev.displayName;
+      const resolvedRole = rev.userRole || rev.roleTitle || "Verified Candidate";
       return {
         id: rev.id,
-        metric: rev.headline ? `${statsLabel} — ${rev.headline}` : statsLabel,
+        metric: rev.headline ? `${rev.headline} · ${scoreSpeed}` : scoreSpeed,
         quote: quoted,
-        name: rev.displayName,
-        role: `${rev.roleTitle} · Verified CrackPilot User`,
+        name: resolvedName,
+        role: `${resolvedRole} · ${rev.experienceRating}`,
       };
     });
 
@@ -433,7 +446,7 @@ export function LandingPage({
       id: `fallback-${i}`,
       ...t,
     }));
-    const needed = Math.max(0, 4 - mappedLive.length);
+    const needed = Math.max(0, 3 - mappedLive.length);
     return [...mappedLive, ...fallbackItems.slice(0, needed)];
   }, [liveReviews]);
 
@@ -1434,7 +1447,7 @@ export function LandingPage({
                 </span>
               </div>
               <h2 className="max-w-xl text-3xl sm:text-4xl font-extrabold tracking-tight leading-[1.1]">
-                Trusted across technical panels, product cases, and real interviews.
+                Trusted by candidates across real interviews.
               </h2>
             </div>
             <div className="flex items-center gap-2">

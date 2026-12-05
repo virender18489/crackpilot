@@ -1603,7 +1603,32 @@ export default async function handler(
   // Session Reviews (/api/reviews)
   // =========================================================================
   if (route === "reviews") {
-    if (method === "GET" && url.searchParams.get("public") === "true") {
+    if (method === "GET" && url.searchParams.get("mine") === "true") {
+      const caller = await resolveAuthenticatedCaller(req);
+      if (!caller) {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
+        return;
+      }
+      try {
+        const reviews = await listUserReviews(caller.uid, caller.email);
+        res.setHeader("Cache-Control", "no-store");
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true, reviews }));
+      } catch (err) {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error:
+              err instanceof Error ? err.message : "Failed to load your reviews.",
+          })
+        );
+      }
+      return;
+    }
+
+    if (method === "GET") {
       try {
         const payload = await listPublicHomepageReviews();
         res.setHeader(
@@ -1619,30 +1644,6 @@ export default async function handler(
             ok: false,
             error:
               err instanceof Error ? err.message : "Failed to load reviews.",
-          })
-        );
-      }
-      return;
-    }
-
-    if (method === "GET") {
-      const caller = await resolveAuthenticatedCaller(req);
-      if (!caller) {
-        res.statusCode = 401;
-        res.end(JSON.stringify({ ok: false, error: "Authentication required." }));
-        return;
-      }
-      try {
-        const reviews = await listUserReviews(caller.uid, caller.email);
-        res.statusCode = 200;
-        res.end(JSON.stringify({ ok: true, reviews }));
-      } catch (err) {
-        res.statusCode = 500;
-        res.end(
-          JSON.stringify({
-            ok: false,
-            error:
-              err instanceof Error ? err.message : "Failed to load your reviews.",
           })
         );
       }

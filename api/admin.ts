@@ -1202,7 +1202,11 @@ export default async function handler(
 
     if (method === "PATCH" && segments[1]) {
       if (!requireAdmin(req, res, true)) return;
-      let body: { showOnHomepage?: boolean; isApproved?: boolean } = {};
+      let body: {
+        published?: boolean;
+        showOnHomepage?: boolean;
+        isApproved?: boolean;
+      } = {};
       try {
         body = await readJsonBody(req);
       } catch {

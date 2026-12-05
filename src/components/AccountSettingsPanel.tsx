@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { AlertTriangle, Loader2, ShieldAlert, Trash2, X } from "lucide-react";
+import { apiUrl } from "../lib/api";
 import type { UserAccount } from "../types";
 
 interface AccountSettingsPanelProps {
@@ -31,7 +32,7 @@ export function AccountSettingsPanel({
     setDeleting(true);
     setErrorMsg(null);
     try {
-      const res = await fetch("/api/account/delete", {
+      const res = await fetch(apiUrl("/api/account/delete"), {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },

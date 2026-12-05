@@ -11,6 +11,7 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
+import { apiUrl } from "../lib/api";
 import type {
   DemoBookingRecord,
   DemoBookingStatus,
@@ -52,7 +53,9 @@ export function AdminReviewsSection() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch("/api/admin/reviews", { credentials: "include" });
+      const res = await fetch(apiUrl("/api/admin/reviews"), {
+        credentials: "include",
+      });
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         reviews?: SessionReviewRecord[];
@@ -77,10 +80,12 @@ export function AdminReviewsSection() {
   const handleToggleHomepage = async (rev: SessionReviewRecord) => {
     setBusyId(rev.id);
     setErrorMsg(null);
-    const nextLive = !(rev.showOnHomepage && rev.isApproved);
+    const currentlyPublished =
+      rev.published !== false && rev.showOnHomepage && rev.isApproved;
+    const nextLive = !currentlyPublished;
     try {
       const res = await fetch(
-        `/api/admin/reviews/${encodeURIComponent(rev.id)}`,
+        apiUrl(`/api/admin/reviews/${encodeURIComponent(rev.id)}`),
         {
           method: "PATCH",
           credentials: "include",
@@ -89,6 +94,7 @@ export function AdminReviewsSection() {
             ...ADMIN_CSRF_HEADER,
           },
           body: JSON.stringify({
+            published: nextLive,
             showOnHomepage: nextLive,
             isApproved: nextLive,
           }),
@@ -118,7 +124,7 @@ export function AdminReviewsSection() {
     setErrorMsg(null);
     try {
       const res = await fetch(
-        `/api/admin/reviews/${encodeURIComponent(rev.id)}`,
+        apiUrl(`/api/admin/reviews/${encodeURIComponent(rev.id)}`),
         {
           method: "DELETE",
           credentials: "include",
@@ -142,21 +148,23 @@ export function AdminReviewsSection() {
   };
 
   const filtered = reviews.filter((r) => {
-    const isLive = r.showOnHomepage && r.isApproved;
+    const isLive = r.published !== false && r.showOnHomepage && r.isApproved;
     if (filter === "live" && !isLive) return false;
     if (filter === "hidden" && isLive) return false;
     if (!search.trim()) return true;
     const q = search.toLowerCase();
     return (
-      r.displayName.toLowerCase().includes(q) ||
+      (r.userName || r.displayName).toLowerCase().includes(q) ||
       r.userEmail.toLowerCase().includes(q) ||
-      r.roleTitle.toLowerCase().includes(q) ||
+      (r.userRole || r.roleTitle).toLowerCase().includes(q) ||
       r.comment.toLowerCase().includes(q) ||
       r.headline.toLowerCase().includes(q)
     );
   });
 
-  const liveCount = reviews.filter((r) => r.showOnHomepage && r.isApproved).length;
+  const liveCount = reviews.filter(
+    (r) => r.published !== false && r.showOnHomepage && r.isApproved
+  ).length;
 
   return (
     <div className="space-y-5">
@@ -228,7 +236,8 @@ export function AdminReviewsSection() {
       ) : (
         <div className="space-y-3">
           {filtered.map((rev) => {
-            const isLive = rev.showOnHomepage && rev.isApproved;
+            const isLive =
+              rev.published !== false && rev.showOnHomepage && rev.isApproved;
             const avg = ((rev.helpfulnessStars + rev.accuracyStars) / 2).toFixed(1);
             const isBusy = busyId === rev.id;
             return (
@@ -251,13 +260,13 @@ export function AdminReviewsSection() {
                             : "border-white/10 bg-white/[0.04] text-neutral-400"
                         }`}
                       >
-                        {isLive ? "LIVE ON HOMEPAGE" : "HIDDEN"}
+                        {isLive ? "PUBLISHED" : "HIDDEN"}
                       </span>
                     </div>
                     <div className="text-sm font-semibold text-white">
-                      {rev.displayName}{" "}
+                      {rev.userName || rev.displayName}{" "}
                       <span className="font-normal text-neutral-400">
-                        · {rev.roleTitle}
+                        · {rev.userRole || rev.roleTitle}
                       </span>
                     </div>
                     <div className="text-xs font-mono text-neutral-500">
@@ -284,7 +293,7 @@ export function AdminReviewsSection() {
                       ) : (
                         <>
                           <Eye className="w-3.5 h-3.5" />
-                          <span>Show on Homepage</span>
+                          <span>Publish</span>
                         </>
                       )}
                     </button>
@@ -347,7 +356,7 @@ export function AdminDemoBookingsSection() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const res = await fetch("/api/admin/demo-bookings", {
+      const res = await fetch(apiUrl("/api/admin/demo-bookings"), {
         credentials: "include",
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -392,7 +401,7 @@ export function AdminDemoBookingsSection() {
     setErrorMsg(null);
     try {
       const res = await fetch(
-        `/api/admin/demo-bookings/${encodeURIComponent(bookingId)}`,
+        apiUrl(`/api/admin/demo-bookings/${encodeURIComponent(bookingId)}`),
         {
           method: "PATCH",
           credentials: "include",

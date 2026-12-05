@@ -108,10 +108,14 @@ export function isSafeHttpUrl(raw: string): boolean {
 
 function toPublicReviewCard(r: SessionReviewRecord): PublicReviewCard {
   const avg = Number(((r.helpfulnessStars + r.accuracyStars) / 2).toFixed(1));
+  const resolvedName = r.userName || r.displayName || "Verified Candidate";
+  const resolvedRole = r.userRole || r.roleTitle || "Verified Candidate";
   return {
     id: r.id,
-    displayName: r.displayName,
-    roleTitle: r.roleTitle,
+    displayName: resolvedName,
+    userName: resolvedName,
+    roleTitle: resolvedRole,
+    userRole: resolvedRole,
     headline: r.headline,
     experienceRating: r.experienceRating,
     helpfulnessStars: r.helpfulnessStars,
@@ -207,12 +211,24 @@ function normalizeStoredReview(
     ? (data.experienceRating as ExperienceRating)
     : "Excellent";
   const unit: ResponseSpeedUnit = data.responseSpeedUnit === "s" ? "s" : "ms";
+  const uid = String(data.uid || data.userId || "");
+  const displayName =
+    cleanText(data.displayName || data.userName, 80) || "CrackPilot User";
+  const roleTitle =
+    cleanText(data.roleTitle || data.userRole, 100) || "Verified Candidate";
+  const published =
+    typeof data.published === "boolean"
+      ? data.published
+      : data.showOnHomepage !== false && data.isApproved !== false;
   return {
     id,
-    uid: String(data.uid || ""),
-    displayName: cleanText(data.displayName, 80) || "CrackPilot User",
+    uid,
+    userId: uid,
+    displayName,
+    userName: displayName,
     userEmail: String(data.userEmail || "").trim().toLowerCase(),
-    roleTitle: cleanText(data.roleTitle, 100) || "Interview Candidate",
+    roleTitle,
+    userRole: roleTitle,
     headline: cleanText(data.headline, 120),
     experienceRating: exp,
     helpfulnessStars: clampStars(data.helpfulnessStars, 5),
@@ -220,8 +236,9 @@ function normalizeStoredReview(
     responseSpeedValue: clampSpeedValue(data.responseSpeedValue, 200),
     responseSpeedUnit: unit,
     comment: cleanMultilineText(data.comment, 1200),
-    showOnHomepage: data.showOnHomepage !== false,
-    isApproved: Boolean(data.isApproved),
+    published,
+    showOnHomepage: published,
+    isApproved: published,
     createdAt:
       typeof data.createdAt === "string" && data.createdAt
         ? data.createdAt
@@ -266,7 +283,7 @@ export async function listPublicHomepageReviews(): Promise<{
   }
 
   const approvedPublic = allRecords
-    .filter((r) => r.isApproved && r.showOnHomepage && r.comment.trim().length > 0)
+    .filter((r) => r.published && r.comment.trim().length > 0)
     .sort((a, b) => {
       const timeDiff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
       if (Number.isFinite(timeDiff) && timeDiff !== 0) return timeDiff;
@@ -359,7 +376,9 @@ export async function createSessionReview(
   caller: AuthenticatedCaller,
   input: {
     displayName?: unknown;
+    userName?: unknown;
     roleTitle?: unknown;
+    userRole?: unknown;
     headline?: unknown;
     experienceRating?: unknown;
     helpfulnessStars?: unknown;
@@ -367,14 +386,19 @@ export async function createSessionReview(
     responseSpeedValue?: unknown;
     responseSpeedUnit?: unknown;
     comment?: unknown;
+    published?: unknown;
     showOnHomepage?: unknown;
   }
 ): Promise<
   | { ok: true; review: SessionReviewRecord }
   | { ok: false; status: number; error: string }
 > {
-  const displayName = cleanText(input.displayName || caller.name, 80);
-  const roleTitle = cleanText(input.roleTitle, 100) || "Interview Candidate";
+  const displayName = cleanText(
+    input.displayName || input.userName || caller.name,
+    80
+  );
+  const roleTitle =
+    cleanText(input.roleTitle || input.userRole, 100) || "Verified Candidate";
   const headline = cleanText(input.headline, 120);
   const comment = cleanMultilineText(input.comment, 1200);
   const experienceRating = VALID_EXPERIENCE_RATINGS.has(
@@ -387,7 +411,8 @@ export async function createSessionReview(
   const responseSpeedValue = clampSpeedValue(input.responseSpeedValue, 200);
   const responseSpeedUnit: ResponseSpeedUnit =
     input.responseSpeedUnit === "s" ? "s" : "ms";
-  const showOnHomepage = input.showOnHomepage !== false;
+  const published =
+    input.published !== false && input.showOnHomepage !== false;
 
   if (!displayName || displayName.length < 2) {
     return { ok: false, status: 400, error: "Display Name is required (at least 2 characters)." };
@@ -400,17 +425,18 @@ export async function createSessionReview(
     };
   }
 
-  const avgStars = (helpfulnessStars + accuracyStars) / 2;
-  const isApproved = avgStars >= 4 && comment.length >= 10;
   const nowIso = new Date().toISOString();
   const id = `rev_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
 
   const record: SessionReviewRecord = {
     id,
     uid: caller.uid,
+    userId: caller.uid,
     displayName,
+    userName: displayName,
     userEmail: caller.email,
     roleTitle,
+    userRole: roleTitle,
     headline,
     experienceRating,
     helpfulnessStars,
@@ -418,8 +444,9 @@ export async function createSessionReview(
     responseSpeedValue,
     responseSpeedUnit,
     comment,
-    showOnHomepage,
-    isApproved,
+    published,
+    showOnHomepage: published,
+    isApproved: published,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
@@ -437,7 +464,7 @@ export async function createSessionReview(
 
 export async function updateReviewModerationAdmin(
   reviewId: string,
-  patch: { showOnHomepage?: boolean; isApproved?: boolean }
+  patch: { published?: boolean; showOnHomepage?: boolean; isApproved?: boolean }
 ): Promise<
   | { ok: true; review: SessionReviewRecord }
   | { ok: false; status: number; error: string }
@@ -448,14 +475,24 @@ export async function updateReviewModerationAdmin(
   const updates: Partial<SessionReviewRecord> = {
     updatedAt: new Date().toISOString(),
   };
-  if (typeof patch.showOnHomepage === "boolean") {
-    updates.showOnHomepage = patch.showOnHomepage;
-    if (patch.showOnHomepage && patch.isApproved === undefined) {
-      updates.isApproved = true;
+  if (typeof patch.published === "boolean") {
+    updates.published = patch.published;
+    updates.showOnHomepage = patch.published;
+    updates.isApproved = patch.published;
+  } else {
+    if (typeof patch.showOnHomepage === "boolean") {
+      updates.showOnHomepage = patch.showOnHomepage;
+      updates.published = patch.showOnHomepage;
+      if (patch.showOnHomepage && patch.isApproved === undefined) {
+        updates.isApproved = true;
+      }
     }
-  }
-  if (typeof patch.isApproved === "boolean") {
-    updates.isApproved = patch.isApproved;
+    if (typeof patch.isApproved === "boolean") {
+      updates.isApproved = patch.isApproved;
+      if (typeof updates.published !== "boolean") {
+        updates.published = patch.isApproved;
+      }
+    }
   }
 
   const db = getDb();
@@ -852,6 +889,7 @@ export async function cascadeDeleteUserAccount(
   const collectionsToPurge = [
     "users",
     "sessions",
+    "session_history",
     "interview_sessions",
     "target_profiles",
     "knowledge_engine",
